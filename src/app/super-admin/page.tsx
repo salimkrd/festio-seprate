@@ -4,7 +4,6 @@ import React, { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
-  Plus,
   ExternalLink,
   ShieldCheck,
   LogOut,
@@ -20,16 +19,14 @@ import {
   SlidersHorizontal,
   History,
 } from 'lucide-react';
-import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
-import { doc, getDoc } from 'firebase/firestore';
-import { auth, db } from '@/lib/firebase/client';
+import type { User } from '@supabase/supabase-js';
+import { getSupabaseBrowserClient } from '@/lib/supabase/client';
+import { getSupabaseAccessToken, signOutSupabase } from '@/lib/supabase/clientAuth';
 import { FestioLogo } from '@/components/brand/FestioLogo';
 import { ManageFestDrawer } from '@/components/super-admin/ManageFestDrawer';
 import { AuditLogsDrawer } from '@/components/super-admin/AuditLogsDrawer';
-import { DemoSandboxCard } from '@/components/super-admin/DemoSandboxCard';
-import { isDemoFestivalContext } from '@/lib/demoConfig';
 import styles from '@/components/landing/landing.module.css';
-import type { FestivalConsoleRecord, FestivalLocale } from '@/types/fest';
+import type { FestivalConsoleRecord } from '@/types/fest';
 
 export default function SuperAdminPage() {
   const router = useRouter();
@@ -40,48 +37,29 @@ export default function SuperAdminPage() {
   const [loadingList, setLoadingList] = useState(false);
   const [error, setError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
-  const [createdFestivalForBuilder, setCreatedFestivalForBuilder] = useState<{ id: string; name: string } | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'ACTIVE' | 'DRAFT' | 'ARCHIVED'>('ALL');
   const [managingFestId, setManagingFestId] = useState<string | null>(null);
   const [auditLogsOpen, setAuditLogsOpen] = useState(false);
   const [togglingBuilderFestId, setTogglingBuilderFestId] = useState<string | null>(null);
 
-  // Create Festival modal/panel state
-  const [showCreate, setShowCreate] = useState(false);
-  const [creating, setCreating] = useState(false);
-  const [name, setName] = useState('');
-  const [year, setYear] = useState(String(new Date().getFullYear()));
-  const [slug, setSlug] = useState('');
-  const [institutionName, setInstitutionName] = useState('');
-  const [defaultLocale, setDefaultLocale] = useState<FestivalLocale>('en');
-  const [scoringPreset, setScoringPreset] = useState<'sahithyolsav-v1' | 'custom-blank'>('sahithyolsav-v1');
-  const [createAdminAccount, setCreateAdminAccount] = useState(true);
-  const [adminEmail, setAdminEmail] = useState('');
-  const [adminPassword, setAdminPassword] = useState('');
-  const [adminDisplayName, setAdminDisplayName] = useState('');
-  const [cloneSourceFestId, setCloneSourceFestId] = useState('');
-  const [cloneCategories, setCloneCategories] = useState(true);
-  const [cloneTeams, setCloneTeams] = useState(true);
-  const [cloneCompetitions, setCloneCompetitions] = useState(true);
-  const [cloneParticipants, setCloneParticipants] = useState(true);
-
-  const loadFestivals = useCallback(async (user: User) => {
+  const loadFestivals = useCallback(async () => {
     setLoadingList(true);
     setError('');
     try {
-      const token = await user.getIdToken();
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Authentication required.');
       const res = await fetch('/api/super-admin/festivals', {
         headers: { Authorization: `Bearer ${token}` },
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data.error || 'Could not load festivals.');
+        throw new Error(data.error || 'Could not load festival configuration.');
       }
       setFestivals(Array.isArray(data.festivals) ? data.festivals : []);
       setPrimaryFestival(data.primaryFestival || null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to fetch festivals.');
+      setError(err instanceof Error ? err.message : 'Failed to fetch festival.');
     } finally {
       setLoadingList(false);
     }
@@ -94,12 +72,15 @@ export default function SuperAdminPage() {
   }, []);
 
   useEffect(() => {
-    if (!auth) {
+    const supabase = getSupabaseBrowserClient();
+    if (!supabase) {
       router.replace('/login');
       return;
     }
 
-    const unsub = onAuthStateChanged(auth, async (user) => {
+    let active = true;
+    const verifySuperAdmin = async (user: User | null) => {
+      if (!active) return;
       if (!user) {
         try {
           const bootRes = await fetch('/api/super-admin/bootstrap', { cache: 'no-store' });
@@ -118,140 +99,53 @@ export default function SuperAdminPage() {
       }
 
       try {
-        const tokenRes = await user.getIdTokenResult();
-        const claimRole = tokenRes.claims.role as string | undefined;
-
-        if (db) {
-          const userSnap = await getDoc(doc(db, 'users', user.uid));
-          const uData = userSnap.data();
-          const isAllowed =
-            userSnap.exists() &&
-            uData?.status === 'ACTIVE' &&
-            uData?.disabled !== true &&
-            uData?.role === 'SUPER_ADMIN';
-          if (!isAllowed || claimRole !== 'SUPER_ADMIN') {
-            await signOut(auth!);
-            router.replace('/login');
-            return;
-          }
-        } else if (claimRole !== 'SUPER_ADMIN') {
-          await signOut(auth!);
+        const token = await getSupabaseAccessToken();
+        if (!token) {
+          await signOutSupabase();
           router.replace('/login');
           return;
         }
-
+        const verifyRes = await fetch('/api/auth/staff-login', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({}),
+        });
+        const verifyData = await verifyRes.json().catch(() => ({}));
+        if (!verifyRes.ok || !verifyData.success || verifyData.role !== 'SUPER_ADMIN') {
+          await signOutSupabase();
+          router.replace('/login');
+          return;
+        }
+        if (!active) return;
         setCurrentUser(user);
         setAuthChecking(false);
-        await loadFestivals(user);
+        await loadFestivals();
       } catch {
-        if (auth) await signOut(auth).catch(() => {});
+        await signOutSupabase();
         router.replace('/login');
       }
+    };
+
+    void supabase.auth.getUser().then(({ data }) => void verifySuperAdmin(data.user ?? null));
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_e, session) => {
+      void verifySuperAdmin(session?.user ?? null);
     });
 
-    return () => unsub();
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
   }, [router, loadFestivals]);
-
-  const handleCreateFestival = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!currentUser || creating) return;
-    setError('');
-    setSuccessMsg('');
-    setCreating(true);
-
-    try {
-      const token = await currentUser.getIdToken();
-      const payload = {
-        name,
-        year,
-        slug: slug || name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, ''),
-        institutionName: institutionName || name,
-        defaultLocale,
-        enabledLocales: ['en', 'ml', 'ar'] as FestivalLocale[],
-        scoringPreset,
-        status: 'ACTIVE',
-        ...(createAdminAccount
-          ? {
-              adminAccount: {
-                email: adminEmail,
-                password: adminPassword,
-                displayName: adminDisplayName || `${name} Admin`,
-              },
-            }
-          : {}),
-      };
-
-      const res = await fetch('/api/super-admin/festivals', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.error || 'Could not create festival.');
-      }
-
-      let cloneNote = '';
-      if (cloneSourceFestId) {
-        const cloneRes = await fetch(
-          `/api/super-admin/festivals/${encodeURIComponent(data.festival.id)}/clone-from`,
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`,
-            },
-            body: JSON.stringify({
-              sourceFestivalId: cloneSourceFestId,
-              mode: 'commit',
-              selection: {
-                categories: cloneCategories,
-                teams: cloneTeams,
-                competitions: cloneCompetitions,
-                participants: cloneParticipants,
-              },
-            }),
-          }
-        );
-        const cloneData = await cloneRes.json().catch(() => ({}));
-        if (cloneRes.ok && cloneData.createdCounts) {
-          const c = cloneData.createdCounts;
-          cloneNote = ` · Cloned ${c.categories || 0} categories, ${c.teams || 0} teams, ${c.competitions || 0} competitions, ${c.participants || 0} participants`;
-        } else {
-          cloneNote = ` · Note: Setup clone skipped (${cloneData.error || 'use Manage -> Import / Clone to retry'})`;
-        }
-      }
-
-      setSuccessMsg(
-        `Festival "${data.festival.name}" created at /${data.festival.slug}` +
-          (data.admin?.email ? ` (Admin: ${data.admin.email})` : '') +
-          cloneNote
-      );
-      setCreatedFestivalForBuilder({ id: data.festival.id, name: data.festival.name });
-      setShowCreate(false);
-      setName('');
-      setSlug('');
-      setInstitutionName('');
-      setAdminEmail('');
-      setAdminPassword('');
-      setAdminDisplayName('');
-      setCloneSourceFestId('');
-      await loadFestivals(currentUser);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to create festival.');
-    } finally {
-      setCreating(false);
-    }
-  };
 
   const handleStatusChange = async (festivalId: string, status: 'ACTIVE' | 'DRAFT' | 'ARCHIVED') => {
     if (!currentUser) return;
     setError('');
     try {
-      const token = await currentUser.getIdToken();
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Authentication required.');
       const res = await fetch(`/api/super-admin/festivals/${encodeURIComponent(festivalId)}`, {
         method: 'PATCH',
         headers: {
@@ -262,7 +156,7 @@ export default function SuperAdminPage() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Could not update status.');
-      await loadFestivals(currentUser);
+      await loadFestivals();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update status.');
     }
@@ -275,7 +169,8 @@ export default function SuperAdminPage() {
     setSuccessMsg('');
     setTogglingBuilderFestId(fest.id);
     try {
-      const token = await currentUser.getIdToken();
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Authentication required.');
       const res = await fetch(`/api/super-admin/festivals/${encodeURIComponent(fest.id)}`, {
         method: 'PATCH',
         headers: {
@@ -306,7 +201,8 @@ export default function SuperAdminPage() {
     if (!currentUser) return;
     setError('');
     try {
-      const token = await currentUser.getIdToken();
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Authentication required.');
       const query = targetFestival ? `?festivalId=${encodeURIComponent(targetFestival.id)}` : '';
       const res = await fetch(`/api/super-admin/backup${query}`, {
         headers: { Authorization: `Bearer ${token}` },
@@ -328,7 +224,7 @@ export default function SuperAdminPage() {
       setSuccessMsg(
         targetFestival
           ? `Downloaded full backup for "${targetFestival.name}".`
-          : 'Downloaded platform registry backup.'
+          : 'Downloaded platform backup.'
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Backup export failed.');
@@ -375,20 +271,12 @@ export default function SuperAdminPage() {
                 </span>
               </div>
               <p className="text-xs text-[#475569]">
-                Chief Administrator · Multi-Festival Provisioning &amp; Control
+                Chief Administrator · Single-Festival Control
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setShowCreate(prev => !prev)}
-              className="inline-flex items-center gap-1.5 h-9 rounded-xl bg-gradient-to-r from-[#4F46E5] to-[#2563EB] hover:from-[#4338CA] hover:to-[#1D4ED8] px-3.5 text-xs font-semibold text-white shadow-[0_8px_20px_-8px_rgba(79,70,229,0.55)] transition-all cursor-pointer"
-            >
-              <Plus className="h-4 w-4" />
-              <span>Add New Festival</span>
-            </button>
             <button
               type="button"
               onClick={() => setAuditLogsOpen(true)}
@@ -407,7 +295,7 @@ export default function SuperAdminPage() {
             </button>
             <button
               type="button"
-              onClick={() => auth && signOut(auth).then(() => router.replace('/login'))}
+              onClick={() => void signOutSupabase().then(() => router.replace('/login'))}
               className="inline-flex items-center gap-1.5 h-9 rounded-xl border border-[#FECDD3] bg-[#FFF1F2] hover:bg-[#FFE4E6] px-3 text-xs font-semibold text-[#9F1239] transition-colors cursor-pointer"
             >
               <LogOut className="h-3.5 w-3.5" />
@@ -490,233 +378,8 @@ export default function SuperAdminPage() {
               <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-[#0D9488]" />
               <span className="font-medium">{successMsg}</span>
             </div>
-            {createdFestivalForBuilder && (
-              <Link
-                href={`/super-admin/festivals/${encodeURIComponent(createdFestivalForBuilder.id)}/theme-builder`}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-[#F59E0B] hover:bg-[#D97706] px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition-colors"
-              >
-                <Palette className="h-3.5 w-3.5" />
-                <span>Open Theme Builder for {createdFestivalForBuilder.name}</span>
-              </Link>
-            )}
           </div>
         )}
-
-        {showCreate && (
-          <form
-            onSubmit={handleCreateFestival}
-            className="relative rounded-3xl border border-[#C7D2FE] bg-[#F8FAFF]/95 backdrop-blur-md p-6 sm:p-7 space-y-5 shadow-[0_24px_60px_-28px_rgba(79,70,229,0.24)] overflow-hidden"
-          >
-            <div
-              className="absolute inset-x-0 top-0 h-1.5 bg-gradient-to-r from-[#4F46E5] via-[#14B8A6] to-[#F59E0B]"
-              aria-hidden="true"
-            />
-            <div className="flex items-center justify-between pt-1">
-              <h2 className="text-base font-bold text-[#0F172A]">Create Client Festival &amp; Admin</h2>
-              <button
-                type="button"
-                onClick={() => setShowCreate(false)}
-                className="rounded-lg border border-[#DCE4F7] bg-white px-3 py-1 text-xs font-semibold text-[#475569] hover:text-[#0F172A] hover:bg-[#EEF2FF] transition-colors cursor-pointer"
-              >
-                Cancel
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div>
-                <label className="block text-xs font-semibold text-[#1E293B] mb-1.5">Festival Name</label>
-                <input
-                  type="text"
-                  required
-                  value={name}
-                  onChange={(e) => {
-                    setName(e.target.value);
-                    if (!slug) {
-                      setSlug(
-                        e.target.value
-                          .toLowerCase()
-                          .replace(/[^a-z0-9]+/g, '-')
-                          .replace(/^-+|-+$/g, '')
-                      );
-                    }
-                  }}
-                  placeholder="e.g. Sahithyolsav 2019"
-                  className="w-full rounded-xl border border-[#CBD5E1] bg-white px-3.5 py-2.5 text-sm text-[#0F172A] placeholder-[#94A3B8] focus:border-[#4F46E5] focus:ring-2 focus:ring-[#4F46E5]/15 focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-[#1E293B] mb-1.5">
-                  URL Slug (domain.com/{slug || 'slug'})
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={slug}
-                  onChange={(e) => setSlug(e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, ''))}
-                  placeholder="e.g. 2019 or sahithyolsav-2019"
-                  className="w-full rounded-xl border border-[#CBD5E1] bg-white px-3.5 py-2.5 text-sm text-[#0F172A] placeholder-[#94A3B8] focus:border-[#4F46E5] focus:ring-2 focus:ring-[#4F46E5]/15 focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-[#1E293B] mb-1.5">Year</label>
-                <input
-                  type="text"
-                  required
-                  value={year}
-                  onChange={(e) => setYear(e.target.value)}
-                  placeholder="2019"
-                  className="w-full rounded-xl border border-[#CBD5E1] bg-white px-3.5 py-2.5 text-sm text-[#0F172A] placeholder-[#94A3B8] focus:border-[#4F46E5] focus:ring-2 focus:ring-[#4F46E5]/15 focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-[#1E293B] mb-1.5">Institution / Client Name</label>
-                <input
-                  type="text"
-                  value={institutionName}
-                  onChange={(e) => setInstitutionName(e.target.value)}
-                  placeholder="Campus / Organization Name"
-                  className="w-full rounded-xl border border-[#CBD5E1] bg-white px-3.5 py-2.5 text-sm text-[#0F172A] placeholder-[#94A3B8] focus:border-[#4F46E5] focus:ring-2 focus:ring-[#4F46E5]/15 focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-[#1E293B] mb-1.5">Default Public Language</label>
-                <select
-                  value={defaultLocale}
-                  onChange={(e) => setDefaultLocale(e.target.value as FestivalLocale)}
-                  className="w-full rounded-xl border border-[#CBD5E1] bg-white px-3.5 py-2.5 text-sm text-[#0F172A] focus:border-[#4F46E5] focus:ring-2 focus:ring-[#4F46E5]/15 focus:outline-none"
-                >
-                  <option value="en">English (en)</option>
-                  <option value="ml">Malayalam (ml)</option>
-                  <option value="ar">Arabic (ar)</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-[#1E293B] mb-1.5">Initial Scoring / Mark System</label>
-                <select
-                  value={scoringPreset}
-                  onChange={(e) => setScoringPreset(e.target.value as 'sahithyolsav-v1' | 'custom-blank')}
-                  className="w-full rounded-xl border border-[#CBD5E1] bg-white px-3.5 py-2.5 text-sm text-[#0F172A] focus:border-[#4F46E5] focus:ring-2 focus:ring-[#4F46E5]/15 focus:outline-none"
-                >
-                  <option value="sahithyolsav-v1">Use Sahithyolsav Point System (Preset)</option>
-                  <option value="custom-blank">Custom Mark System (Editable in Fest Admin)</option>
-                </select>
-              </div>
-            </div>
-
-            <div className="border-t border-[#DCE4F7] pt-4 space-y-3">
-              <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#1E293B] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={createAdminAccount}
-                  onChange={(e) => setCreateAdminAccount(e.target.checked)}
-                  className="h-4 w-4 rounded border-[#CBD5E1] text-[#4F46E5] focus:ring-[#4F46E5]"
-                />
-                <span>Provision a dedicated Festival Admin login for this client</span>
-              </label>
-
-              {createAdminAccount && (
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                  <input
-                    type="text"
-                    value={adminDisplayName}
-                    onChange={(e) => setAdminDisplayName(e.target.value)}
-                    placeholder="Admin Name"
-                    className="rounded-xl border border-[#CBD5E1] bg-white px-3.5 py-2.5 text-sm text-[#0F172A] placeholder-[#94A3B8] focus:border-[#4F46E5] focus:ring-2 focus:ring-[#4F46E5]/15 focus:outline-none"
-                  />
-                  <input
-                    type="email"
-                    required={createAdminAccount}
-                    value={adminEmail}
-                    onChange={(e) => setAdminEmail(e.target.value)}
-                    placeholder="admin@client.com"
-                    className="rounded-xl border border-[#CBD5E1] bg-white px-3.5 py-2.5 text-sm text-[#0F172A] placeholder-[#94A3B8] focus:border-[#4F46E5] focus:ring-2 focus:ring-[#4F46E5]/15 focus:outline-none"
-                  />
-                  <input
-                    type="password"
-                    required={createAdminAccount}
-                    minLength={8}
-                    value={adminPassword}
-                    onChange={(e) => setAdminPassword(e.target.value)}
-                    placeholder="Password (min 8 chars)"
-                    className="rounded-xl border border-[#CBD5E1] bg-white px-3.5 py-2.5 text-sm text-[#0F172A] placeholder-[#94A3B8] focus:border-[#4F46E5] focus:ring-2 focus:ring-[#4F46E5]/15 focus:outline-none"
-                  />
-                </div>
-              )}
-            </div>
-
-            <div className="border-t border-[#DCE4F7] pt-4 space-y-3">
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
-                <div>
-                  <label className="block text-xs font-semibold text-[#1E293B] mb-1.5">
-                    Copy Setup From Existing Festival (Optional)
-                  </label>
-                  <select
-                    value={cloneSourceFestId}
-                    onChange={(e) => setCloneSourceFestId(e.target.value)}
-                    className="w-full rounded-xl border border-[#CBD5E1] bg-white px-3.5 py-2.5 text-sm text-[#0F172A] focus:border-[#4F46E5] focus:outline-none"
-                  >
-                    <option value="">Start blank (or import Excel later)</option>
-                    {[
-                      ...(primaryFestival && !festivals.some(f => f.isLegacyRoot || f.id === 'default')
-                        ? [primaryFestival]
-                        : []),
-                      ...festivals,
-                    ].map((f) => (
-                      <option key={f.id} value={f.id}>
-                        {f.name} ({f.year}) — {f.status}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                {cloneSourceFestId && (
-                  <div className="flex flex-wrap gap-3 text-xs text-[#1E293B] pb-2">
-                    {[
-                      { label: 'Categories', checked: cloneCategories, set: setCloneCategories },
-                      { label: 'Teams', checked: cloneTeams, set: setCloneTeams },
-                      { label: 'Competitions', checked: cloneCompetitions, set: setCloneCompetitions },
-                      { label: 'Participants', checked: cloneParticipants, set: setCloneParticipants },
-                    ].map((item) => (
-                      <label key={item.label} className="inline-flex items-center gap-1.5 font-semibold cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={item.checked}
-                          onChange={(e) => item.set(e.target.checked)}
-                          className="h-3.5 w-3.5 rounded text-[#4F46E5]"
-                        />
-                        <span>{item.label}</span>
-                      </label>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            <div className="flex justify-end">
-              <button
-                type="submit"
-                disabled={creating}
-                className="inline-flex items-center gap-2 h-10 rounded-xl bg-gradient-to-r from-[#4F46E5] to-[#2563EB] hover:from-[#4338CA] hover:to-[#1D4ED8] disabled:opacity-60 px-5 text-sm font-semibold text-white shadow-[0_10px_24px_-10px_rgba(79,70,229,0.55)] transition-all cursor-pointer"
-              >
-                {creating && <Loader2 className="h-4 w-4 animate-spin" />}
-                <span>{creating ? 'Creating Festival...' : 'Create Festival'}</span>
-              </button>
-            </div>
-          </form>
-        )}
-
-        <DemoSandboxCard
-          currentUser={currentUser}
-          demoInitialized={festivals.some((f) => isDemoFestivalContext(f))}
-          onDemoReset={async () => {
-            if (currentUser) await loadFestivals(currentUser);
-          }}
-        />
 
         <section className="space-y-4">
           {(() => {
@@ -796,9 +459,9 @@ export default function SuperAdminPage() {
 
                 {visibleFestivals.length === 0 && !loadingList ? (
                   <div className="rounded-3xl border border-dashed border-[#C7D2FE] bg-[#F8FAFF]/90 p-10 text-center shadow-xs">
-                    <p className="text-sm font-semibold text-[#0F172A]">No festivals configured yet.</p>
+                    <p className="text-sm font-semibold text-[#0F172A]">Primary festival not initialized yet.</p>
                     <p className="mt-1 text-xs text-[#475569]">
-                      Click &ldquo;Add New Festival&rdquo; to set up your first isolated festival workspace.
+                      Check your Supabase primary festival record or refresh the console.
                     </p>
                   </div>
                 ) : filteredFestivals.length === 0 ? (
@@ -811,10 +474,10 @@ export default function SuperAdminPage() {
                 ) : (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     {filteredFestivals.map((fest) => {
-                      const isPrimaryRoot = Boolean(fest.isLegacyRoot || fest.id === 'default');
-                      const publicHref = isPrimaryRoot ? '/public' : `/${fest.slug}`;
-                      const loginHref = isPrimaryRoot ? '/login' : `/${fest.slug}/login`;
-                      const adminHref = isPrimaryRoot ? '/admin' : `/${fest.slug}/admin`;
+                      const isPrimaryRoot = true;
+                      const publicHref = '/public';
+                      const loginHref = '/login';
+                      const adminHref = '/admin';
                       const adminDisabled = Boolean(fest.adminInfo?.disabled);
                       const adminEmail = fest.adminInfo?.email || fest.adminEmail;
                       return (
@@ -999,20 +662,18 @@ export default function SuperAdminPage() {
                               </button>
                             </div>
 
-                            {!isPrimaryRoot && (
-                              <select
-                                aria-label={`Status for ${fest.name}`}
-                                value={fest.status}
-                                onChange={(e) =>
-                                  handleStatusChange(fest.id, e.target.value as 'ACTIVE' | 'DRAFT' | 'ARCHIVED')
-                                }
-                                className="rounded-xl border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#0F172A] focus:border-[#4F46E5] focus:outline-none"
-                              >
-                                <option value="ACTIVE">ACTIVE</option>
-                                <option value="DRAFT">DRAFT</option>
-                                <option value="ARCHIVED">ARCHIVED</option>
-                              </select>
-                            )}
+                            <select
+                              aria-label={`Status for ${fest.name}`}
+                              value={fest.status}
+                              onChange={(e) =>
+                                handleStatusChange(fest.id, e.target.value as 'ACTIVE' | 'DRAFT' | 'ARCHIVED')
+                              }
+                              className="rounded-xl border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#0F172A] focus:border-[#4F46E5] focus:outline-none"
+                            >
+                              <option value="ACTIVE">ACTIVE</option>
+                              <option value="DRAFT">DRAFT</option>
+                              <option value="ARCHIVED">ARCHIVED</option>
+                            </select>
                           </div>
                         </div>
                       );
@@ -1029,12 +690,12 @@ export default function SuperAdminPage() {
                     onClose={() => setManagingFestId(null)}
                     onUpdated={async (msg) => {
                       if (msg) setSuccessMsg(msg);
-                      if (currentUser) await loadFestivals(currentUser);
+                      if (currentUser) await loadFestivals();
                     }}
                     onDeleted={async (msg) => {
                       setManagingFestId(null);
                       setSuccessMsg(msg);
-                      if (currentUser) await loadFestivals(currentUser);
+                      if (currentUser) await loadFestivals();
                     }}
                     onDownloadBackup={handleDownloadBackup}
                   />

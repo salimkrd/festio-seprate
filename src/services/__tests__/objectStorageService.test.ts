@@ -1,6 +1,17 @@
-import { describe, expect, it } from 'vitest';
-import { getAdminApp, resolveStorageBucketName } from '@/lib/firebase/admin';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { resolveStorageBucketName, getAdminStorage } from '@/lib/firebase/storageFallback';
 import { ObjectStorageService } from '@/services/objectStorageService';
+import * as r2Client from '@/lib/storage/r2Client';
+
+vi.mock('@/lib/firebase/storageFallback', async () => {
+  const actual = await vi.importActual<typeof import('@/lib/firebase/storageFallback')>(
+    '@/lib/firebase/storageFallback'
+  );
+  return {
+    ...actual,
+    getAdminStorage: vi.fn(),
+  };
+});
 
 const TINY_PNG = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
@@ -10,17 +21,51 @@ const TINY_PNG = Buffer.from([
   0x89,
 ]);
 
-describe('ObjectStorageService & Firebase Admin storageBucket', () => {
-  it('resolves storageBucket in emulator mode', () => {
-    const app = getAdminApp();
-    expect(app).not.toBeNull();
-    expect(app?.options.storageBucket).toBeTruthy();
-    expect(resolveStorageBucketName('demo-sahithyolsav-2025')).toBe(
-      process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET || 'demo-sahithyolsav-2025.firebasestorage.app'
-    );
+describe('ObjectStorageService & Firebase Admin Storage fallback', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.spyOn(r2Client, 'isR2Configured').mockReturnValue(false);
   });
 
-  it('reports object storage as available and round-trips a branding image in the emulator', async () => {
+  it('resolves default and explicit storageBucket names cleanly', () => {
+    const prev = process.env.FIREBASE_STORAGE_BUCKET;
+    const prevPublic = process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET;
+    delete process.env.FIREBASE_STORAGE_BUCKET;
+    delete process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET;
+
+    expect(resolveStorageBucketName('demo-festio')).toBe('demo-festio.firebasestorage.app');
+
+    process.env.FIREBASE_STORAGE_BUCKET = 'custom-bucket.firebasestorage.app';
+    expect(resolveStorageBucketName('demo-festio')).toBe('custom-bucket.firebasestorage.app');
+
+    if (prev !== undefined) process.env.FIREBASE_STORAGE_BUCKET = prev;
+    else delete process.env.FIREBASE_STORAGE_BUCKET;
+    if (prevPublic !== undefined) process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET = prevPublic;
+    else delete process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET;
+  });
+
+  it('falls back to Firebase Admin Storage when R2 is not configured and round-trips objects', async () => {
+    const saveMock = vi.fn().mockResolvedValue(undefined);
+    const downloadMock = vi.fn().mockResolvedValue([TINY_PNG]);
+    const getMetadataMock = vi.fn().mockResolvedValue([{ contentType: 'image/png' }]);
+    const deleteMock = vi.fn().mockResolvedValue(undefined);
+
+    const mockBucket = {
+      name: 'fallback-bucket.firebasestorage.app',
+      file: vi.fn().mockReturnValue({
+        save: saveMock,
+        download: downloadMock,
+        getMetadata: getMetadataMock,
+        delete: deleteMock,
+        exists: vi.fn().mockResolvedValue([true]),
+      }),
+    };
+
+    vi.mocked(getAdminStorage).mockReturnValue({
+      app: { options: { storageBucket: 'fallback-bucket.firebasestorage.app' } },
+      bucket: vi.fn().mockReturnValue(mockBucket),
+    } as unknown as ReturnType<typeof getAdminStorage>);
+
     expect(ObjectStorageService.isAvailable()).toBe(true);
 
     const storagePath = `branding/test-upload-${Date.now()}.png`;
@@ -31,16 +76,15 @@ describe('ObjectStorageService & Firebase Admin storageBucket', () => {
       requestOrigin: 'http://localhost:3000',
     });
 
-    try {
-      expect(uploaded.provider).toBe('firebase');
-      expect(uploaded.storagePath).toBe(storagePath);
-      expect(uploaded.url).toBe(`/api/storage/object?key=${encodeURIComponent(storagePath)}`);
+    expect(uploaded.provider).toBe('firebase');
+    expect(uploaded.storagePath).toBe(storagePath);
+    expect(uploaded.url).toBe(`/api/storage/object?key=${encodeURIComponent(storagePath)}`);
 
-      const loaded = await ObjectStorageService.readObject(storagePath);
-      expect(loaded).not.toBeNull();
-      expect(loaded?.bytes.equals(TINY_PNG)).toBe(true);
-    } finally {
-      await ObjectStorageService.deleteObject(storagePath);
-    }
+    const loaded = await ObjectStorageService.readObject(storagePath);
+    expect(loaded).not.toBeNull();
+    expect(loaded?.bytes.equals(TINY_PNG)).toBe(true);
+
+    await ObjectStorageService.deleteObject(storagePath);
+    expect(deleteMock).toHaveBeenCalled();
   });
 });

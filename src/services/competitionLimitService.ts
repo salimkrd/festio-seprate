@@ -1,13 +1,12 @@
-import {
+﻿import {
   doesCompetitionMatchLimitScope,
   normalizeMaxEntriesPerTeamInput,
   type CompetitionLimitScope,
 } from '@/domain/competitionQuota';
-import { getAdminDb } from '@/lib/firebase/admin';
-import { getAdminFestivalCollection, getAdminFestivalDoc } from '@/lib/firebase/festivalApiScope';
-import { resolveFestivalScope, type FestivalScopeTarget } from '@/lib/firebase/festivalScope';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { AuthService } from '@/services/authService';
 import { ThemeService } from '@/services/themeService';
+import type { Json } from '@/types/supabase';
 
 export interface ApplyCompetitionLimitResult {
   success: true;
@@ -28,83 +27,77 @@ function normalizeScopeInput(value: unknown): CompetitionLimitScope {
 }
 
 export class CompetitionLimitService {
-  /**
-   * Updates `maxEntriesPerTeam` across all matching competitions for the active
-   * festival in Firestore batches and stores the festival default when `targetType === 'ALL'`.
-   */
   static async applyBulkPerTeamLimit(
     adminIdToken: string,
     input: {
       maxEntriesPerTeam: unknown;
       targetType?: unknown;
     },
-    scopeOverride?: FestivalScopeTarget
+    _scopeOverride?: unknown
   ): Promise<ApplyCompetitionLimitResult> {
-    const admin = await AuthService.assertAdmin(adminIdToken);
-    const scope = scopeOverride ?? resolveFestivalScope(
-      admin.festivalId ? { id: admin.festivalId, slug: admin.festivalSlug, isLegacyRoot: false } : null
-    );
-
+    const adminUser = await AuthService.assertAdmin(adminIdToken);
     const maxEntriesPerTeam = normalizeMaxEntriesPerTeamInput(input.maxEntriesPerTeam);
     const targetType = normalizeScopeInput(input.targetType);
 
-    const db = getAdminDb();
-    if (!db) {
+    const admin = getSupabaseAdmin();
+    if (!admin) {
       throw new Error('Database service unavailable.');
     }
 
-    const compSnapshot = await getAdminFestivalCollection(db, scope, 'competitions').get();
-    const matchingDocs = compSnapshot.docs.filter(doc =>
-      doesCompetitionMatchLimitScope(String(doc.data().type || 'SOLO'), targetType)
-    );
+    const { data: compRows, error: compErr } = await admin
+      .from('competitions')
+      .select('id, type');
+    if (compErr) {
+      throw new Error(`Database error: ${compErr.message}`);
+    }
+
+    const matchingIds = (compRows || [])
+      .filter((row) => doesCompetitionMatchLimitScope(String(row.type || 'SOLO'), targetType))
+      .map((row) => row.id);
 
     const now = new Date().toISOString();
-    const batchSize = 450;
 
-    if (matchingDocs.length === 0) {
-      if (targetType === 'ALL') {
-        await getAdminFestivalDoc(db, scope, 'settings', 'publicTheme').set(
-          {
-            defaultMaxEntriesPerTeam: maxEntriesPerTeam,
-            updatedAt: now,
-            updatedBy: admin.uid,
-          },
-          { merge: true }
-        );
-      }
-    } else {
-      for (let offset = 0; offset < matchingDocs.length; offset += batchSize) {
-        const chunk = matchingDocs.slice(offset, offset + batchSize);
-        const isLastChunk = offset + batchSize >= matchingDocs.length;
-        const batch = db.batch();
-        for (const compDoc of chunk) {
-          batch.update(compDoc.ref, {
-            maxEntriesPerTeam,
-            updatedAt: now,
-          });
-        }
-        if (isLastChunk && targetType === 'ALL') {
-          batch.set(
-            getAdminFestivalDoc(db, scope, 'settings', 'publicTheme'),
-            {
-              defaultMaxEntriesPerTeam: maxEntriesPerTeam,
-              updatedAt: now,
-              updatedBy: admin.uid,
-            },
-            { merge: true }
-          );
-        }
-        await batch.commit();
+    if (matchingIds.length > 0) {
+      const { error: updateErr } = await admin
+        .from('competitions')
+        .update({
+          max_entries_per_team: maxEntriesPerTeam,
+          updated_at: now,
+        })
+        .in('id', matchingIds);
+      if (updateErr) {
+        throw new Error(`Unable to update competitions: ${updateErr.message}`);
       }
     }
 
     if (targetType === 'ALL') {
-      ThemeService.invalidatePublishedThemeCache(scope);
+      const { data: existingTheme } = await admin
+        .from('settings')
+        .select('value')
+        .eq('key', 'publicTheme')
+        .maybeSingle();
+      const currentVal =
+        existingTheme?.value && typeof existingTheme.value === 'object' && !Array.isArray(existingTheme.value)
+          ? (existingTheme.value as Record<string, unknown>)
+          : {};
+      await admin.from('settings').upsert({
+        key: 'publicTheme',
+        is_public: true,
+        value: {
+          ...currentVal,
+          defaultMaxEntriesPerTeam: maxEntriesPerTeam,
+          updatedAt: now,
+          updatedBy: adminUser.uid,
+        } as NonNullable<Json>,
+        updated_at: now,
+        updated_by: adminUser.uid,
+      });
+      ThemeService.invalidatePublishedThemeCache();
     }
 
     return {
       success: true,
-      updatedCount: matchingDocs.length,
+      updatedCount: matchingIds.length,
       maxEntriesPerTeam,
       targetType,
       defaultUpdated: targetType === 'ALL',

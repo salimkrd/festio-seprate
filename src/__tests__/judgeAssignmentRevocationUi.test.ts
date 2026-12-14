@@ -36,15 +36,14 @@ describe('Mark Entry judge assignment removal flow', () => {
   });
 
   it('recalculates result readiness from remaining active assignments and excludes revoked scores', () => {
-    expect(service).toContain('return !data.revoked && data.status !== \'REVOKED\' && data.status !== \'EXPIRED\'');
-    expect(service).toContain('await this.updateResultForCompetition(db, competitionId)');
-    expect(service).toContain("String(assignment.status || '').toUpperCase() === 'SUBMITTED'");
+    expect(service).toContain('!a.revoked && a.status !== \'REVOKED\' && a.status !== \'EXPIRED\'');
+    expect(service).toContain('await this.updateResultForCompetition(admin, competitionId)');
+    expect(service).toContain('String(assignRow.status || \'\').toUpperCase() === \'SUBMITTED\'');
     expect(service).toContain('At least one active judge must remain assigned');
   });
 
-  it('blocks mark drafts and final submissions if revocation wins the transaction race', () => {
-    expect(service).toContain('currentAssignmentData.revoked');
-    expect(service).toContain('assignDoc.data()?.revoked === true');
-    expect(service).toContain('assignDoc.data()?.status === \'REVOKED\'');
+  it('blocks mark drafts and final submissions if revocation wins', () => {
+    expect(service).toContain('assignment.revoked || assignment.status === \'REVOKED\'');
+    expect(service).toContain('Assignment has been revoked.');
   });
 });

@@ -1,105 +1,107 @@
 /**
- * Theme Service
+ * Theme Service (Supabase Postgres)
  * Enforces admin-only writes on public festival branding.
  * Public visitors receive read-only theme parameters.
  */
 
-import { getAdminDb } from '@/lib/firebase/admin';
-import { getAdminFestivalCollection, getAdminFestivalDoc } from '@/lib/firebase/festivalApiScope';
-import { resolveFestivalScope, type FestivalScopeTarget } from '@/lib/firebase/festivalScope';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { TtlCache } from '@/lib/cache/ttlCache';
-import { PublicThemeSettings } from '@/types/fest';
+import type { PublicThemeSettings } from '@/types/fest';
+import type { Json } from '@/types/supabase';
 import { AuthService } from './authService';
 
 const THEME_CACHE_TTL_MS = 30_000;
-const publishedThemeCache = new TtlCache<PublicThemeSettings | null>(64);
-
-function themeCacheKey(scope: FestivalScopeTarget): string {
-  return scope.isLegacyRoot ? 'default' : scope.festivalId;
-}
+const publishedThemeCache = new TtlCache<PublicThemeSettings | null>(8);
+const THEME_CACHE_KEY = 'primary';
 
 export class ThemeService {
-  static invalidatePublishedThemeCache(scope?: FestivalScopeTarget | null): void {
-    if (!scope) {
-      publishedThemeCache.clear();
-      return;
-    }
-    publishedThemeCache.invalidate(themeCacheKey(scope));
+  static invalidatePublishedThemeCache(_scope?: unknown): void {
+    publishedThemeCache.invalidate(THEME_CACHE_KEY);
   }
+
   static async listStages(
-    scope: FestivalScopeTarget = resolveFestivalScope(null)
+    _scope?: unknown
   ): Promise<Array<{ id: string; code: string; name: string; venue: string }>> {
-    const db = getAdminDb();
-    if (!db) return [];
+    const admin = getSupabaseAdmin();
+    if (!admin) return [];
 
-    const snap = await getAdminFestivalCollection(db, scope, 'stages').get().catch(() => null);
-    if (!snap) return [];
+    const { data, error } = await admin.from('stages').select('id, code, name, venue');
+    if (error || !data) return [];
 
-    return snap.docs
-      .map(d => {
-        const data = d.data() || {};
-        return {
-          id: d.id,
-          code: String(data.code || ''),
-          name: String(data.name || ''),
-          venue: String(data.venue || ''),
-        };
-      })
-      .filter(s => Boolean(s.name))
+    return data
+      .map((s) => ({
+        id: s.id,
+        code: String(s.code || ''),
+        name: String(s.name || ''),
+        venue: String(s.venue || ''),
+      }))
+      .filter((s) => Boolean(s.name))
       .sort((a, b) => a.code.localeCompare(b.code) || a.name.localeCompare(b.name));
   }
-  /**
-   * Public operation: Fetches the published festival theme settings.
-   */
-  static async getPublishedTheme(
-    scope: FestivalScopeTarget = resolveFestivalScope(null)
-  ): Promise<PublicThemeSettings | null> {
-    const db = getAdminDb();
-    if (!db) return null;
+
+  static async getPublishedTheme(_scope?: unknown): Promise<PublicThemeSettings | null> {
+    const admin = getSupabaseAdmin();
+    if (!admin) return null;
 
     return publishedThemeCache.getOrLoad(
-      themeCacheKey(scope),
+      THEME_CACHE_KEY,
       async () => {
-        const doc = await getAdminFestivalDoc(db, scope, 'settings', 'publicTheme').get();
-        if (!doc.exists) return null;
-        return doc.data() as PublicThemeSettings;
+        const { data, error } = await admin
+          .from('settings')
+          .select('value')
+          .eq('key', 'publicTheme')
+          .maybeSingle();
+        if (error || !data || !data.value || typeof data.value !== 'object') return null;
+        return data.value as unknown as PublicThemeSettings;
       },
       THEME_CACHE_TTL_MS
     );
   }
 
-  /**
-   * Admin-only operation: Saves and publishes theme updates.
-   * Cryptographically verifies Admin ID token before permitting changes.
-   * Client-supplied user IDs cannot authorize this operation.
-   */
   static async updateTheme(
     newTheme: Partial<PublicThemeSettings>,
-    adminIdToken: string,
-    scopeOverride?: FestivalScopeTarget
+    adminAccessToken: string,
+    _scopeOverride?: unknown
   ): Promise<boolean> {
-    if (!adminIdToken || typeof adminIdToken !== 'string') {
-      throw new Error('Unauthorized: Valid Admin ID token is required to modify festival theme.');
+    if (!adminAccessToken || typeof adminAccessToken !== 'string') {
+      throw new Error('Unauthorized: Valid Admin token is required to modify festival theme.');
     }
 
-    const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = scopeOverride ?? resolveFestivalScope(
-      adminUser.festivalId ? { id: adminUser.festivalId, slug: adminUser.festivalSlug, isLegacyRoot: false } : null
-    );
+    const adminUser = await AuthService.assertAdmin(adminAccessToken);
+    const admin = getSupabaseAdmin();
+    if (!admin) return true;
 
-    const db = getAdminDb();
-    if (!db) return true;
+    const { data: existing } = await admin
+      .from('settings')
+      .select('value')
+      .eq('key', 'publicTheme')
+      .maybeSingle();
 
-    await getAdminFestivalDoc(db, scope, 'settings', 'publicTheme').set(
-      {
-        ...newTheme,
-        updatedAt: new Date().toISOString(),
-        updatedBy: adminUser.uid
-      },
-      { merge: true }
-    );
-    this.invalidatePublishedThemeCache(scope);
+    const currentVal =
+      existing?.value && typeof existing.value === 'object' && !Array.isArray(existing.value)
+        ? (existing.value as Record<string, unknown>)
+        : {};
 
+    const now = new Date().toISOString();
+    const merged = {
+      ...currentVal,
+      ...newTheme,
+      updatedAt: now,
+      updatedBy: adminUser.uid,
+    };
+
+    const { error } = await admin.from('settings').upsert({
+      key: 'publicTheme',
+      is_public: true,
+      value: merged as unknown as NonNullable<Json>,
+      updated_at: now,
+      updated_by: adminUser.uid,
+    });
+    if (error) {
+      throw new Error(`Database Error: Unable to save festival theme (${error.message}).`);
+    }
+
+    this.invalidatePublishedThemeCache();
     return true;
   }
 }

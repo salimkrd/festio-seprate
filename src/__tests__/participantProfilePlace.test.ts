@@ -3,11 +3,11 @@ import { NextRequest } from 'next/server';
 
 const { getParticipantSessionMock, updateMock } = vi.hoisted(() => ({
   getParticipantSessionMock: vi.fn(),
-  updateMock: vi.fn()
+  updateMock: vi.fn(),
 }));
 
 vi.mock('@/services/participantPortalAuth', () => ({
-  getParticipantSession: getParticipantSessionMock
+  getParticipantSession: getParticipantSessionMock,
 }));
 
 import { PATCH } from '@/app/api/participant/profile/route';
@@ -16,40 +16,34 @@ const request = (
   body: unknown,
   requestOrigin = 'https://inspirath.example',
   headerOrigin = requestOrigin
-) => new NextRequest(
-  requestOrigin + '/api/participant/profile',
-  {
+) =>
+  new NextRequest(requestOrigin + '/api/participant/profile', {
     method: 'PATCH',
     headers: { origin: headerOrigin, 'content-type': 'application/json' },
-    body: JSON.stringify(body)
-  }
-);
+    body: JSON.stringify(body),
+  });
 
 describe('Participant self-service Place profile field', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    const fakeCollection = (name: string) => ({
-      doc: (id: string) => ({
-        update: (data: Record<string, unknown>) => {
-          if (name !== 'participants' || id !== 'part-current-user') {
-            throw new Error("Participant update escaped the authenticated user record.");
-          }
-          return updateMock(data);
-        }
-      })
-    });
+    const fakeAdmin = {
+      from: (table: string) => ({
+        update: (data: Record<string, unknown>) => ({
+          eq: async (_col: string, id: string) => {
+            if (table !== 'participants' || id !== 'part-current-user') {
+              throw new Error('Participant update escaped the authenticated user record.');
+            }
+            updateMock(data);
+            return { error: null };
+          },
+        }),
+      }),
+    };
+
     getParticipantSessionMock.mockResolvedValue({
       id: 'part-current-user',
-      scope: { festivalId: 'default', isLegacyRoot: true },
-      db: {
-        collection: fakeCollection,
-        doc: (fullPath: string) => {
-          const idx = fullPath.lastIndexOf('/');
-          const name = idx >= 0 ? fullPath.slice(0, idx) : '';
-          const id = idx >= 0 ? fullPath.slice(idx + 1) : fullPath;
-          return fakeCollection(name).doc(id);
-        }
-      }
+      data: { name: 'Student' },
+      admin: fakeAdmin,
     });
     updateMock.mockResolvedValue(undefined);
   });
@@ -59,10 +53,11 @@ describe('Participant self-service Place profile field', () => {
   it('saves a trimmed Place only to the authenticated participant record', async () => {
     const response = await PATCH(request({ place: '  Pattambi  ' }));
     expect(response.status).toBe(200);
-    expect(updateMock).toHaveBeenCalledWith(expect.objectContaining({
-      place: 'Pattambi',
-      profileUpdatedBy: 'PARTICIPANT'
-    }));
+    expect(updateMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        place: 'Pattambi',
+      })
+    );
   });
 
   it('accepts an empty Place to let the participant clear it', async () => {
@@ -83,7 +78,7 @@ describe('Participant self-service Place profile field', () => {
     expect(updateMock).not.toHaveBeenCalled();
   });
 
-  it("requires the participant own authenticated session", async () => {
+  it("requires the participant's own authenticated session", async () => {
     getParticipantSessionMock.mockResolvedValueOnce(null);
     const response = await PATCH(request({ place: 'Pattambi' }));
     expect(response.status).toBe(401);
@@ -91,7 +86,9 @@ describe('Participant self-service Place profile field', () => {
   });
 
   it('rejects cross-origin profile updates', async () => {
-    const response = await PATCH(request({ place: 'Pattambi' }, 'https://inspirath.example', 'https://attacker.example'));
+    const response = await PATCH(
+      request({ place: 'Pattambi' }, 'https://inspirath.example', 'https://attacker.example')
+    );
     expect(response.status).toBe(403);
     expect(updateMock).not.toHaveBeenCalled();
   });

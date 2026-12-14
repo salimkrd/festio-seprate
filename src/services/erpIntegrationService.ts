@@ -1,7 +1,7 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
-import { getAdminDb } from '@/lib/firebase/admin';
-import { getAdminFestivalDoc } from '@/lib/firebase/festivalApiScope';
-import type { FestivalScopeTarget } from '@/lib/firebase/festivalScope';
+﻿import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
+import { writeAuditLog } from '@/lib/supabase/audit';
+import { PRIMARY_FESTIVAL_ID } from '@/lib/festival/scope';
 import {
   FestivalBulkImportService,
   normalizeDobValue,
@@ -10,6 +10,7 @@ import {
   type BulkImportPreviewResult,
   type ParsedParticipantRow,
 } from '@/services/festivalBulkImportService';
+import type { Json } from '@/types/supabase';
 
 export type ErpAuthType = 'NONE' | 'BEARER' | 'API_KEY_HEADER' | 'BASIC';
 
@@ -92,10 +93,8 @@ function getEncryptionKey(): Buffer {
     process.env.QR_SIGNING_SECRET ||
     process.env.PARTICIPANT_SESSION_SECRET ||
     process.env.SUPER_ADMIN_BOOTSTRAP_SECRET ||
-    process.env.FIREBASE_ADMIN_PRIVATE_KEY ||
-    (process.env.NODE_ENV !== 'production' || Boolean(process.env.FIRESTORE_EMULATOR_HOST)
-      ? 'festio-local-dev-erp-encryption-key-v1'
-      : '');
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    (process.env.NODE_ENV !== 'production' ? 'festio-local-dev-erp-encryption-key-v1' : '');
 
   if (!rawSecret) {
     throw new Error(
@@ -133,8 +132,8 @@ export function decryptErpSecret(ciphertext: string): string {
 function maskSecret(secret: string): string {
   const clean = secret.trim();
   if (!clean) return '';
-  if (clean.length <= 4) return '••••';
-  return `••••${clean.slice(-4)}`;
+  if (clean.length <= 4) return 'â€¢â€¢â€¢â€¢';
+  return `â€¢â€¢â€¢â€¢${clean.slice(-4)}`;
 }
 
 function isPrivateOrBlockedHostname(hostname: string): boolean {
@@ -179,8 +178,7 @@ export function validateErpEndpointUrl(rawUrl: string): URL {
     throw new Error('Validation Error: Invalid ERP Endpoint URL format.');
   }
 
-  const allowLocalHttp =
-    process.env.NODE_ENV !== 'production' || Boolean(process.env.FIRESTORE_EMULATOR_HOST?.trim());
+  const allowLocalHttp = process.env.NODE_ENV !== 'production';
 
   if (parsed.protocol !== 'https:' && !(allowLocalHttp && parsed.protocol === 'http:')) {
     throw new Error('Security Error: ERP Endpoint URL must use HTTPS.');
@@ -338,6 +336,8 @@ export function mapErpRecordsToParticipantRows(
   });
 }
 
+const ERP_SETTINGS_KEY = 'erpIntegration';
+
 export class ErpIntegrationService {
   static isEncryptionConfigured(): boolean {
     try {
@@ -348,8 +348,18 @@ export class ErpIntegrationService {
     }
   }
 
-  private static getConfigDocRef(db: FirebaseFirestore.Firestore, scope: FestivalScopeTarget) {
-    return getAdminFestivalDoc(db, scope, 'privateSettings', 'erpIntegration');
+  private static async readStoredConfig(): Promise<StoredErpIntegrationDoc | null> {
+    const admin = getSupabaseAdmin();
+    if (!admin) throw new Error('Database Service Unavailable.');
+    const { data, error } = await admin
+      .from('settings')
+      .select('value')
+      .eq('key', ERP_SETTINGS_KEY)
+      .maybeSingle();
+    if (error) throw new Error(`Database Error: ${error.message}`);
+    return data?.value && typeof data.value === 'object'
+      ? (data.value as unknown as StoredErpIntegrationDoc)
+      : null;
   }
 
   private static toPublicConfig(doc?: StoredErpIntegrationDoc | null): ErpIntegrationPublicConfig {
@@ -374,20 +384,17 @@ export class ErpIntegrationService {
     };
   }
 
-  static async getConfig(scope: FestivalScopeTarget): Promise<ErpIntegrationPublicConfig> {
-    const db = getAdminDb();
-    if (!db) throw new Error('Database Service Unavailable.');
-    const snap = await this.getConfigDocRef(db, scope).get();
-    return this.toPublicConfig(snap.exists ? (snap.data() as StoredErpIntegrationDoc) : null);
+  static async getConfig(): Promise<ErpIntegrationPublicConfig> {
+    const stored = await this.readStoredConfig();
+    return this.toPublicConfig(stored);
   }
 
   static async saveConfig(
-    scope: FestivalScopeTarget,
     input: ErpConfigSaveInput,
     actor: { uid: string; email: string }
   ): Promise<ErpIntegrationPublicConfig> {
-    const db = getAdminDb();
-    if (!db) throw new Error('Database Service Unavailable.');
+    const admin = getSupabaseAdmin();
+    if (!admin) throw new Error('Database Service Unavailable.');
 
     if (input.endpointUrl.trim()) {
       validateErpEndpointUrl(input.endpointUrl);
@@ -395,9 +402,7 @@ export class ErpIntegrationService {
       throw new Error('Validation Error: Endpoint URL is required when ERP integration is enabled.');
     }
 
-    const docRef = this.getConfigDocRef(db, scope);
-    const existingSnap = await docRef.get();
-    const existing = existingSnap.exists ? (existingSnap.data() as StoredErpIntegrationDoc) : null;
+    const existing = await this.readStoredConfig();
 
     let secretEncrypted = existing?.secretEncrypted || '';
     let secretPreview = existing?.secretPreview || '';
@@ -437,14 +442,25 @@ export class ErpIntegrationService {
       updatedBy: actor.uid,
     };
 
-    await docRef.set(nextDoc, { merge: true });
-    await db.collection('auditLogs').doc().set({
+    const { error: upsertErr } = await admin.from('settings').upsert(
+      {
+        key: ERP_SETTINGS_KEY,
+        value: nextDoc as unknown as NonNullable<Json>,
+        is_public: false,
+        updated_at: now,
+        updated_by: actor.uid,
+      },
+      { onConflict: 'key' }
+    );
+    if (upsertErr) throw new Error(`Database Error: ${upsertErr.message}`);
+
+    await writeAuditLog(admin, {
       action: 'UPDATE_ERP_INTEGRATION_CONFIG',
       actorId: actor.uid,
       actorEmail: actor.email,
       actorRole: 'SUPER_ADMIN',
-      targetCollection: 'festivals',
-      targetDocId: scope.festivalId,
+      targetCollection: 'settings',
+      targetDocId: PRIMARY_FESTIVAL_ID,
       details: {
         providerLabel: nextDoc.providerLabel,
         endpointUrl: nextDoc.endpointUrl,
@@ -502,7 +518,6 @@ export class ErpIntegrationService {
   }
 
   static async testConnection(
-    scope: FestivalScopeTarget,
     override?: ErpConfigSaveInput
   ): Promise<{
     ok: true;
@@ -510,10 +525,7 @@ export class ErpIntegrationService {
     sampleKeys: string[];
     sampleRecords: Array<Record<string, unknown>>;
   }> {
-    const db = getAdminDb();
-    if (!db) throw new Error('Database Service Unavailable.');
-    const snap = await this.getConfigDocRef(db, scope).get();
-    const existing = snap.exists ? (snap.data() as StoredErpIntegrationDoc) : null;
+    const existing = await this.readStoredConfig();
 
     const effective: StoredErpIntegrationDoc = {
       ...this.toPublicConfig(existing),
@@ -542,20 +554,14 @@ export class ErpIntegrationService {
     };
   }
 
-  static async previewSync(
-    scope: FestivalScopeTarget
-  ): Promise<BulkImportPreviewResult & { fetchedCount: number }> {
-    const db = getAdminDb();
-    if (!db) throw new Error('Database Service Unavailable.');
-
-    const snap = await this.getConfigDocRef(db, scope).get();
-    if (!snap.exists) {
+  static async previewSync(): Promise<BulkImportPreviewResult & { fetchedCount: number }> {
+    const stored = await this.readStoredConfig();
+    if (!stored) {
       throw new Error('Validation Error: Save your ERP connection configuration before syncing.');
     }
-    const stored = snap.data() as StoredErpIntegrationDoc;
     const records = await this.fetchErpRecords(stored);
     const participants = mapErpRecordsToParticipantRows(records, this.toPublicConfig(stored));
-    const existing = await FestivalBulkImportService.loadExistingSnapshot(db, scope);
+    const existing = await FestivalBulkImportService.loadExistingSnapshot();
 
     const planned = planBulkImport(
       {
@@ -575,23 +581,20 @@ export class ErpIntegrationService {
   }
 
   static async commitSync(
-    scope: FestivalScopeTarget,
     actor: { uid: string; email: string }
   ): Promise<BulkImportCommitResult & { fetchedCount: number }> {
-    const db = getAdminDb();
-    if (!db) throw new Error('Database Service Unavailable.');
+    const admin = getSupabaseAdmin();
+    if (!admin) throw new Error('Database Service Unavailable.');
 
-    const docRef = this.getConfigDocRef(db, scope);
-    const snap = await docRef.get();
-    if (!snap.exists) {
+    const stored = await this.readStoredConfig();
+    if (!stored) {
       throw new Error('Validation Error: Save your ERP connection configuration before syncing.');
     }
-    const stored = snap.data() as StoredErpIntegrationDoc;
 
     try {
       const records = await this.fetchErpRecords(stored);
       const participants = mapErpRecordsToParticipantRows(records, this.toPublicConfig(stored));
-      const existing = await FestivalBulkImportService.loadExistingSnapshot(db, scope);
+      const existing = await FestivalBulkImportService.loadExistingSnapshot();
       const planned = planBulkImport(
         {
           categories: [],
@@ -604,8 +607,6 @@ export class ErpIntegrationService {
       );
 
       const result = await FestivalBulkImportService.commitPlannedData({
-        db,
-        scope,
         planned,
         actor,
         auditAction: 'ERP_SYNC_PARTICIPANTS',
@@ -615,26 +616,44 @@ export class ErpIntegrationService {
         },
       });
 
+      const now = new Date().toISOString();
       const summary = `Fetched ${records.length}, added ${result.createdCounts.participants}, skipped ${result.summary.participants.skippedDuplicates}.`;
-      await docRef.set(
+      const updatedDoc: StoredErpIntegrationDoc = {
+        ...stored,
+        lastSyncAt: now,
+        lastSyncStatus: 'SUCCESS',
+        lastSyncSummary: summary,
+      };
+      await admin.from('settings').upsert(
         {
-          lastSyncAt: new Date().toISOString(),
-          lastSyncStatus: 'SUCCESS',
-          lastSyncSummary: summary,
+          key: ERP_SETTINGS_KEY,
+          value: updatedDoc as unknown as NonNullable<Json>,
+          is_public: false,
+          updated_at: now,
+          updated_by: actor.uid,
         },
-        { merge: true }
+        { onConflict: 'key' }
       );
 
       return { ...result, fetchedCount: records.length };
     } catch (err) {
+      const now = new Date().toISOString();
       const message = err instanceof Error ? err.message : 'ERP sync failed.';
-      await docRef.set(
+      const errDoc: StoredErpIntegrationDoc = {
+        ...stored,
+        lastSyncAt: now,
+        lastSyncStatus: 'ERROR',
+        lastSyncSummary: message.slice(0, 240),
+      };
+      await admin.from('settings').upsert(
         {
-          lastSyncAt: new Date().toISOString(),
-          lastSyncStatus: 'ERROR',
-          lastSyncSummary: message.slice(0, 240),
+          key: ERP_SETTINGS_KEY,
+          value: errDoc as unknown as NonNullable<Json>,
+          is_public: false,
+          updated_at: now,
+          updated_by: actor.uid,
         },
-        { merge: true }
+        { onConflict: 'key' }
       );
       throw err;
     }

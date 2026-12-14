@@ -1,49 +1,50 @@
-import { randomUUID } from 'crypto';
-import { getAdminDb } from '@/lib/firebase/admin';
-import { getAdminFestivalCollection, getAdminFestivalDoc } from '@/lib/firebase/festivalApiScope';
-import { resolveFestivalScope, type FestivalScopeTarget } from '@/lib/firebase/festivalScope';
+﻿import { randomUUID } from 'crypto';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import type { VerifiedUserContext } from '@/services/authService';
 import {
   getKolkataDateInput,
   resolveCompetitionScheduleStatus,
-  shouldScheduleBecomeLive
+  shouldScheduleBecomeLive,
 } from '@/domain/scheduleStatus';
+import type { Json } from '@/types/supabase';
 
 export class CompetitionScheduleService {
-  /**
-   * Idempotently promotes due schedule slots to LIVE using festival-local
-   * Asia/Kolkata date/time. Completion is deliberately never inferred from endTime.
-   */
   static async activateDueSlots(
     now: Date = new Date(),
-    scope: FestivalScopeTarget = resolveFestivalScope(null)
+    _scope?: unknown
   ): Promise<{
     checkedAt: string;
     activatedSlots: number;
     competitionsMarkedLive: number;
   }> {
-    const db = getAdminDb();
-    if (!db) throw new Error('Database Unavailable: Cannot synchronize competition schedules.');
+    const admin = getSupabaseAdmin();
+    if (!admin) throw new Error('Database Unavailable: Cannot synchronize competition schedules.');
 
     const nowMs = now.getTime();
     const nowIso = now.toISOString();
-    // Query only today's timetable in India time; this keeps frequent portal polling efficient.
     const todayDate = getKolkataDateInput(now);
-    const dueSnapshot = await getAdminFestivalCollection(db, scope, 'schedules').where('date', '==', todayDate).get();
+
+    const { data: dueSlots } = await admin
+      .from('schedules')
+      .select('*')
+      .eq('date', todayDate);
+
     const dueCompetitionIds = new Set<string>();
     const liveSlotCompetitionIds = new Set<string>();
 
-    for (const slotDoc of dueSnapshot.docs) {
-      const slot = slotDoc.data();
-      const compId = String(slot.competitionId || '').trim();
+    for (const slot of dueSlots || []) {
+      const compId = String(slot.competition_id || '').trim();
       if (!compId) continue;
       const slotStatus = String(slot.status || '');
       if (
-        shouldScheduleBecomeLive({
-          date: String(slot.date || ''),
-          startTime: String(slot.startTime || ''),
-          status: slotStatus
-        }, nowMs)
+        shouldScheduleBecomeLive(
+          {
+            date: String(slot.date || ''),
+            startTime: String(slot.start_time || ''),
+            status: slotStatus,
+          },
+          nowMs
+        )
       ) {
         dueCompetitionIds.add(compId);
       } else if (slotStatus === 'LIVE') {
@@ -51,84 +52,88 @@ export class CompetitionScheduleService {
       }
     }
 
-    // Only verify already-LIVE slots that are missing from dueCompetitionIds, and avoid
-    // opening transactions when their parent competition is already marked LIVE/COMPLETED.
-    const unverifiedLiveIds = Array.from(liveSlotCompetitionIds).filter(id => !dueCompetitionIds.has(id));
+    const unverifiedLiveIds = Array.from(liveSlotCompetitionIds).filter(
+      (id) => !dueCompetitionIds.has(id)
+    );
     if (unverifiedLiveIds.length > 0) {
-      const compRefs = unverifiedLiveIds.map(id => getAdminFestivalDoc(db, scope, 'competitions', id));
-      const compSnaps = await db.getAll(...compRefs);
-      compSnaps.forEach((snap, idx) => {
-        if (!snap.exists) return;
-        const scheduleStatus = String(snap.data()?.scheduleStatus || '');
-        if (scheduleStatus !== 'LIVE' && scheduleStatus !== 'COMPLETED') {
-          dueCompetitionIds.add(unverifiedLiveIds[idx]);
+      const { data: compRows } = await admin
+        .from('competitions')
+        .select('id, schedule_status')
+        .in('id', unverifiedLiveIds);
+      for (const comp of compRows || []) {
+        if (comp.schedule_status !== 'LIVE' && comp.schedule_status !== 'COMPLETED') {
+          dueCompetitionIds.add(comp.id);
         }
-      });
+      }
     }
 
     let activatedSlots = 0;
     let competitionsMarkedLive = 0;
 
     for (const competitionId of dueCompetitionIds) {
-      const result = await db.runTransaction(async transaction => {
-        const competitionRef = getAdminFestivalDoc(db, scope, 'competitions', competitionId);
-        const slotsQuery = getAdminFestivalCollection(db, scope, 'schedules').where('competitionId', '==', competitionId);
-        const [competitionSnapshot, slotsSnapshot] = await Promise.all([
-          transaction.get(competitionRef),
-          transaction.get(slotsQuery)
-        ]);
+      const [{ data: comp }, { data: slots }] = await Promise.all([
+        admin.from('competitions').select('*').eq('id', competitionId).maybeSingle(),
+        admin.from('schedules').select('*').eq('competition_id', competitionId),
+      ]);
 
-        if (!competitionSnapshot.exists) return { activated: 0, markedLive: false };
-        const competition = competitionSnapshot.data() || {};
-        if (competition.scheduleStatus === 'COMPLETED') return { activated: 0, markedLive: false };
+      if (!comp || comp.schedule_status === 'COMPLETED') continue;
 
-        let activated = 0;
-        const projectedStatuses: string[] = [];
-        for (const slotDoc of slotsSnapshot.docs) {
-          const slot = slotDoc.data();
-          if (shouldScheduleBecomeLive({
-            date: String(slot.date || ''),
-            startTime: String(slot.startTime || ''),
-            status: String(slot.status || '')
-          }, nowMs)) {
-            transaction.update(slotDoc.ref, { status: 'LIVE', updatedAt: nowIso });
-            projectedStatuses.push('LIVE');
-            activated += 1;
-          } else {
-            projectedStatuses.push(String(slot.status || 'SCHEDULED'));
-          }
+      let activated = 0;
+      const projectedStatuses: string[] = [];
+      const toActivateIds: string[] = [];
+
+      for (const slot of slots || []) {
+        if (
+          shouldScheduleBecomeLive(
+            {
+              date: String(slot.date || ''),
+              startTime: String(slot.start_time || ''),
+              status: String(slot.status || ''),
+            },
+            nowMs
+          )
+        ) {
+          toActivateIds.push(slot.id);
+          projectedStatuses.push('LIVE');
+          activated += 1;
+        } else {
+          projectedStatuses.push(String(slot.status || 'SCHEDULED'));
         }
+      }
 
-        const nextStatus = resolveCompetitionScheduleStatus(projectedStatuses);
-        const markedLive = nextStatus === 'LIVE' && competition.scheduleStatus !== 'LIVE';
-        if (nextStatus !== competition.scheduleStatus && nextStatus !== 'COMPLETED') {
-          transaction.update(competitionRef, {
-            scheduleStatus: nextStatus,
-            ...(nextStatus === 'LIVE' && !competition.scheduleStartedAt ? { scheduleStartedAt: nowIso } : {}),
-            updatedAt: nowIso
-          });
-        }
+      if (toActivateIds.length > 0) {
+        await admin
+          .from('schedules')
+          .update({ status: 'LIVE', updated_at: nowIso })
+          .in('id', toActivateIds);
+      }
 
-        return { activated, markedLive };
-      });
+      const nextStatus = resolveCompetitionScheduleStatus(projectedStatuses);
+      const markedLive = nextStatus === 'LIVE' && comp.schedule_status !== 'LIVE';
+      if (nextStatus !== comp.schedule_status && nextStatus !== 'COMPLETED') {
+        await admin
+          .from('competitions')
+          .update({
+            schedule_status: nextStatus,
+            ...(nextStatus === 'LIVE' && !comp.schedule_started_at
+              ? { schedule_started_at: nowIso }
+              : {}),
+            updated_at: nowIso,
+          })
+          .eq('id', competitionId);
+      }
 
-      activatedSlots += result.activated;
-      if (result.markedLive) competitionsMarkedLive += 1;
+      activatedSlots += activated;
+      if (markedLive) competitionsMarkedLive += 1;
     }
 
     return { checkedAt: nowIso, activatedSlots, competitionsMarkedLive };
   }
 
-  /**
-   * A Green Room Admin/Staff member confirms the whole competition is over.
-   * The operation updates all schedule slots and the parent competition atomically.
-   */
   static async completeCompetition(
     competitionId: string,
     operator: VerifiedUserContext,
-    scope: FestivalScopeTarget = resolveFestivalScope(
-      operator.festivalId ? { id: operator.festivalId, slug: operator.festivalSlug, isLegacyRoot: false } : null
-    )
+    _scope?: unknown
   ): Promise<{
     competitionId: string;
     scheduleStatus: 'COMPLETED';
@@ -140,91 +145,85 @@ export class CompetitionScheduleService {
       throw new Error('Validation Error: competitionId is required.');
     }
 
-    const db = getAdminDb();
-    if (!db) throw new Error('Database Unavailable: Cannot complete the competition.');
+    const admin = getSupabaseAdmin();
+    if (!admin) throw new Error('Database Unavailable: Cannot complete the competition.');
 
     const now = new Date().toISOString();
-    const result = await db.runTransaction(async transaction => {
-      const competitionRef = getAdminFestivalDoc(db, scope, 'competitions', competitionId);
-      const slotsQuery = getAdminFestivalCollection(db, scope, 'schedules').where('competitionId', '==', competitionId);
-      const [competitionSnapshot, slotsSnapshot] = await Promise.all([
-        transaction.get(competitionRef),
-        transaction.get(slotsQuery)
-      ]);
+    const [{ data: comp }, { data: slots }] = await Promise.all([
+      admin.from('competitions').select('*').eq('id', competitionId).maybeSingle(),
+      admin.from('schedules').select('*').eq('competition_id', competitionId),
+    ]);
 
-      if (!competitionSnapshot.exists) {
-        throw new Error(`Not Found: Competition "${competitionId}" does not exist.`);
-      }
-      if (slotsSnapshot.empty) {
-        throw new Error('Validation Error: Add a schedule slot before confirming this competition as completed.');
-      }
+    if (!comp) {
+      throw new Error(`Not Found: Competition "${competitionId}" does not exist.`);
+    }
+    if (!slots || slots.length === 0) {
+      throw new Error('Validation Error: Add a schedule slot before confirming this competition as completed.');
+    }
 
-      const competition = competitionSnapshot.data() || {};
-      const allCompleted = slotsSnapshot.docs.every(slotDoc => slotDoc.data().status === 'COMPLETED');
-      if (competition.scheduleStatus === 'COMPLETED' && allCompleted) {
-        return {
-          completedSlots: slotsSnapshot.size,
-          alreadyCompleted: true,
-          completedAt: String(competition.scheduleCompletedAt || now)
-        };
-      }
-
-      for (const slotDoc of slotsSnapshot.docs) {
-        if (slotDoc.data().status !== 'COMPLETED') {
-          transaction.update(slotDoc.ref, { status: 'COMPLETED', completedAt: now, updatedAt: now });
-        }
-      }
-
-      transaction.update(competitionRef, {
+    const allCompleted = slots.every((s) => s.status === 'COMPLETED');
+    if (comp.schedule_status === 'COMPLETED' && allCompleted) {
+      return {
+        competitionId,
         scheduleStatus: 'COMPLETED',
-        scheduleCompletedAt: now,
-        scheduleCompletedBy: operator.uid,
-        updatedAt: now
-      });
+        completedAt: comp.schedule_completed_at || now,
+        completedSlots: slots.length,
+        alreadyCompleted: true,
+      };
+    }
 
-      const auditRef = getAdminFestivalDoc(db, scope, 'auditLogs', randomUUID());
-      transaction.set(auditRef, {
-        action: 'COMPETITION_MARKED_COMPLETED',
-        actorId: operator.uid,
-        actorEmail: operator.email,
-        actorRole: operator.role,
-        targetCollection: 'competitions',
-        targetDocId: competitionId,
-        details: {
-          competitionCode: competition.code || '',
-          competitionName: competition.name || '',
-          previousScheduleStatus: competition.scheduleStatus || 'SCHEDULED',
-          previousSlotStatuses: slotsSnapshot.docs.map(slotDoc => ({
-            slotId: slotDoc.id,
-            status: String(slotDoc.data().status || 'SCHEDULED')
-          })),
-          completedSlots: slotsSnapshot.size
-        },
-        timestamp: now
-      });
+    const pendingSlotIds = slots.filter((s) => s.status !== 'COMPLETED').map((s) => s.id);
+    if (pendingSlotIds.length > 0) {
+      await admin
+        .from('schedules')
+        .update({ status: 'COMPLETED', updated_at: now })
+        .in('id', pendingSlotIds);
+    }
 
-      return { completedSlots: slotsSnapshot.size, alreadyCompleted: false, completedAt: now };
+    await admin
+      .from('competitions')
+      .update({
+        schedule_status: 'COMPLETED',
+        schedule_completed_at: now,
+        schedule_completed_by: operator.uid,
+        updated_at: now,
+      })
+      .eq('id', competitionId);
+
+    await admin.from('audit_logs').insert({
+      id: randomUUID(),
+      action: 'COMPETITION_MARKED_COMPLETED',
+      actor_id: operator.uid,
+      actor_email: operator.email,
+      actor_role: operator.role,
+      target_collection: 'competitions',
+      target_doc_id: competitionId,
+      details: {
+        competitionCode: comp.code || '',
+        competitionName: comp.name || '',
+        previousScheduleStatus: comp.schedule_status || 'SCHEDULED',
+        previousSlotStatuses: slots.map((s) => ({
+          slotId: s.id,
+          status: String(s.status || 'SCHEDULED'),
+        })),
+        completedSlots: slots.length,
+      } as NonNullable<Json>,
+      timestamp: now,
     });
 
     return {
       competitionId,
       scheduleStatus: 'COMPLETED',
-      completedAt: result.completedAt,
-      completedSlots: result.completedSlots,
-      alreadyCompleted: result.alreadyCompleted
+      completedAt: now,
+      completedSlots: slots.length,
+      alreadyCompleted: false,
     };
   }
 
-  /**
-   * Reverses the most recent, unreverted Green Room completion.
-   * Original per-slot states are restored from the completion audit record.
-   */
   static async reopenCompetition(
     competitionId: string,
     operator: VerifiedUserContext,
-    scope: FestivalScopeTarget = resolveFestivalScope(
-      operator.festivalId ? { id: operator.festivalId, slug: operator.festivalSlug, isLegacyRoot: false } : null
-    )
+    _scope?: unknown
   ): Promise<{
     competitionId: string;
     scheduleStatus: 'SCHEDULED' | 'LIVE';
@@ -235,107 +234,109 @@ export class CompetitionScheduleService {
       throw new Error('Validation Error: competitionId is required.');
     }
 
-    const db = getAdminDb();
-    if (!db) throw new Error('Database Unavailable: Cannot reopen the competition.');
+    const admin = getSupabaseAdmin();
+    if (!admin) throw new Error('Database Unavailable: Cannot reopen the competition.');
 
     const now = new Date().toISOString();
-    const result = await db.runTransaction(async transaction => {
-      const competitionRef = getAdminFestivalDoc(db, scope, 'competitions', competitionId);
-      const slotsQuery = getAdminFestivalCollection(db, scope, 'schedules').where('competitionId', '==', competitionId);
-      // Query by the single-field targetDocId index, then filter/sort locally.
-      // This avoids requiring a new Firestore composite index for recovery.
-      const auditQuery = getAdminFestivalCollection(db, scope, 'auditLogs')
-        .where('targetDocId', '==', competitionId);
+    const [{ data: comp }, { data: slots }, { data: audits }] = await Promise.all([
+      admin.from('competitions').select('*').eq('id', competitionId).maybeSingle(),
+      admin.from('schedules').select('*').eq('competition_id', competitionId),
+      admin
+        .from('audit_logs')
+        .select('*')
+        .eq('target_doc_id', competitionId)
+        .eq('action', 'COMPETITION_MARKED_COMPLETED')
+        .order('timestamp', { ascending: false }),
+    ]);
 
-      const [competitionSnapshot, slotsSnapshot, auditSnapshot] = await Promise.all([
-        transaction.get(competitionRef),
-        transaction.get(slotsQuery),
-        transaction.get(auditQuery)
-      ]);
+    if (!comp) {
+      throw new Error(`Not Found: Competition "${competitionId}" does not exist.`);
+    }
+    if (comp.schedule_status !== 'COMPLETED') {
+      throw new Error('Conflict: This competition is not marked COMPLETED.');
+    }
+    if (!slots || slots.length === 0) {
+      throw new Error('Validation Error: No schedule slots were found for this competition.');
+    }
 
-      if (!competitionSnapshot.exists) {
-        throw new Error(`Not Found: Competition "${competitionId}" does not exist.`);
-      }
-      const competition = competitionSnapshot.data() || {};
-      if (competition.scheduleStatus !== 'COMPLETED') {
-        throw new Error('Conflict: This competition is not marked COMPLETED.');
-      }
-      if (slotsSnapshot.empty) {
-        throw new Error('Validation Error: No schedule slots were found for this competition.');
-      }
-
-      const completionLog = auditSnapshot.docs
-        .filter(doc => doc.data().action === 'COMPETITION_MARKED_COMPLETED' && !doc.data().revertedAt)
-        .sort((a, b) => String(b.data().timestamp || '').localeCompare(String(a.data().timestamp || '')))[0];
-      if (!completionLog) {
-        throw new Error('Conflict: No active completion audit record was found. Contact the Chief Admin before changing this competition.');
-      }
-
-      const audit = completionLog.data();
-      const previousSlotStatuses = Array.isArray(audit.details?.previousSlotStatuses)
-        ? audit.details.previousSlotStatuses as Array<{ slotId: string; status: string }>
-        : null;
-      const statusBySlotId = new Map(
-        (previousSlotStatuses || []).map(item => [item.slotId, item.status])
-      );
-      const fallbackStatus = audit.details?.previousScheduleStatus === 'LIVE' ? 'LIVE' : 'SCHEDULED';
-
-      for (const slotDoc of slotsSnapshot.docs) {
-        const restoredStatus = statusBySlotId.get(slotDoc.id) || fallbackStatus;
-        if (restoredStatus !== 'LIVE' && restoredStatus !== 'SCHEDULED') {
-          throw new Error(`Conflict: Invalid previous status recorded for schedule slot "${slotDoc.id}".`);
-        }
-        transaction.update(slotDoc.ref, {
-          status: restoredStatus,
-          completedAt: null,
-          updatedAt: now
-        });
-      }
-
-      const restoredStatuses = slotsSnapshot.docs.map(slotDoc =>
-        statusBySlotId.get(slotDoc.id) || fallbackStatus
-      );
-      const restoredCompetitionStatus = restoredStatuses.some(status => status === 'LIVE') ? 'LIVE' : 'SCHEDULED';
-
-      transaction.update(competitionRef, {
-        scheduleStatus: restoredCompetitionStatus,
-        scheduleCompletedAt: null,
-        scheduleCompletedBy: null,
-        updatedAt: now
-      });
-      transaction.update(completionLog.ref, {
-        revertedAt: now,
-        revertedBy: operator.uid,
-        revertedByRole: operator.role
-      });
-
-      const undoAuditRef = getAdminFestivalDoc(db, scope, 'auditLogs', randomUUID());
-      transaction.set(undoAuditRef, {
-        action: 'COMPETITION_COMPLETION_REVERTED',
-        actorId: operator.uid,
-        actorEmail: operator.email,
-        actorRole: operator.role,
-        targetCollection: 'competitions',
-        targetDocId: competitionId,
-        details: {
-          competitionCode: competition.code || '',
-          competitionName: competition.name || '',
-          restoredScheduleStatus: restoredCompetitionStatus,
-          restoredSlots: slotsSnapshot.size,
-          sourceCompletionAuditId: completionLog.id
-        },
-        timestamp: now
-      });
-
-      return { restoredSlots: slotsSnapshot.size, scheduleStatus: restoredCompetitionStatus as 'LIVE' | 'SCHEDULED' };
+    const completionLog = (audits || []).find((row) => {
+      const details = (row.details || {}) as Record<string, unknown>;
+      return !details.revertedAt;
     });
+    if (!completionLog) {
+      throw new Error(
+        'Conflict: No active completion audit record was found. Contact the Chief Admin before changing this competition.'
+      );
+    }
+
+    const auditDetails = (completionLog.details || {}) as Record<string, unknown>;
+    const previousSlotStatuses = Array.isArray(auditDetails.previousSlotStatuses)
+      ? (auditDetails.previousSlotStatuses as Array<{ slotId: string; status: string }>)
+      : [];
+    const statusBySlotId = new Map(previousSlotStatuses.map((item) => [item.slotId, item.status]));
+    const fallbackStatus = auditDetails.previousScheduleStatus === 'LIVE' ? 'LIVE' : 'SCHEDULED';
+
+    for (const slot of slots) {
+      const restoredStatus = statusBySlotId.get(slot.id) || fallbackStatus;
+      if (restoredStatus !== 'LIVE' && restoredStatus !== 'SCHEDULED') {
+        throw new Error(`Conflict: Invalid previous status recorded for schedule slot "${slot.id}".`);
+      }
+      await admin
+        .from('schedules')
+        .update({ status: restoredStatus, updated_at: now })
+        .eq('id', slot.id);
+    }
+
+    const restoredStatuses = slots.map((s) => statusBySlotId.get(s.id) || fallbackStatus);
+    const restoredCompetitionStatus: 'LIVE' | 'SCHEDULED' = restoredStatuses.some((s) => s === 'LIVE')
+      ? 'LIVE'
+      : 'SCHEDULED';
+
+    await Promise.all([
+      admin
+        .from('competitions')
+        .update({
+          schedule_status: restoredCompetitionStatus,
+          schedule_completed_at: null,
+          schedule_completed_by: null,
+          updated_at: now,
+        })
+        .eq('id', competitionId),
+      admin
+        .from('audit_logs')
+        .update({
+          details: {
+            ...auditDetails,
+            revertedAt: now,
+            revertedBy: operator.uid,
+            revertedByRole: operator.role,
+          } as NonNullable<Json>,
+        })
+        .eq('id', completionLog.id),
+      admin.from('audit_logs').insert({
+        id: randomUUID(),
+        action: 'COMPETITION_COMPLETION_REVERTED',
+        actor_id: operator.uid,
+        actor_email: operator.email,
+        actor_role: operator.role,
+        target_collection: 'competitions',
+        target_doc_id: competitionId,
+        details: {
+          competitionCode: comp.code || '',
+          competitionName: comp.name || '',
+          restoredScheduleStatus: restoredCompetitionStatus,
+          restoredSlots: slots.length,
+          sourceCompletionAuditId: completionLog.id,
+        } as NonNullable<Json>,
+        timestamp: now,
+      }),
+    ]);
 
     return {
       competitionId,
-      scheduleStatus: result.scheduleStatus,
-      restoredSlots: result.restoredSlots,
-      restoredAt: now
+      scheduleStatus: restoredCompetitionStatus,
+      restoredSlots: slots.length,
+      restoredAt: now,
     };
   }
-
 }

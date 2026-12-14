@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { useFest } from '@/context/FestContext';
-import { auth } from '@/lib/firebase/client';
+import { getSupabaseAccessToken } from '@/lib/supabase/clientAuth';
 import { normalizeFestivalSettings } from '@/domain/festivalSettings';
 import {
   PUBLIC_SECTION_KEYS,
@@ -151,7 +151,8 @@ export function FestivalSettingsModal({ isOpen, onClose, initialTab }: Props) {
       setSaved(false);
 
       if (logoFile) {
-        if (!auth?.currentUser) throw new Error('Sign in as Festival Admin to upload the logo.');
+        const token = await getSupabaseAccessToken();
+        if (!token) throw new Error('Sign in as Festival Admin to upload the logo.');
         const extensionByType: Record<string, string> = {
           'image/png': 'png',
           'image/jpeg': 'jpg',
@@ -177,7 +178,6 @@ export function FestivalSettingsModal({ isOpen, onClose, initialTab }: Props) {
         ) {
           throw new Error('Selected file content does not match its image type.');
         }
-        const token = await auth.currentUser.getIdToken();
         const formData = new FormData();
         formData.append('file', logoFile);
         formData.append('kind', 'logo');

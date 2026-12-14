@@ -2,7 +2,6 @@ import { NextRequest, NextResponse } from 'next/server';
 import { AuthService } from '@/services/authService';
 import { FestivalService } from '@/services/festivalService';
 import { ScopedBackupService } from '@/services/scopedBackupService';
-import { resolveFestivalScope } from '@/lib/firebase/festivalScope';
 
 export async function GET(req: NextRequest) {
   try {
@@ -20,8 +19,7 @@ export async function GET(req: NextRequest) {
       if (!festival) {
         return NextResponse.json({ error: `Festival "${festivalId}" not found.` }, { status: 404 });
       }
-      const scope = resolveFestivalScope(festival);
-      const pkg = await ScopedBackupService.exportFestivalBackup(scope, superAdmin.uid);
+      const pkg = await ScopedBackupService.exportFestivalBackup(superAdmin.uid);
       return NextResponse.json(pkg, { status: 200 });
     }
 

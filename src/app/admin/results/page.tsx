@@ -8,8 +8,8 @@ import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
 import { Modal } from '@/components/ui/Modal';
 import { PosterStudioModal } from '@/components/domain/PosterStudioModal';
-import { db } from '@/lib/firebase/client';
-import { onSnapshot, query, where } from 'firebase/firestore';
+import { getSupabaseBrowserClient } from '@/lib/supabase/client';
+import { getSupabaseAccessToken } from '@/lib/supabase/clientAuth';
 import {
   CheckCircle2,
   Clock,
@@ -42,7 +42,7 @@ const formatAnnouncementTime = (iso?: string) => {
 };
 
 export default function ResultManagementPage() {
-  const { results, resultsSyncState, publishResult, unpublishResult, setResultAnnounced, confirmResultPositionsAndGrades, festCol, portalUrls } = useFest();
+  const { results, resultsSyncState, publishResult, unpublishResult, setResultAnnounced, confirmResultPositionsAndGrades, portalUrls } = useFest();
 
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
@@ -74,7 +74,7 @@ export default function ResultManagementPage() {
   const announcedCount = results.filter(r => r.announced === true).length;
   const pendingAnnouncementCount = results.filter(r => canTrackAnnouncement(r.resultStatus) && !r.announced).length;
 
-  // Keep open dialogs aligned with Firestore snapshots from other admin sessions.
+  // Keep open dialogs aligned with Realtime snapshots from other admin sessions.
   useEffect(() => {
     setSelectedResult(current => current ? results.find(result => result.id === current.id) || null : null);
     setPublishConfirmResult(current => current ? results.find(result => result.id === current.id) || null : null);
@@ -85,33 +85,59 @@ export default function ResultManagementPage() {
   // Match by registrationId so letters remain correct even if result ranks are reordered.
   useEffect(() => {
     setCodeLettersByRegistration({});
-    if (!selectedResult?.competitionId || !db) return;
+    const competitionId = selectedResult?.competitionId;
+    if (!competitionId) return;
+    let active = true;
 
-    const assignmentsQuery = query(
-      festCol(db, 'greenRoomAssignments'),
-      where('competitionId', '==', selectedResult.competitionId)
-    );
-
-    const unsubscribe = onSnapshot(
-      assignmentsQuery,
-      snapshot => {
+    const loadCodeLetters = async () => {
+      try {
+        const token = await getSupabaseAccessToken();
+        if (!token) return;
+        const res = await fetch(`/api/admin/green-room/roster?competitionId=${encodeURIComponent(competitionId)}`, {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !Array.isArray(data.roster) || !active) return;
         const next: Record<string, string> = {};
-        snapshot.docs.forEach(assignmentDoc => {
-          const assignment = assignmentDoc.data() as { registrationId?: string; codeLetter?: string };
+        for (const assignment of data.roster as Array<{ registrationId?: string; codeLetter?: string }>) {
           if (assignment.registrationId && assignment.codeLetter) {
             next[assignment.registrationId] = assignment.codeLetter;
           }
-        });
+        }
         setCodeLettersByRegistration(next);
-      },
-      error => {
+      } catch (error) {
         console.warn('[ResultsPage] Could not load Green Room Code Letters:', error);
-        setCodeLettersByRegistration({});
+        if (active) setCodeLettersByRegistration({});
       }
-    );
+    };
 
-    return () => unsubscribe();
-  }, [selectedResult?.competitionId, festCol]);
+    void loadCodeLetters();
+
+    const supabase = getSupabaseBrowserClient();
+    if (!supabase) return () => { active = false; };
+
+    const channel = supabase
+      .channel(`results-green-room-${competitionId}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'green_room_assignments',
+          filter: `competition_id=eq.${competitionId}`,
+        },
+        () => {
+          void loadCodeLetters();
+        }
+      )
+      .subscribe();
+
+    return () => {
+      active = false;
+      void supabase.removeChannel(channel);
+    };
+  }, [selectedResult?.competitionId]);
 
   const openPublishConfirm = (res: CompetitionResult) => {
     setMarkAnnouncedOnPublish(Boolean(res.announced));

@@ -1,10 +1,10 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { onAuthStateChanged } from 'firebase/auth';
 import { Copy, Download, Globe, Grid2X2, ImagePlus, Layers, Plus, Save, Trash2, Type, Upload, CheckCircle2, ArrowUp, ArrowDown, RefreshCw, AlertCircle, ShieldAlert } from 'lucide-react';
 import type { CompetitionResult, PosterConfig, PosterElement, PosterField, PosterTemplate, PosterWinnerContainer, PosterWinnerField, PosterWinnerLayer } from '@/types/fest';
-import { auth } from '@/lib/firebase/client';
+import { getSupabaseBrowserClient } from '@/lib/supabase/client';
+import { getSupabaseAccessToken } from '@/lib/supabase/clientAuth';
 import { useFest } from '@/context/FestContext';
 import { Button } from '@/components/ui/Button';
 import { Modal } from '@/components/ui/Modal';
@@ -22,7 +22,7 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
   return <label className="block space-y-1.5 text-xs font-medium text-slate-600"><span>{label}</span>{children}</label>;
 }
 async function templateRequest(method = 'GET', body?: unknown, extraHeaders?: Record<string, string>): Promise<PosterTemplate[]> {
-  const token = await auth?.currentUser?.getIdToken();
+  const token = await getSupabaseAccessToken();
   if (!token) throw new Error('Please sign in as an administrator to save templates.');
   const response = await fetch('/api/posters/templates', {
     method,
@@ -84,7 +84,8 @@ export function PosterTemplateEditor() {
   const layersAfterWinner = orderedCanvasLayers.filter(element => Boolean(config.winnerContainer) && element.y >= (config.winnerContainer?.y ?? 100));
   const renderCanvasLayer = (element: PosterElement) => <button type="button" key={element.id} className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2.5 text-left text-xs ${selectedId === element.id ? 'bg-blue-50 font-semibold text-blue-700' : 'text-slate-600 hover:bg-slate-50'}`} onClick={() => setSelectedId(element.id)}>{element.type === 'image' ? <ImagePlus className="h-3.5 w-3.5 shrink-0" /> : <Type className="h-3.5 w-3.5 shrink-0" />}<span className="truncate">{element.label}</span></button>;
   const refreshTemplates = useCallback(async (showLoading = false) => {
-    if (!auth?.currentUser) {
+    const token = await getSupabaseAccessToken();
+    if (!token) {
       const message = 'Sign in as an administrator to synchronize poster templates.';
       setTemplateSyncState('error');
       setTemplateSyncError(message);
@@ -123,14 +124,29 @@ export function PosterTemplateEditor() {
   }, [scopedHeaders]);
 
   useEffect(() => {
-    if (!auth) {
+    const supabase = getSupabaseBrowserClient();
+    if (!supabase) {
       setTemplatesLoading(false);
       setTemplateSyncState('error');
-      setTemplateSyncError('Firebase authentication is not available.');
+      setTemplateSyncError('Authentication service is not available.');
       return;
     }
-    const unsubscribe = onAuthStateChanged(auth, user => {
-      if (!user) {
+
+    const syncSession = async () => {
+      const token = await getSupabaseAccessToken();
+      if (!token) {
+        setTemplates([]);
+        setTemplatesLoading(false);
+        setTemplateSyncState('error');
+        setTemplateSyncError('Sign in as an administrator to load saved poster templates.');
+        return;
+      }
+      void refreshTemplates(true).catch(() => undefined);
+    };
+
+    void syncSession();
+    const { data: authSub } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (!session?.user) {
         setTemplates([]);
         setTemplatesLoading(false);
         setTemplateSyncState('error');
@@ -141,18 +157,20 @@ export function PosterTemplateEditor() {
     });
     let lastRefreshAt = Date.now();
     const refreshWhenVisible = (forceCheck = false) => {
-      if (document.visibilityState !== 'visible' || !auth?.currentUser) return;
+      if (document.visibilityState !== 'visible') return;
       const now = Date.now();
       if (!forceCheck && now - lastRefreshAt < 30_000) return;
       lastRefreshAt = now;
-      void refreshTemplates(false).catch(() => undefined);
+      void getSupabaseAccessToken().then((token) => {
+        if (token) void refreshTemplates(false).catch(() => undefined);
+      });
     };
     const onFocusOrVisible = () => refreshWhenVisible(false);
     window.addEventListener('focus', onFocusOrVisible);
     document.addEventListener('visibilitychange', onFocusOrVisible);
     const interval = window.setInterval(() => refreshWhenVisible(true), 120_000);
     return () => {
-      unsubscribe();
+      authSub.subscription.unsubscribe();
       window.removeEventListener('focus', onFocusOrVisible);
       document.removeEventListener('visibilitychange', onFocusOrVisible);
       window.clearInterval(interval);
@@ -265,7 +283,7 @@ export function PosterTemplateEditor() {
     if (!deleteTarget) return;
     const template = deleteTarget;
     void perform(`delete-template-${template.id}`, async () => {
-      const token = await auth?.currentUser?.getIdToken();
+      const token = await getSupabaseAccessToken();
       if (!token) throw new Error('Please sign in as an administrator to delete templates.');
       const response = await fetch(`/api/posters/templates?id=${encodeURIComponent(template.id)}`, {
         method: 'DELETE',

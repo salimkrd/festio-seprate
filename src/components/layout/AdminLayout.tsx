@@ -29,11 +29,10 @@ import {
 } from 'lucide-react';
 import { useFest } from '@/context/FestContext';
 import { FestivalLogo, FestivalStatusBadge } from '@/components/domain/FestivalBrand';
-import { DemoSandboxBanner } from '@/components/domain/DemoSandboxBanner';
 import { FestioPlatformBadge } from '@/components/brand/FestioLogo';
-import { auth, db } from '@/lib/firebase/client';
-import { onAuthStateChanged, signOut, User } from 'firebase/auth';
-import { doc, getDoc, onSnapshot } from 'firebase/firestore';
+import { getSupabaseBrowserClient } from '@/lib/supabase/client';
+import { getSupabaseAccessToken, signOutSupabase } from '@/lib/supabase/clientAuth';
+import type { User } from '@supabase/supabase-js';
 import { resolveFestivalLoginUrl } from '@/lib/authRoutes';
 
 interface AdminLayoutProps {
@@ -43,8 +42,8 @@ interface AdminLayoutProps {
 export const AdminLayout: React.FC<AdminLayoutProps> = ({ children }) => {
   const pathname = usePathname();
   const router = useRouter();
-  const { theme, themeSyncState, festival, festivalScope, portalUrls, festDoc } = useFest();
-  const loginRedirectRoute = resolveFestivalLoginUrl(festivalScope);
+  const { theme, themeSyncState, festival, portalUrls } = useFest();
+  const loginRedirectRoute = resolveFestivalLoginUrl();
   const adminBase = portalUrls.adminDashboard;
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -99,13 +98,17 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ children }) => {
   ], [adminBase, portalUrls.greenRoomPortal, effectiveThemeBuilderEnabled]);
 
   useEffect(() => {
-    if (!auth) {
+    const supabase = getSupabaseBrowserClient();
+    if (!supabase) {
       setAuthChecking(false);
       router.replace(loginRedirectRoute);
       return;
     }
 
-    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+    let active = true;
+
+    const verifyUser = async (user: User | null) => {
+      if (!active) return;
       if (!user) {
         setAuthorizedUser(null);
         setUserRole(null);
@@ -115,27 +118,10 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ children }) => {
       }
 
       try {
-        let tokenResult = await user.getIdTokenResult();
-        let role = tokenResult.claims.role as string | undefined;
-
-        if (role !== 'SUPER_ADMIN' && role !== 'ADMIN' && role !== 'GREEN_ROOM_STAFF') {
-          try {
-            const syncRes = await fetch('/api/auth/sync-claims', {
-              method: 'POST',
-              headers: { Authorization: 'Bearer ' + await user.getIdToken() }
-            });
-            if (syncRes.ok) {
-              tokenResult = await user.getIdTokenResult(true);
-              role = tokenResult.claims.role as string | undefined;
-            }
-          } catch (syncErr) {
-            console.warn('[AdminLayout] Claims auto-sync attempt error:', syncErr);
-          }
-        }
-
-        if (role !== 'SUPER_ADMIN' && role !== 'ADMIN' && role !== 'GREEN_ROOM_STAFF') {
-          console.warn('[AdminLayout] User is missing SUPER_ADMIN, ADMIN, or GREEN_ROOM_STAFF claim.');
-          if (auth) await signOut(auth);
+        const token = await getSupabaseAccessToken();
+        if (!token) {
+          await signOutSupabase();
+          if (!active) return;
           setAuthorizedUser(null);
           setUserRole(null);
           setAuthChecking(false);
@@ -143,123 +129,102 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ children }) => {
           return;
         }
 
-        // Validate authoritative Firestore user document.
-        if (db) {
-          const userDocSnap = await getDoc(doc(db, 'users', user.uid));
-          if (!userDocSnap.exists()) {
-            console.warn('[AdminLayout] Authoritative user document missing.');
-            if (auth) await signOut(auth);
-            setAuthorizedUser(null);
-            setUserRole(null);
-            setAuthChecking(false);
-            router.replace(loginRedirectRoute);
-            return;
-          }
+        const verifyRes = await fetch('/api/auth/staff-login', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({}),
+        });
+        const verifyData = await verifyRes.json().catch(() => ({}));
+        const role = String(verifyData.role || '') as 'SUPER_ADMIN' | 'ADMIN' | 'GREEN_ROOM_STAFF' | '';
 
-          const userData = userDocSnap.data();
-          const docRole = userData?.role;
-          if (
-            (docRole !== 'SUPER_ADMIN' && docRole !== 'ADMIN' && docRole !== 'GREEN_ROOM_STAFF') ||
-            userData?.status !== 'ACTIVE' ||
-            userData?.disabled === true
-          ) {
-            console.warn('[AdminLayout] User profile inactive, disabled, or unauthorized role.');
-            if (auth) await signOut(auth);
-            setAuthorizedUser(null);
-            setUserRole(null);
-            setAuthChecking(false);
-            router.replace(loginRedirectRoute);
-            return;
-          }
-          const userFestId = userData?.festivalId as string | undefined;
-          const userFestSlug = userData?.festivalSlug as string | undefined;
-          const userIsLegacyRoot = !userFestId || userFestId === 'default';
-
-          if (docRole !== 'SUPER_ADMIN') {
-            if (festivalScope.isLegacyRoot && !userIsLegacyRoot) {
-              if (userFestSlug && userFestSlug !== 'default') {
-                router.replace(
-                  docRole === 'GREEN_ROOM_STAFF'
-                    ? `/${encodeURIComponent(userFestSlug)}/admin/green-room`
-                    : `/${encodeURIComponent(userFestSlug)}/admin`
-                );
-                return;
-              }
-              console.warn('[AdminLayout] Scoped staff account cannot access primary festival admin.');
-              if (auth) await signOut(auth);
-              setAuthorizedUser(null);
-              setUserRole(null);
-              setAuthChecking(false);
-              router.replace(loginRedirectRoute);
-              return;
-            }
-            if (!festivalScope.isLegacyRoot && userFestId !== festivalScope.festivalId) {
-              if (userIsLegacyRoot) {
-                router.replace(docRole === 'GREEN_ROOM_STAFF' ? '/admin/green-room' : '/admin');
-                return;
-              }
-              if (userFestSlug && userFestSlug !== 'default') {
-                router.replace(
-                  docRole === 'GREEN_ROOM_STAFF'
-                    ? `/${encodeURIComponent(userFestSlug)}/admin/green-room`
-                    : `/${encodeURIComponent(userFestSlug)}/admin`
-                );
-                return;
-              }
-              console.warn('[AdminLayout] Staff account is not assigned to this festival.');
-              if (auth) await signOut(auth);
-              setAuthorizedUser(null);
-              setUserRole(null);
-              setAuthChecking(false);
-              router.replace(loginRedirectRoute);
-              return;
-            }
-          }
+        if (
+          !verifyRes.ok ||
+          !verifyData.success ||
+          (role !== 'SUPER_ADMIN' && role !== 'ADMIN' && role !== 'GREEN_ROOM_STAFF')
+        ) {
+          await signOutSupabase();
+          if (!active) return;
+          setAuthorizedUser(null);
+          setUserRole(null);
+          setAuthChecking(false);
+          router.replace(loginRedirectRoute);
+          return;
         }
 
-        const effectiveRole = role as 'SUPER_ADMIN' | 'ADMIN' | 'GREEN_ROOM_STAFF';
+        if (!active) return;
         setAuthorizedUser(user);
-        setUserRole(effectiveRole);
+        setUserRole(role);
         setAuthChecking(false);
 
-        // GREEN_ROOM_STAFF is restricted to the Green Room workspace.
-        if (effectiveRole === 'GREEN_ROOM_STAFF' && pathname && !pathname.startsWith(portalUrls.greenRoomPortal)) {
+        if (role === 'GREEN_ROOM_STAFF' && pathname && !pathname.startsWith(portalUrls.greenRoomPortal)) {
           router.replace(portalUrls.greenRoomPortal);
         }
       } catch (authErr) {
         console.warn('[AdminLayout] Auth verification error:', authErr);
-        if (auth) await signOut(auth);
+        await signOutSupabase();
+        if (!active) return;
         setAuthorizedUser(null);
         setUserRole(null);
         setAuthChecking(false);
         router.replace(loginRedirectRoute);
       }
+    };
+
+    void supabase.auth.getUser().then(({ data }) => {
+      void verifyUser(data.user ?? null);
     });
 
-    return () => unsubscribe();
-  }, [router, pathname, festivalScope.festivalId, festivalScope.isLegacyRoot, loginRedirectRoute, portalUrls.greenRoomPortal]);
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+      void verifyUser(session?.user ?? null);
+    });
+
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
+  }, [router, pathname, loginRedirectRoute, portalUrls.greenRoomPortal]);
 
   useEffect(() => {
-    if (!authorizedUser || (userRole !== 'ADMIN' && userRole !== 'SUPER_ADMIN') || !db) {
+    const supabase = getSupabaseBrowserClient();
+    if (!authorizedUser || (userRole !== 'ADMIN' && userRole !== 'SUPER_ADMIN') || !supabase) {
       return;
     }
 
-    const unsub = onSnapshot(
-      festDoc(db, 'settings', 'superAdminControls'),
-      snapshot => {
-        if (snapshot.exists()) {
-          setThemeBuilderEnabledFromControls(snapshot.data()?.themeBuilderEnabled === true);
-        } else {
-          setThemeBuilderEnabledFromControls(null);
+    let active = true;
+    const loadControls = async () => {
+      const token = await getSupabaseAccessToken();
+      if (!token || !active) return;
+      try {
+        const res = await fetch('/api/admin/theme', {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
+        });
+        const data = await res.json().catch(() => ({}));
+        if (active && res.ok) {
+          setThemeBuilderEnabledFromControls(Boolean(data.festival?.themeBuilderEnabled));
         }
-      },
-      () => {
-        setThemeBuilderEnabledFromControls(null);
+      } catch {
+        // ignore
       }
-    );
+    };
 
-    return () => unsub();
-  }, [authorizedUser, userRole, festDoc]);
+    void loadControls();
+
+    const ch = supabase
+      .channel('admin-controls-settings')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'settings' }, () => {
+        void loadControls();
+      })
+      .subscribe();
+
+    return () => {
+      active = false;
+      void supabase.removeChannel(ch);
+    };
+  }, [authorizedUser, userRole]);
 
   // Close the mobile drawer after navigation so it never remains over the new page.
   useEffect(() => {
@@ -289,7 +254,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ children }) => {
     setSigningOut(true);
 
     try {
-      if (auth) await signOut(auth);
+      await signOutSupabase();
       setAuthorizedUser(null);
       setMobileMenuOpen(false);
       router.replace(loginRedirectRoute);
@@ -471,7 +436,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ children }) => {
           <div className="flex shrink-0 items-center gap-2 sm:gap-3">
             <FestivalStatusBadge className="hidden md:inline-flex" />
             <Link
-              href={festivalScope.isLegacyRoot ? '/public' : portalUrls.publicHome}
+              href="/public"
               target="_blank"
               rel="noreferrer"
               className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-[#DCE4F7] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#1E1B4B] transition-colors hover:border-[#C7D2FE] hover:bg-[#EEF2FF]/70 hover:text-[#4F46E5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F46E5] focus-visible:ring-offset-2 sm:px-3.5"
@@ -508,7 +473,6 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ children }) => {
           </div>
         </header>
 
-        <DemoSandboxBanner />
         <main className="festio-app-main min-w-0 flex-1 p-4 sm:p-6 lg:p-8 print:m-0 print:p-0">
           {children}
         </main>

@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { AuthService } from '@/services/authService';
 import { ScoringProfileService } from '@/services/scoringProfileService';
-import { resolveApiFestivalScope } from '@/lib/firebase/festivalApiScope';
 import { SAHITHYOLSAV_LEGACY_SCORING_PROFILE } from '@/domain/scoring';
 import type { ScoringProfileSettings } from '@/domain/platformConfig';
 
@@ -15,9 +14,8 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized: Missing administrator token.' }, { status: 401 });
     }
 
-    const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = resolveApiFestivalScope(req, adminUser);
-    const data = await ScoringProfileService.listProfiles(scope);
+    await AuthService.assertAdmin(adminIdToken);
+    const data = await ScoringProfileService.listProfiles();
     return NextResponse.json(data, { status: 200 });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Failed to load scoring profiles.';
@@ -36,8 +34,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized: Missing administrator token.' }, { status: 401 });
     }
 
-    const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = resolveApiFestivalScope(req, adminUser);
+    await AuthService.assertAdmin(adminIdToken);
 
     const body = (await req.json().catch(() => null)) as
       | {
@@ -53,11 +50,10 @@ export async function POST(req: NextRequest) {
     }
 
     if (body.action === 'ACTIVATE_SAHITHYOLSAV') {
-      const activeProfile = await ScoringProfileService.activateProfile(
+      const activeProfile = await ScoringProfileService.activateProfileById({
         adminIdToken,
-        SAHITHYOLSAV_LEGACY_SCORING_PROFILE.id,
-        scope
-      );
+        profileId: SAHITHYOLSAV_LEGACY_SCORING_PROFILE.id,
+      });
       return NextResponse.json({ success: true, activeProfile }, { status: 200 });
     }
 
@@ -65,11 +61,10 @@ export async function POST(req: NextRequest) {
       if (!body.profileId || typeof body.profileId !== 'string') {
         return NextResponse.json({ error: 'Validation Error: profileId is required.' }, { status: 400 });
       }
-      const activeProfile = await ScoringProfileService.activateProfile(
+      const activeProfile = await ScoringProfileService.activateProfileById({
         adminIdToken,
-        body.profileId,
-        scope
-      );
+        profileId: body.profileId,
+      });
       return NextResponse.json({ success: true, activeProfile }, { status: 200 });
     }
 
@@ -77,13 +72,14 @@ export async function POST(req: NextRequest) {
       if (!body.profile || typeof body.profile !== 'object') {
         return NextResponse.json({ error: 'Validation Error: profile payload is required.' }, { status: 400 });
       }
-      const savedProfile = await ScoringProfileService.saveProfile(
+      const result = await ScoringProfileService.saveAndActivateProfile({
         adminIdToken,
-        body.profile,
-        body.activate !== false,
-        scope
-      );
-      return NextResponse.json({ success: true, profile: savedProfile }, { status: 200 });
+        profile: body.profile,
+        activate: body.activate !== false,
+      });
+      const savedProfile =
+        result.profiles.find((p) => p.id === body.profile?.id) || result.activeProfile;
+      return NextResponse.json({ success: true, profile: savedProfile, ...result }, { status: 200 });
     }
 
     return NextResponse.json({ error: 'Validation Error: Unsupported action.' }, { status: 400 });

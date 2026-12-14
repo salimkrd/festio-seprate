@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { AuthService } from '@/services/authService';
-import { resolveApiFestivalScope } from '@/lib/firebase/festivalApiScope';
 import { handleApiError } from '@/lib/apiErrorHelper';
 
 function extractToken(req: NextRequest, body?: unknown): string {
@@ -29,8 +28,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const caller = await AuthService.assertAdmin(adminIdToken);
-    const scope = resolveApiFestivalScope(req, caller);
+    await AuthService.assertAdmin(adminIdToken);
 
     const { email, password, displayName } = body;
     if (!email || !password || !displayName) {
@@ -44,7 +42,6 @@ export async function POST(req: NextRequest) {
       email,
       password,
       displayName,
-      scope
     });
 
     return NextResponse.json(

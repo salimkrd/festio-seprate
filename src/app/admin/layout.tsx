@@ -1,6 +1,4 @@
 import type { Metadata } from 'next';
-import { notFound } from 'next/navigation';
-import { isLegacyRootFestivalEnabled } from '@/lib/firebase/festivalScope';
 import { NOINDEX_ROBOTS } from '@/lib/seo';
 
 export const metadata: Metadata = {
@@ -8,9 +6,6 @@ export const metadata: Metadata = {
   robots: NOINDEX_ROBOTS,
 };
 
-export default function LegacyAdminLayout({ children }: { children: React.ReactNode }) {
-  if (!isLegacyRootFestivalEnabled()) {
-    notFound();
-  }
+export default function AdminRouteLayout({ children }: { children: React.ReactNode }) {
   return children;
 }

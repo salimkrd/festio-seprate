@@ -1,110 +1,112 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const harness = vi.hoisted(() => {
-  type Data = Record<string, unknown>;
-  type Filter = { field: string; value: unknown };
-  const documents = new Map<string, Data>();
-  const clone = <T,>(value: T): T => structuredClone(value);
+  type Row = Record<string, unknown>;
+  const tables = new Map<string, Row[]>();
+  const counters = new Map<string, number>();
 
-  const snapshot = (path: string) => ({
-    id: path.split('/').at(-1) || '',
-    exists: documents.has(path),
-    data: () => {
-      const value = documents.get(path);
-      return value ? clone(value) : undefined;
-    },
-  });
+  const getRows = (table: string): Row[] => {
+    if (!tables.has(table)) tables.set(table, []);
+    return tables.get(table)!;
+  };
 
-  const documentReference = (path: string) => ({
-    __path: path,
-    id: path.split('/').at(-1) || '',
-    get: async () => snapshot(path),
-    create: async (value: Data) => {
-      if (documents.has(path)) throw new Error('Document already exists: ' + path);
-      documents.set(path, clone(value));
-    },
-    set: async (value: Data, options?: { merge?: boolean }) => {
-      const next = options?.merge
-        ? { ...(documents.get(path) || {}), ...clone(value) }
-        : clone(value);
-      documents.set(path, next);
-    },
-    update: async (value: Data) => {
-      const previous = documents.get(path);
-      if (!previous) throw new Error('Document does not exist: ' + path);
-      documents.set(path, { ...previous, ...clone(value) });
-    },
-  });
+  const makeBuilder = (table: string) => {
+    const filters: Array<{ op: 'eq' | 'in'; col: string; val: unknown }> = [];
+    let pendingOp: 'select' | 'insert' | 'upsert' | 'update' = 'select';
+    let payload: Row | Row[] | null = null;
 
-  const queryReference = (path: string, filters: Filter[] = []) => ({
-    __queryPath: path,
-    where: (field: string, _operator: string, value: unknown) =>
-      queryReference(path, [...filters, { field, value }]),
-    get: async () => {
-      const depth = path.split('/').length + 1;
-      const docs = [...documents.entries()]
-        .filter(([key, value]) =>
-          key.startsWith(path + '/') &&
-          key.split('/').length === depth &&
-          filters.every(filter => value[filter.field] === filter.value)
-        )
-        .map(([key]) => snapshot(key));
-      return { docs, empty: docs.length === 0, size: docs.length };
-    },
-  });
+    const matches = (row: Row) =>
+      filters.every((f) => {
+        if (f.op === 'eq') return row[f.col] === f.val;
+        if (f.op === 'in') return Array.isArray(f.val) && f.val.includes(row[f.col]);
+        return true;
+      });
 
-  const collection = (path: string) => ({
-    __queryPath: path,
-    doc: (id: string) => documentReference(path + '/' + id),
-    where: (field: string, _operator: string, value: unknown) =>
-      queryReference(path, [{ field, value }]),
-    get: async () => queryReference(path).get(),
-  });
+    const execute = () => {
+      const rows = getRows(table);
+      if (pendingOp === 'insert' && payload) {
+        const items = Array.isArray(payload) ? payload : [payload];
+        rows.push(...items.map((i) => structuredClone(i)));
+        return { data: null, error: null };
+      }
+      if (pendingOp === 'upsert' && payload) {
+        const items = Array.isArray(payload) ? payload : [payload];
+        for (const item of items) {
+          const idx = rows.findIndex((r) => r.id === item.id);
+          if (idx >= 0) rows[idx] = { ...rows[idx], ...structuredClone(item) };
+          else rows.push(structuredClone(item));
+        }
+        return { data: null, error: null };
+      }
+      if (pendingOp === 'update' && payload && !Array.isArray(payload)) {
+        for (const r of rows) {
+          if (matches(r)) Object.assign(r, structuredClone(payload));
+        }
+        return { data: null, error: null };
+      }
+      return { data: rows.filter(matches).map((r) => structuredClone(r)), error: null };
+    };
 
-  const db = {
-    collection,
-    doc: (path: string) => documentReference(path),
-    runTransaction: async <T,>(callback: (transaction: {
-      get: (target: { __path?: string; __queryPath?: string; get?: () => Promise<unknown> }) => Promise<unknown>;
-      create: (reference: { __path: string }, value: Data) => void;
-      update: (reference: { __path: string }, value: Data) => void;
-      set: (reference: { __path: string }, value: Data, options?: { merge?: boolean }) => void;
-    }) => Promise<T>) => {
-      const pendingWrites: Array<() => Promise<void>> = [];
-      const transaction = {
-        get: async (target: { __path?: string; __queryPath?: string; get?: () => Promise<unknown> }) => {
-          if (target.__queryPath && target.get) return target.get();
-          return snapshot(target.__path || '');
-        },
-        create: (reference: { __path: string }, value: Data) => {
-          pendingWrites.push(() => documentReference(reference.__path).create(value));
-        },
-        update: (reference: { __path: string }, value: Data) => {
-          pendingWrites.push(() => documentReference(reference.__path).update(value));
-        },
-        set: (reference: { __path: string }, value: Data, options?: { merge?: boolean }) => {
-          pendingWrites.push(() => documentReference(reference.__path).set(value, options));
-        },
-      };
-      const result = await callback(transaction);
-      for (const write of pendingWrites) await write();
-      return result;
+    const builder = {
+      select: () => builder,
+      eq: (col: string, val: unknown) => {
+        filters.push({ op: 'eq', col, val });
+        return builder;
+      },
+      in: (col: string, val: unknown[]) => {
+        filters.push({ op: 'in', col, val });
+        return builder;
+      },
+      limit: () => builder,
+      insert: (p: Row | Row[]) => {
+        pendingOp = 'insert';
+        payload = p;
+        return builder;
+      },
+      upsert: (p: Row | Row[]) => {
+        pendingOp = 'upsert';
+        payload = p;
+        return builder;
+      },
+      update: (p: Row) => {
+        pendingOp = 'update';
+        payload = p;
+        return builder;
+      },
+      maybeSingle: async () => {
+        const res = execute();
+        return { data: res.data?.[0] ?? null, error: null };
+      },
+      then: (resolve: (v: ReturnType<typeof execute>) => void) =>
+        Promise.resolve(execute()).then(resolve),
+    };
+    return builder;
+  };
+
+  const admin = {
+    from: (t: string) => makeBuilder(t),
+    rpc: async (fn: string, args: Record<string, unknown>) => {
+      if (fn === 'allocate_system_counter') {
+        const key = String(args.p_counter_id || 'registrationCode');
+        const next = (counters.get(key) || 8820) + Number(args.p_increment || 1);
+        counters.set(key, next);
+        return { data: next, error: null };
+      }
+      return { data: null, error: { message: 'Unknown RPC' } };
     },
   };
 
-  const assertAdmin = vi.fn(async () => ({ uid: 'admin-1', role: 'ADMIN', festivalId: undefined, festivalSlug: undefined }));
+  const assertAdmin = vi.fn(async () => ({ uid: 'admin-1', role: 'ADMIN' }));
   const assertTeamManager = vi.fn(async (_idToken: string, teamId: string) => ({
     uid: `manager-${teamId}`,
     role: 'TEAM_MANAGER',
     teamId,
-    festivalId: undefined,
-    festivalSlug: undefined,
   }));
 
-  return { documents, db, assertAdmin, assertTeamManager };
+  return { tables, counters, getRows, admin, assertAdmin, assertTeamManager };
 });
 
-vi.mock('@/lib/firebase/admin', () => ({ getAdminDb: () => harness.db }));
+vi.mock('@/lib/supabase/admin', () => ({ getSupabaseAdmin: () => harness.admin }));
 vi.mock('@/services/authService', () => ({
   AuthService: {
     assertAdmin: harness.assertAdmin,
@@ -115,64 +117,65 @@ vi.mock('@/services/authService', () => ({
 import { RegistrationService } from '@/services/registrationService';
 
 function seedSixTeamsScenario() {
-  const { documents } = harness;
-  documents.clear();
+  harness.tables.clear();
+  harness.counters.clear();
+  harness.counters.set('registrationCode', 8820);
 
-  documents.set('settings/publicTheme', {
-    registrationLocked: false,
+  harness.getRows('settings').push({
+    key: 'publicTheme',
+    is_public: true,
+    value: { registrationLocked: false },
   });
-  documents.set('systemCounters/registrationCode', {
-    value: 8820,
-  });
-  documents.set('categories/cat-senior', {
+  harness.getRows('categories').push({
     id: 'cat-senior',
     name: 'Senior',
     status: 'ACTIVE',
   });
-  documents.set('competitions/cmp-solo', {
-    id: 'cmp-solo',
-    code: 'CMP-01',
-    name: 'Extempore Speech',
-    categoryId: 'cat-senior',
-    categoryName: 'Senior',
-    type: 'SOLO',
-    entriesCount: 0,
-    maxEntriesPerTeam: 2,
-    status: 'SCHEDULED',
-  });
-  documents.set('competitions/cmp-group', {
-    id: 'cmp-group',
-    code: 'CMP-02',
-    name: 'Group Song',
-    categoryId: 'cat-senior',
-    categoryName: 'Senior',
-    type: 'GROUP',
-    groupSize: 2,
-    entriesCount: 0,
-    maxEntriesPerTeam: 2,
-    status: 'SCHEDULED',
-  });
+  harness.getRows('competitions').push(
+    {
+      id: 'cmp-solo',
+      code: 'CMP-01',
+      name: 'Extempore Speech',
+      category_id: 'cat-senior',
+      category_name: 'Senior',
+      type: 'SOLO',
+      max_entries_per_team: 2,
+      status: 'SCHEDULED',
+    },
+    {
+      id: 'cmp-group',
+      code: 'CMP-02',
+      name: 'Group Song',
+      category_id: 'cat-senior',
+      category_name: 'Senior',
+      type: 'GROUP',
+      group_size: 2,
+      max_entries_per_team: 2,
+      status: 'SCHEDULED',
+    }
+  );
 
   for (let teamIndex = 1; teamIndex <= 6; teamIndex += 1) {
     const teamId = `team-${teamIndex}`;
-    documents.set(`teams/${teamId}`, {
+    harness.getRows('teams').push({
       id: teamId,
       code: `T${teamIndex}`,
       name: `Team ${teamIndex}`,
       status: 'ACTIVE',
     });
 
-    // 6 eligible participants per team so both SOLO (2+1) and GROUP (2 groups of 2 + 1 extra) can be tested
     for (let pIndex = 1; pIndex <= 6; pIndex += 1) {
       const pid = `${teamId}-p${pIndex}`;
-      documents.set(`participants/${pid}`, {
+      harness.getRows('participants').push({
         id: pid,
         name: `Team ${teamIndex} Student ${pIndex}`,
-        teamId,
-        categoryId: 'cat-senior',
-        categoryName: 'Senior',
+        team_id: teamId,
+        team_code: `T${teamIndex}`,
+        team_name: `Team ${teamIndex}`,
+        category_id: 'cat-senior',
+        category_name: 'Senior',
         bib: `${teamIndex}0${pIndex}`,
-        registeredEventIds: [],
+        registered_event_ids: [],
       });
     }
   }
@@ -195,8 +198,8 @@ describe('RegistrationService per-team maxEntriesPerTeam enforcement', () => {
       expect(created).toHaveLength(2);
     }
 
-    const compDoc = harness.documents.get('competitions/cmp-solo');
-    expect(compDoc?.entriesCount).toBe(12);
+    const soloRegs = harness.getRows('registrations').filter((r) => r.competition_id === 'cmp-solo');
+    expect(soloRegs).toHaveLength(12);
 
     await expect(
       RegistrationService.createManyForTeam('tok', 'team-1', {
@@ -230,8 +233,8 @@ describe('RegistrationService per-team maxEntriesPerTeam enforcement', () => {
       expect(group2).toHaveLength(1);
     }
 
-    const compDoc = harness.documents.get('competitions/cmp-group');
-    expect(compDoc?.entriesCount).toBe(12);
+    const groupRegs = harness.getRows('registrations').filter((r) => r.competition_id === 'cmp-group');
+    expect(groupRegs).toHaveLength(12);
 
     await expect(
       RegistrationService.createManyForTeam('tok', 'team-3', {
@@ -249,24 +252,20 @@ describe('RegistrationService per-team maxEntriesPerTeam enforcement', () => {
     });
     const rejectedId = firstBatch[0].id;
 
-    // Rejecting team-1's first registration frees 1 slot for team-1
     await RegistrationService.updateRegistrationStatus('admin-tok', rejectedId, 'REJECTED');
 
-    // Another student from team-1 can now take that freed slot (team-1 now has 2 active: p2 + p3)
     const replacement = await RegistrationService.createManyForTeam('tok', 'team-1', {
       competitionId: 'cmp-solo',
       participantIds: ['team-1-p3'],
     });
     expect(replacement).toHaveLength(1);
 
-    // Team-2 is completely unaffected and can register its own 2 entries
     const team2Batch = await RegistrationService.createManyForTeam('tok', 'team-2', {
       competitionId: 'cmp-solo',
       participantIds: ['team-2-p1', 'team-2-p2'],
     });
     expect(team2Batch).toHaveLength(2);
 
-    // Re-activating the rejected registration for team-1 must be blocked since team-1 already has 2 active
     await expect(
       RegistrationService.updateRegistrationStatus('admin-tok', rejectedId, 'APPROVED')
     ).rejects.toThrow(/register up to 2 entries/i);

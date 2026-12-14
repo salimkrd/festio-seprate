@@ -1,96 +1,117 @@
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { POST as judgeLoginHandler } from '@/app/api/judge/login/route';
-import { getAdminDb } from '@/lib/firebase/admin';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { hashSecret } from '@/domain/judgeAuth';
 
+vi.mock('@/lib/supabase/admin', () => ({
+  getSupabaseAdmin: vi.fn(),
+}));
+
 describe('POST /api/judge/login Endpoint Verification', () => {
-  const db = getAdminDb();
-
   beforeAll(async () => {
-    if (!db) return;
-
     const salt = 'randomsalt123456';
     const secretHash = await hashSecret('jury9999', salt);
     const now = new Date();
     const future = new Date(now.getTime() + 48 * 3600 * 1000).toISOString();
     const past = new Date(now.getTime() - 24 * 3600 * 1000).toISOString();
 
-    // 1. Seed active test assignment
-    await db.collection('judgeAssignments').doc('asgn-test-valid').set({
-      id: 'asgn-test-valid',
-      judgeName: 'Prof. Test Juror',
-      judgePhone: '+91 98470 11111',
-      competitionId: 'cmp-1',
-      competitionCode: 'CMP-01',
-      competitionName: 'Extempore Speech (English)',
-      categoryName: 'Senior',
-      type: 'SOLO',
-      stageName: 'Main Auditorium',
-      accessCode: 'JRY-TEST1',
-      secretHash,
-      salt,
-      issuedAt: now.toISOString(),
-      expiresAt: future,
-      revoked: false,
-      status: 'ACTIVE'
-    });
+    const assignments: Array<Record<string, unknown>> = [
+      {
+        id: 'asgn-test-valid',
+        judge_name: 'Prof. Test Juror',
+        judge_phone: '+91 98470 11111',
+        competition_id: 'cmp-1',
+        competition_code: 'CMP-01',
+        competition_name: 'Extempore Speech (English)',
+        category_name: 'Senior',
+        type: 'SOLO',
+        stage_name: 'Main Auditorium',
+        access_code: 'JRY-TEST1',
+        secret_hash: secretHash,
+        salt,
+        issued_at: now.toISOString(),
+        expires_at: future,
+        revoked: false,
+        status: 'ACTIVE',
+      },
+      {
+        id: 'asgn-test-revoked',
+        judge_name: 'Revoked Juror',
+        judge_phone: '+91 98470 22222',
+        competition_id: 'cmp-1',
+        access_code: 'JRY-REVOKED',
+        secret_hash: secretHash,
+        salt,
+        issued_at: now.toISOString(),
+        expires_at: future,
+        revoked: true,
+        status: 'REVOKED',
+      },
+      {
+        id: 'asgn-test-expired',
+        judge_name: 'Expired Juror',
+        judge_phone: '+91 98470 33333',
+        competition_id: 'cmp-1',
+        access_code: 'JRY-EXPIRED',
+        secret_hash: secretHash,
+        salt,
+        issued_at: past,
+        expires_at: past,
+        revoked: false,
+        status: 'EXPIRED',
+      },
+      {
+        id: 'asgn-test-ll4x',
+        judge_name: 'Prof. Reporter Juror',
+        judge_phone: '+91 98470 44444',
+        competition_id: 'cmp-1',
+        competition_code: 'CMP-01',
+        competition_name: 'Extempore Speech (English)',
+        category_name: 'Senior',
+        type: 'SOLO',
+        stage_name: 'Main Auditorium',
+        access_code: 'JRY-LL4X',
+        secret_hash: secretHash,
+        salt,
+        issued_at: now.toISOString(),
+        expires_at: future,
+        revoked: false,
+        status: 'ACTIVE',
+      },
+    ];
 
-    // 2. Seed revoked assignment
-    await db.collection('judgeAssignments').doc('asgn-test-revoked').set({
-      id: 'asgn-test-revoked',
-      judgeName: 'Revoked Juror',
-      judgePhone: '+91 98470 22222',
-      competitionId: 'cmp-1',
-      accessCode: 'JRY-REVOKED',
-      secretHash,
-      salt,
-      issuedAt: now.toISOString(),
-      expiresAt: future,
-      revoked: true,
-      status: 'REVOKED'
-    });
+    const tables: Record<string, Array<Record<string, unknown>>> = {
+      judge_assignments: assignments,
+      competitions: [{ id: 'cmp-1', code: 'CMP-01', name: 'Extempore Speech (English)', criteria: [] }],
+      green_room_assignments: [],
+      registrations: [],
+    };
 
-    // 3. Seed expired assignment
-    await db.collection('judgeAssignments').doc('asgn-test-expired').set({
-      id: 'asgn-test-expired',
-      judgeName: 'Expired Juror',
-      judgePhone: '+91 98470 33333',
-      competitionId: 'cmp-1',
-      accessCode: 'JRY-EXPIRED',
-      secretHash,
-      salt,
-      issuedAt: past,
-      expiresAt: past,
-      revoked: false,
-      status: 'EXPIRED'
-    });
+    const makeBuilder = (tableName: string) => {
+      let rows = [...(tables[tableName] || [])];
+      const builder = {
+        select: () => builder,
+        eq: (col: string, val: unknown) => {
+          rows = rows.filter((r) => r[col] === val);
+          return builder;
+        },
+        maybeSingle: async () => ({ data: rows[0] ?? null, error: null }),
+        then: (resolve: (val: { data: Array<Record<string, unknown>>; error: null }) => void) =>
+          Promise.resolve({ data: rows, error: null }).then(resolve),
+      };
+      return builder;
+    };
 
-    // 4. Seed user-reported access code JRY-LL4X
-    await db.collection('judgeAssignments').doc('asgn-test-ll4x').set({
-      id: 'asgn-test-ll4x',
-      judgeName: 'Prof. Reporter Juror',
-      judgePhone: '+91 98470 44444',
-      competitionId: 'cmp-1',
-      competitionCode: 'CMP-01',
-      competitionName: 'Extempore Speech (English)',
-      categoryName: 'Senior',
-      type: 'SOLO',
-      stageName: 'Main Auditorium',
-      accessCode: 'JRY-LL4X',
-      secretHash,
-      salt,
-      issuedAt: now.toISOString(),
-      expiresAt: future,
-      revoked: false,
-      status: 'ACTIVE'
-    });
+    vi.mocked(getSupabaseAdmin).mockReturnValue({
+      from: (table: string) => makeBuilder(table),
+    } as unknown as ReturnType<typeof getSupabaseAdmin>);
   });
 
   it('1. Returns 400 Bad Request when access code is missing or empty', async () => {
     const req = new NextRequest('http://localhost:3000/api/judge/login', {
       method: 'POST',
-      body: JSON.stringify({ accessCode: '' })
+      body: JSON.stringify({ accessCode: '' }),
     });
     const res = await judgeLoginHandler(req);
     expect(res.status).toBe(400);
@@ -101,7 +122,7 @@ describe('POST /api/judge/login Endpoint Verification', () => {
   it('2. Returns 404 Not Found when access code is non-existent', async () => {
     const req = new NextRequest('http://localhost:3000/api/judge/login', {
       method: 'POST',
-      body: JSON.stringify({ accessCode: 'JRY-NONEXISTENT' })
+      body: JSON.stringify({ accessCode: 'JRY-NONEXISTENT' }),
     });
     const res = await judgeLoginHandler(req);
     expect(res.status).toBe(404);
@@ -110,27 +131,25 @@ describe('POST /api/judge/login Endpoint Verification', () => {
   });
 
   it('3. Rejects with 401 when juror PIN/secret is missing for credentials-configured assignment, and authenticates with valid PIN', async () => {
-    // 3a. Missing PIN returns 401
     const reqWithoutPin = new NextRequest('http://localhost:3000/api/judge/login', {
       method: 'POST',
       body: JSON.stringify({
         accessCode: 'JRY-TEST1',
-        competitionId: 'cmp-1'
-      })
+        competitionId: 'cmp-1',
+      }),
     });
     const resWithoutPin = await judgeLoginHandler(reqWithoutPin);
     expect(resWithoutPin.status).toBe(401);
     const bodyWithoutPin = await resWithoutPin.json();
     expect(bodyWithoutPin.error).toMatch(/juror pin or secret is required/i);
 
-    // 3b. Supplying valid PIN returns 200
     const req = new NextRequest('http://localhost:3000/api/judge/login', {
       method: 'POST',
       body: JSON.stringify({
         accessCode: 'JRY-TEST1',
         competitionId: 'cmp-1',
-        secret: 'jury9999'
-      })
+        secret: 'jury9999',
+      }),
     });
     const res = await judgeLoginHandler(req);
     expect(res.status).toBe(200);
@@ -139,7 +158,6 @@ describe('POST /api/judge/login Endpoint Verification', () => {
     expect(body.assignment.id).toBe('asgn-test-valid');
     expect(body.assignment.judgeName).toBe('Prof. Test Juror');
     expect(body.assignment.competitionId).toBe('cmp-1');
-    // Salt and secretHash must NEVER be exposed to the client
     expect(body.assignment.secretHash).toBeUndefined();
     expect(body.assignment.salt).toBeUndefined();
   });
@@ -149,8 +167,8 @@ describe('POST /api/judge/login Endpoint Verification', () => {
       method: 'POST',
       body: JSON.stringify({
         accessCode: 'JRY-TEST1',
-        competitionId: 'cmp-99-other'
-      })
+        competitionId: 'cmp-99-other',
+      }),
     });
     const res = await judgeLoginHandler(req);
     expect(res.status).toBe(403);
@@ -164,8 +182,8 @@ describe('POST /api/judge/login Endpoint Verification', () => {
       body: JSON.stringify({
         accessCode: 'JRY-TEST1',
         competitionId: 'cmp-1',
-        secret: 'jury9999'
-      })
+        secret: 'jury9999',
+      }),
     });
     const res = await judgeLoginHandler(req);
     expect(res.status).toBe(200);
@@ -179,8 +197,8 @@ describe('POST /api/judge/login Endpoint Verification', () => {
       body: JSON.stringify({
         accessCode: 'JRY-TEST1',
         competitionId: 'cmp-1',
-        secret: 'wrong-pin-1234'
-      })
+        secret: 'wrong-pin-1234',
+      }),
     });
     const res = await judgeLoginHandler(req);
     expect(res.status).toBe(401);
@@ -192,8 +210,8 @@ describe('POST /api/judge/login Endpoint Verification', () => {
     const req = new NextRequest('http://localhost:3000/api/judge/login', {
       method: 'POST',
       body: JSON.stringify({
-        accessCode: 'JRY-REVOKED'
-      })
+        accessCode: 'JRY-REVOKED',
+      }),
     });
     const res = await judgeLoginHandler(req);
     expect(res.status).toBe(403);
@@ -205,8 +223,8 @@ describe('POST /api/judge/login Endpoint Verification', () => {
     const req = new NextRequest('http://localhost:3000/api/judge/login', {
       method: 'POST',
       body: JSON.stringify({
-        accessCode: 'JRY-EXPIRED'
-      })
+        accessCode: 'JRY-EXPIRED',
+      }),
     });
     const res = await judgeLoginHandler(req);
     expect(res.status).toBe(403);
@@ -214,14 +232,14 @@ describe('POST /api/judge/login Endpoint Verification', () => {
     expect(body.error).toMatch(/expired/i);
   });
 
-  it('9. User-reported access code JRY-LL4X successfully authenticates in emulator', async () => {
+  it('9. User-reported access code JRY-LL4X successfully authenticates', async () => {
     const req = new NextRequest('http://localhost:3000/api/judge/login', {
       method: 'POST',
       body: JSON.stringify({
         accessCode: 'JRY-LL4X',
         competitionId: 'cmp-1',
-        secret: 'jury9999'
-      })
+        secret: 'jury9999',
+      }),
     });
     const res = await judgeLoginHandler(req);
     expect(res.status).toBe(200);

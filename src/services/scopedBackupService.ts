@@ -1,39 +1,74 @@
 /**
- * Scoped Festival & Platform Backup / Restore Service.
+ * Single-Festival Backup & Restore Service (Supabase Postgres).
  *
- * Exports and restores strictly within a festival's isolated path:
- * - Isolated festivals: /festivals/{festivalId}/{collection}
- * - Legacy root: /{collection}
- * Never mixes cross-client data and requires explicit target festivalId confirmation on restore.
+ * Exports and restores all festival Postgres tables in dependency-safe order
+ * and requires explicit confirmation ID (`primary`) before writing.
  */
 
-import { getAdminDb } from '@/lib/firebase/admin';
-import { getAdminFestivalCollection, getAdminFestivalDoc } from '@/lib/firebase/festivalApiScope';
-import type { FestivalCollectionName, FestivalScopeTarget } from '@/lib/firebase/festivalScope';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
+import { writeAuditLog } from '@/lib/supabase/audit';
+import { PRIMARY_FESTIVAL_ID } from '@/lib/festival/scope';
 import { FestivalService } from './festivalService';
 
-export const BACKUP_SCHEMA_VERSION = 2;
+export const BACKUP_SCHEMA_VERSION = 3;
 
-export const BACKUP_FESTIVAL_COLLECTIONS = [
+export const BACKUP_TABLES_ORDER = [
+  'festival_config',
+  'settings',
+  'scoring_profiles',
+  'poster_templates',
   'categories',
   'teams',
-  'participants',
-  'competitions',
-  'registrations',
+  'team_private',
   'stages',
+  'competitions',
   'schedules',
+  'participants',
+  'registrations',
   'judges',
-  'judgeAssignments',
-  'markEntries',
-  'greenRoomAssignments',
+  'judge_assignments',
+  'mark_entries',
+  'green_room_assignments',
+  'green_room_counters',
+  'competition_marking_locks',
   'results',
-  'pointsLedger',
+  'points_ledger',
   'leaderboard',
-  'galleryImages',
-  'resultPosters',
-  'resultPosterDrafts',
-  'settings',
-] as const satisfies readonly FestivalCollectionName[];
+  'gallery_images',
+  'result_posters',
+  'result_poster_drafts',
+  'system_counters',
+] as const;
+
+export type BackupTableName = (typeof BACKUP_TABLES_ORDER)[number];
+
+const TABLE_CONFLICT_KEY: Record<BackupTableName, string> = {
+  festival_config: 'id',
+  settings: 'key',
+  scoring_profiles: 'id',
+  poster_templates: 'id',
+  categories: 'id',
+  teams: 'id',
+  team_private: 'team_id',
+  stages: 'id',
+  competitions: 'id',
+  schedules: 'id',
+  participants: 'id',
+  registrations: 'id',
+  judges: 'id',
+  judge_assignments: 'id',
+  mark_entries: 'id',
+  green_room_assignments: 'id',
+  green_room_counters: 'competition_id',
+  competition_marking_locks: 'competition_id',
+  results: 'id',
+  points_ledger: 'id',
+  leaderboard: 'team_id',
+  gallery_images: 'id',
+  result_posters: 'result_id',
+  result_poster_drafts: 'result_id',
+  system_counters: 'id',
+};
 
 export interface ScopedBackupDocument {
   id: string;
@@ -51,50 +86,46 @@ export interface ScopedFestivalBackupPackage {
   collections: Record<string, ScopedBackupDocument[]>;
 }
 
-export class ScopedBackupService {
-  private static getScoringProfilesCollection(
-    db: FirebaseFirestore.Firestore,
-    scope: FestivalScopeTarget
-  ) {
-    return scope.isLegacyRoot
-      ? db.collection('scoringProfiles')
-      : db.collection(`festivals/${scope.festivalId}/scoringProfiles`);
-  }
+function getRowPrimaryKey(table: BackupTableName, row: Record<string, unknown>): string {
+  const conflictCol = TABLE_CONFLICT_KEY[table];
+  return String(row[conflictCol] || row.id || '');
+}
 
+export class ScopedBackupService {
   static async exportFestivalBackup(
-    scope: FestivalScopeTarget,
     exportedBy: string
   ): Promise<ScopedFestivalBackupPackage> {
-    const db = getAdminDb();
-    if (!db) throw new Error('Database service unavailable.');
+    const admin = getSupabaseAdmin();
+    if (!admin) throw new Error('Database service unavailable.');
 
     const collections: Record<string, ScopedBackupDocument[]> = {};
     const counts: Record<string, number> = {};
 
     await Promise.all(
-      BACKUP_FESTIVAL_COLLECTIONS.map(async (colName) => {
-        const snap = await getAdminFestivalCollection(db, scope, colName).get();
-        const docs = snap.docs.map((docSnap) => ({
-          id: docSnap.id,
-          data: docSnap.data() as Record<string, unknown>,
-        }));
-        collections[colName] = docs;
-        counts[colName] = docs.length;
+      BACKUP_TABLES_ORDER.map(async (tableName) => {
+        const { data, error } = await admin.from(tableName).select('*');
+        if (error) {
+          collections[tableName] = [];
+          counts[tableName] = 0;
+          return;
+        }
+        const docs = (data || []).map((row) => {
+          const rec = row as unknown as Record<string, unknown>;
+          return {
+            id: getRowPrimaryKey(tableName, rec),
+            data: rec,
+          };
+        });
+        collections[tableName] = docs;
+        counts[tableName] = docs.length;
       })
     );
 
-    const profilesSnap = await this.getScoringProfilesCollection(db, scope).get();
-    collections.scoringProfiles = profilesSnap.docs.map((docSnap) => ({
-      id: docSnap.id,
-      data: docSnap.data() as Record<string, unknown>,
-    }));
-    counts.scoringProfiles = collections.scoringProfiles.length;
-
     return {
       schemaVersion: BACKUP_SCHEMA_VERSION,
-      festivalId: scope.festivalId,
-      festivalSlug: scope.slug,
-      isLegacyRoot: scope.isLegacyRoot,
+      festivalId: PRIMARY_FESTIVAL_ID,
+      festivalSlug: PRIMARY_FESTIVAL_ID,
+      isLegacyRoot: true,
       exportedAt: new Date().toISOString(),
       exportedBy,
       counts,
@@ -103,101 +134,89 @@ export class ScopedBackupService {
   }
 
   static async restoreFestivalBackup(params: {
-    scope: FestivalScopeTarget;
     backup: ScopedFestivalBackupPackage;
     confirmFestivalId: string;
     restoredBy: string;
   }): Promise<{ success: boolean; restoredCounts: Record<string, number> }> {
-    const { scope, backup, confirmFestivalId, restoredBy } = params;
-    if (!backup || typeof backup !== 'object' || backup.schemaVersion !== BACKUP_SCHEMA_VERSION) {
+    const { backup, confirmFestivalId, restoredBy } = params;
+    if (
+      !backup ||
+      typeof backup !== 'object' ||
+      backup.schemaVersion !== BACKUP_SCHEMA_VERSION
+    ) {
       throw new Error('Validation Error: Unsupported or malformed festival backup schema.');
     }
-    if (!confirmFestivalId || confirmFestivalId.trim() !== scope.festivalId) {
+    const cleanConfirm = confirmFestivalId?.trim();
+    if (cleanConfirm !== PRIMARY_FESTIVAL_ID && cleanConfirm !== 'legacy-root') {
       throw new Error(
-        `Validation Error: Confirmation festivalId mismatch. Expected "${scope.festivalId}".`
-      );
-    }
-    if (backup.festivalId && backup.festivalId !== scope.festivalId) {
-      throw new Error(
-        `Validation Error: Backup belongs to festival "${backup.festivalId}", not target "${scope.festivalId}".`
+        `Validation Error: Confirmation festivalId mismatch. Expected "${PRIMARY_FESTIVAL_ID}".`
       );
     }
     if (!backup.collections || typeof backup.collections !== 'object') {
       throw new Error('Validation Error: Backup package has no collections map.');
     }
 
-    const db = getAdminDb();
-    if (!db) throw new Error('Database service unavailable.');
+    const admin = getSupabaseAdmin();
+    if (!admin) throw new Error('Database service unavailable.');
 
-    const allowedStandard = new Set<string>(BACKUP_FESTIVAL_COLLECTIONS);
-    const writes: Array<{ ref: FirebaseFirestore.DocumentReference; data: Record<string, unknown> }> = [];
     const restoredCounts: Record<string, number> = {};
+    const CHUNK_SIZE = 200;
 
-    for (const [colName, docs] of Object.entries(backup.collections)) {
-      if (colName !== 'scoringProfiles' && !allowedStandard.has(colName)) {
+    for (const tableName of BACKUP_TABLES_ORDER) {
+      const entries = backup.collections[tableName];
+      if (!Array.isArray(entries) || entries.length === 0) {
+        restoredCounts[tableName] = 0;
         continue;
       }
-      if (!Array.isArray(docs)) continue;
 
-      let count = 0;
-      for (const entry of docs) {
+      const rows: Record<string, unknown>[] = [];
+      for (const entry of entries) {
         if (!entry || typeof entry !== 'object') continue;
-        const cleanId = typeof entry.id === 'string' ? entry.id.trim() : '';
-        if (!cleanId || cleanId.includes('/')) {
-          throw new Error(`Validation Error: Invalid document ID "${String(entry.id)}" in ${colName}.`);
+        const row = entry.data && typeof entry.data === 'object' ? { ...entry.data } : null;
+        if (!row) continue;
+        rows.push(row);
+      }
+
+      if (rows.length > 0) {
+        const conflictCol = TABLE_CONFLICT_KEY[tableName];
+        for (let i = 0; i < rows.length; i += CHUNK_SIZE) {
+          const chunk = rows.slice(i, i + CHUNK_SIZE);
+          const { error } = await admin
+            .from(tableName)
+            .upsert(chunk as never[], { onConflict: conflictCol });
+          if (error) {
+            throw new Error(`Restore Error (${tableName}): ${error.message}`);
+          }
         }
-        const docData =
-          entry.data && typeof entry.data === 'object' ? (entry.data as Record<string, unknown>) : {};
-        const ref =
-          colName === 'scoringProfiles'
-            ? this.getScoringProfilesCollection(db, scope).doc(cleanId)
-            : getAdminFestivalDoc(db, scope, colName as FestivalCollectionName, cleanId);
-        writes.push({ ref, data: docData });
-        count += 1;
       }
-      restoredCounts[colName] = count;
+      restoredCounts[tableName] = rows.length;
     }
 
-    const CHUNK_SIZE = 400;
-    for (let i = 0; i < writes.length; i += CHUNK_SIZE) {
-      const batch = db.batch();
-      const slice = writes.slice(i, i + CHUNK_SIZE);
-      for (const op of slice) {
-        batch.set(op.ref, op.data, { merge: true });
-      }
-      await batch.commit();
-    }
-
-    await getAdminFestivalCollection(db, scope, 'auditLogs').add({
+    await writeAuditLog(admin, {
       action: 'FESTIVAL_BACKUP_RESTORE',
-      actorUid: restoredBy,
-      festivalId: scope.festivalId,
-      restoredCounts,
-      createdAt: new Date().toISOString(),
+      actorId: restoredBy,
+      actorRole: 'SUPER_ADMIN',
+      targetCollection: 'festival_config',
+      targetDocId: PRIMARY_FESTIVAL_ID,
+      details: { restoredCounts },
     });
 
     return { success: true, restoredCounts };
   }
 
   static async exportPlatformRegistry(exportedBy: string) {
-    const db = getAdminDb();
-    if (!db) throw new Error('Database service unavailable.');
-
-    const festivals = await FestivalService.listFestivals();
-    const slugsSnap = await db.collection('festivalSlugs').get();
-    const slugs = slugsSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }));
-
+    const primary = await FestivalService.getPrimaryRootFestival();
     return {
       schemaVersion: BACKUP_SCHEMA_VERSION,
       kind: 'PLATFORM_REGISTRY_BACKUP',
       exportedAt: new Date().toISOString(),
       exportedBy,
       counts: {
-        festivals: festivals.length,
-        festivalSlugs: slugs.length,
+        festivals: 1,
+        festivalSlugs: 1,
       },
-      festivals,
-      festivalSlugs: slugs,
+      festivals: [primary],
+      festivalSlugs: [{ id: primary.slug, festivalId: primary.id }],
     };
   }
 }

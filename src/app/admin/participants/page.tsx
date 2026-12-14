@@ -42,7 +42,7 @@ const getPdfScheduleTimeMinutes = (value: string): number => {
 };
 
 export default function ParticipantsPage() {
-  const { participants, teams, categories, competitions, schedules, registrations, theme, addParticipant, updateParticipant, deleteParticipant, festivalScope, festivalId } = useFest();
+  const { participants, teams, categories, competitions, schedules, registrations, theme, addParticipant, updateParticipant, deleteParticipant } = useFest();
 
   const [search, setSearch] = useState('');
   const [teamFilter, setTeamFilter] = useState('ALL');
@@ -94,8 +94,7 @@ export default function ParticipantsPage() {
       const photoUrl = await uploadParticipantPhoto(
         participantId,
         photoFile,
-        'firebase',
-        festivalScope.isLegacyRoot ? undefined : festivalId
+        'firebase'
       );
       await updateParticipant(participantId, { photoUrl });
     }

@@ -1,8 +1,8 @@
-/**
- * Green Room Management Service
- * 
+﻿/**
+ * Green Room Management Service (Supabase Postgres)
+ *
  * Features:
- * 1. Transactional Code Letter Assignment (A..Z, AA..ZZ) per competition.
+ * 1. Code Letter Assignment (A..Z, AA..ZZ) per competition with DB unique constraints.
  * 2. Idempotent check-ins: repeated scans return existing code assignment.
  * 3. Group competition support: one code letter per group registration.
  * 4. Safe reassignment rules with mandatory reasoning and audit trail.
@@ -10,33 +10,87 @@
  * 6. Strict RBAC (Admin & Green Room Staff only).
  */
 
-import { randomUUID } from 'crypto';
 import { getRandomAvailableCodeLetter } from './greenRoomCodeAllocator';
-import { getAdminDb } from '@/lib/firebase/admin';
-import { getAdminFestivalCollection, getAdminFestivalDoc } from '@/lib/firebase/festivalApiScope';
-import { resolveFestivalScope, type FestivalScopeTarget } from '@/lib/firebase/festivalScope';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
+import { writeAuditLog } from '@/lib/supabase/audit';
+import { rowToRegistrationRecord } from '@/lib/supabase/mappers';
 import { AuthService } from './authService';
-import {
-  codeLetterToIndex,
-  isValidCodeLetter,
-  parseParticipantQrPayload
-} from '@/domain/greenRoom';
+import { codeLetterToIndex, isValidCodeLetter, parseParticipantQrPayload } from '@/domain/greenRoom';
 import { QrSignerService } from './qrSignerService';
 import { GreenRoomContestantStatus } from '@/types/fest';
-import { FirestoreGreenRoomAssignment, FirestoreAuditLog } from '@/types/firestore';
+import { FirestoreGreenRoomAssignment } from '@/types/firestore';
 import {
   buildGreenRoomRosterSnapshot,
-  assertGreenRoomEntryMatchesRegistration
+  assertGreenRoomEntryMatchesRegistration,
 } from '@/domain/greenRoomRoster';
+import type { Database, Json } from '@/types/supabase';
+
+type GrRow = Database['public']['Tables']['green_room_assignments']['Row'];
+
+function rowToGreenRoomRecord(row: GrRow): FirestoreGreenRoomAssignment {
+  return {
+    id: row.id,
+    competitionId: row.competition_id,
+    competitionCode: row.competition_code,
+    competitionName: row.competition_name,
+    categoryId: row.category_id,
+    categoryName: row.category_name,
+    stageId: row.stage_id,
+    stageName: row.stage_name,
+    registrationId: row.registration_id,
+    registrationCode: row.registration_code,
+    ...(row.participant_id ? { participantId: row.participant_id } : {}),
+    participantName: row.participant_name,
+    ...(row.participant_name_snapshot ? { participantNameSnapshot: row.participant_name_snapshot } : {}),
+    teamId: row.team_id,
+    teamCode: row.team_code,
+    teamName: row.team_name,
+    chestNumber: row.chest_number,
+    type: row.type as 'SOLO' | 'GROUP',
+    ...(Array.isArray(row.group_members) && row.group_members.length > 0
+      ? { groupMembers: row.group_members.map(String) }
+      : {}),
+    ...(Array.isArray(row.group_member_ids)
+      ? { groupMemberIds: row.group_member_ids.map(String) }
+      : {}),
+    ...(Array.isArray(row.group_member_snapshots) && row.group_member_snapshots.length > 0
+      ? {
+          groupMemberSnapshots: row.group_member_snapshots as Array<{
+            id: string;
+            name: string;
+            bib: string;
+          }>,
+        }
+      : {}),
+    ...(row.group_leader_id ? { groupLeaderId: row.group_leader_id } : {}),
+    ...(row.group_size !== null ? { groupSize: row.group_size } : {}),
+    codeLetter: row.code_letter,
+    codeIndex: row.code_index,
+    status: row.status as GreenRoomContestantStatus,
+    checkedInAt: row.checked_in_at,
+    checkedInBy: row.checked_in_by,
+    checkedInByRole: row.checked_in_by_role as 'ADMIN' | 'GREEN_ROOM_STAFF',
+    ...(row.notes ? { notes: row.notes } : {}),
+    ...(row.reassigned_from ? { reassignedFrom: row.reassigned_from } : {}),
+    ...(row.reassigned_at ? { reassignedAt: row.reassigned_at } : {}),
+    ...(row.reassignment_reason ? { reassignmentReason: row.reassignment_reason } : {}),
+    ...(row.check_in_method
+      ? { checkInMethod: row.check_in_method as 'QR_SCAN' | 'MANUAL_LOOKUP' }
+      : {}),
+    qrVerified: row.qr_verified,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
 
 export interface CheckInContestantParams {
   competitionId: string;
-  participantIdentifier: string; // QR raw string, participantId, bib, chestNumber, or registrationId/code
+  participantIdentifier: string;
   checkInMethod?: 'QR_SCAN' | 'MANUAL_LOOKUP';
   manualCodeLetter?: string;
   notes?: string;
   operatorIdToken: string;
-  scope?: FestivalScopeTarget;
+  scope?: unknown;
 }
 
 export interface CheckInResult {
@@ -54,7 +108,7 @@ export interface ReassignCodeParams {
   newCodeLetter: string;
   reason: string;
   operatorIdToken: string;
-  scope?: FestivalScopeTarget;
+  scope?: unknown;
 }
 
 export interface UpdateStatusParams {
@@ -62,21 +116,14 @@ export interface UpdateStatusParams {
   registrationId: string;
   status: GreenRoomContestantStatus;
   operatorIdToken: string;
-  scope?: FestivalScopeTarget;
+  scope?: unknown;
 }
 
 export class GreenRoomService {
-  /**
-   * Checks in a contestant or group into the Green Room for a given competition.
-   * Atomic, idempotent, and enforces strict eligibility.
-   */
   static async checkInContestant(params: CheckInContestantParams): Promise<CheckInResult> {
     const operator = await AuthService.assertAdminOrGreenRoom(params.operatorIdToken);
-    const scope = params.scope ?? resolveFestivalScope(
-      operator.festivalId ? { id: operator.festivalId, slug: operator.festivalSlug, isLegacyRoot: false } : null
-    );
-    const db = getAdminDb();
-    if (!db) {
+    const admin = getSupabaseAdmin();
+    if (!admin) {
       throw new Error('Database Unavailable: Cannot process Green Room check-in.');
     }
 
@@ -85,21 +132,24 @@ export class GreenRoomService {
       throw new Error('Validation Error: competitionId and participantIdentifier are required.');
     }
 
-    // 1. Fetch competition document
-    const compDoc = await getAdminFestivalDoc(db, scope, 'competitions', competitionId).get();
-    if (!compDoc.exists) {
+    const { data: compRow } = await admin
+      .from('competitions')
+      .select('*')
+      .eq('id', competitionId)
+      .maybeSingle();
+
+    if (!compRow) {
       throw new Error(`Validation Error: Competition "${competitionId}" not found.`);
     }
-    const compData = compDoc.data()!;
 
-    // 2. Parse identifier and strictly separate QR_SCAN vs MANUAL_LOOKUP
     const parsedQr = parseParticipantQrPayload(participantIdentifier);
     const requestedMethod = params.checkInMethod;
 
     let resolvedMethod: 'QR_SCAN' | 'MANUAL_LOOKUP';
     let qrVerified = false;
     const isSignedQrFormat =
-      (parsedQr.format === 'JSON_PAYLOAD' || parsedQr.format === 'COMPACT_V4') && Boolean(parsedQr.token);
+      (parsedQr.format === 'JSON_PAYLOAD' || parsedQr.format === 'COMPACT_V4') &&
+      Boolean(parsedQr.token);
 
     if (requestedMethod === 'QR_SCAN') {
       if (!isSignedQrFormat || !parsedQr.token) {
@@ -107,75 +157,89 @@ export class GreenRoomService {
           'Validation Error: QR_SCAN requires an authentic server-signed QR payload. Plain identifiers and manual searches must use MANUAL_LOOKUP.'
         );
       }
-      if (!QrSignerService.verifyParticipantQrToken(parsedQr.participantId || '', parsedQr.bib || '', parsedQr.token)) {
-        throw new Error('Validation Error: Invalid or tampered QR verification token. Participant credentials could not be authenticated.');
+      if (
+        !QrSignerService.verifyParticipantQrToken(
+          parsedQr.participantId || '',
+          parsedQr.bib || '',
+          parsedQr.token
+        )
+      ) {
+        throw new Error(
+          'Validation Error: Invalid or tampered QR verification token. Participant credentials could not be authenticated.'
+        );
       }
       resolvedMethod = 'QR_SCAN';
       qrVerified = true;
     } else if (requestedMethod === 'MANUAL_LOOKUP') {
-      // Manual lookup must remain authenticated and audited (Auth check operator assertAdminOrGreenRoom already passed)
       resolvedMethod = 'MANUAL_LOOKUP';
       qrVerified = false;
-    } else {
-      // Inferred fallback if not explicitly provided
-      if (isSignedQrFormat && parsedQr.token) {
-        if (!QrSignerService.verifyParticipantQrToken(parsedQr.participantId || '', parsedQr.bib || '', parsedQr.token)) {
-          throw new Error('Validation Error: Invalid or tampered QR verification token. Participant credentials could not be authenticated.');
-        }
-        resolvedMethod = 'QR_SCAN';
-        qrVerified = true;
-      } else {
-        resolvedMethod = 'MANUAL_LOOKUP';
-        qrVerified = false;
+    } else if (isSignedQrFormat && parsedQr.token) {
+      if (
+        !QrSignerService.verifyParticipantQrToken(
+          parsedQr.participantId || '',
+          parsedQr.bib || '',
+          parsedQr.token
+        )
+      ) {
+        throw new Error(
+          'Validation Error: Invalid or tampered QR verification token. Participant credentials could not be authenticated.'
+        );
       }
+      resolvedMethod = 'QR_SCAN';
+      qrVerified = true;
+    } else {
+      resolvedMethod = 'MANUAL_LOOKUP';
+      qrVerified = false;
     }
 
-    const candidateIdentifiers = Array.from(new Set([
-      parsedQr.participantId,
-      parsedQr.bib,
-      participantIdentifier.trim(),
-      participantIdentifier.trim().toUpperCase()
-    ].filter((value): value is string => typeof value === 'string' && value.trim().length > 0)));
+    const candidateIdentifiers = Array.from(
+      new Set(
+        [
+          parsedQr.participantId,
+          parsedQr.bib,
+          participantIdentifier.trim(),
+          participantIdentifier.trim().toUpperCase(),
+        ].filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
+      )
+    );
 
-    // 3. Find matching registration for this competition
-    const regsSnap = await getAdminFestivalCollection(db, scope, 'registrations')
-      .where('competitionId', '==', competitionId)
-      .get();
+    const { data: regRows } = await admin
+      .from('registrations')
+      .select('*')
+      .eq('competition_id', competitionId);
 
-    if (regsSnap.empty) {
-      throw new Error(`Validation Error: No registrations found for competition "${compData.name}".`);
+    if (!regRows || regRows.length === 0) {
+      throw new Error(`Validation Error: No registrations found for competition "${compRow.name}".`);
     }
 
-    const matchesRegistrationIdentifier = (docId: string, data: Record<string, unknown>): boolean => {
+    const matchesRegistrationIdentifier = (data: Record<string, unknown>, id: string): boolean => {
       const cleanChest = String(data.chestNumber || '').trim().toUpperCase();
       const cleanBib = String(data.bib || '').trim().toUpperCase();
       const cleanPartId = String(data.participantId || '').trim();
       const cleanLeaderId = String(data.groupLeaderId || '').trim();
       const cleanCode = String(data.code || '').trim().toUpperCase();
-      const cleanDocId = docId.trim();
+      const cleanDocId = id.trim();
 
-      // Check group members (both legacy groupMembers and current groupMemberIds / snapshots).
-      // A scan must resolve to one registration only; matchingRegDocs.length > 1 fails closed below.
       const groupMembers = Array.isArray(data.groupMembers)
-        ? data.groupMembers.map((member: unknown) => String(member).trim())
+        ? data.groupMembers.map((m) => String(m).trim())
         : [];
       const groupMemberIds = Array.isArray(data.groupMemberIds)
-        ? data.groupMemberIds.map((member: unknown) => String(member).trim())
+        ? data.groupMemberIds.map((m) => String(m).trim())
         : [];
       const groupSnapshotKeys = Array.isArray(data.groupMemberSnapshots)
-        ? data.groupMemberSnapshots.flatMap((member: unknown) => {
-            if (!member || typeof member !== 'object') return [];
-            const item = member as Record<string, unknown>;
-            return [
-              String(item.id || '').trim(),
-              String(item.bib || '').trim().toUpperCase()
-            ].filter(Boolean);
+        ? data.groupMemberSnapshots.flatMap((m) => {
+            if (!m || typeof m !== 'object') return [];
+            const item = m as Record<string, unknown>;
+            return [String(item.id || '').trim(), String(item.bib || '').trim().toUpperCase()].filter(
+              Boolean
+            );
           })
         : [];
-      const inGroup = candidateIdentifiers.some(cid =>
-        groupMembers.includes(cid) ||
-        groupMemberIds.includes(cid) ||
-        groupSnapshotKeys.includes(cid)
+      const inGroup = candidateIdentifiers.some(
+        (cid) =>
+          groupMembers.includes(cid) ||
+          groupMemberIds.includes(cid) ||
+          groupSnapshotKeys.includes(cid)
       );
 
       return (
@@ -189,302 +253,308 @@ export class GreenRoomService {
       );
     };
 
-    const matchingRegDocs = regsSnap.docs.filter(doc => matchesRegistrationIdentifier(doc.id, doc.data()));
+    const mappedRegs = regRows.map((row) => ({
+      id: row.id,
+      data: rowToRegistrationRecord(row),
+    }));
+    const matchingRegs = mappedRegs.filter((r) => matchesRegistrationIdentifier(r.data, r.id));
 
-    if (matchingRegDocs.length > 1) {
+    if (matchingRegs.length > 1) {
       throw new Error(
         `Validation Error: Identifier "${participantIdentifier}" matches more than one registration in this competition. Check-in has been blocked to prevent assigning a Code Letter to the wrong contestant.`
       );
     }
 
-    const matchingRegDoc = matchingRegDocs[0];
-
-    if (!matchingRegDoc) {
-      // Check if participant is registered for a DIFFERENT competition to give a helpful diagnostic
-      const allRegsSnap = await getAdminFestivalCollection(db, scope, 'registrations').limit(100).get();
-      const otherReg = allRegsSnap.docs.find(doc => matchesRegistrationIdentifier(doc.id, doc.data()));
-
+    const matchingReg = matchingRegs[0];
+    if (!matchingReg) {
+      const { data: otherRows } = await admin.from('registrations').select('*').limit(200);
+      const otherReg = (otherRows || []).find((row) =>
+        matchesRegistrationIdentifier(rowToRegistrationRecord(row), row.id)
+      );
       if (otherReg) {
         throw new Error(
-          `Eligibility Error: Contestant is registered for "${otherReg.data().competitionName || 'another competition'}", not "${compData.name}".`
+          `Eligibility Error: Contestant is registered for "${otherReg.competition_name || 'another competition'}", not "${compRow.name}".`
         );
       }
-
       throw new Error(
-        `Eligibility Error: Contestant identifier "${participantIdentifier}" is not registered for competition "${compData.name}".`
+        `Eligibility Error: Contestant identifier "${participantIdentifier}" is not registered for competition "${compRow.name}".`
       );
     }
 
-    const regData = matchingRegDoc.data();
-    const registrationId = matchingRegDoc.id;
+    const regData = matchingReg.data;
+    const registrationId = matchingReg.id;
 
-    // 4. Invariant: Only APPROVED registrations are eligible for Green Room check-in
-    const regStatus = (regData.status || '').toString().trim().toUpperCase();
+    const regStatus = String(regData.status || '').trim().toUpperCase();
     if (regStatus !== 'APPROVED') {
       throw new Error(
         `Eligibility Error: Registration "${regData.code || registrationId}" has status "${regStatus || 'PENDING'}". Only APPROVED registrations can be checked into the Green Room.`
       );
     }
 
-    // 5. Transactional Code Letter Assignment
     const assignmentDocId = `${competitionId}_${registrationId}`;
-    const assignmentRef = getAdminFestivalDoc(db, scope, 'greenRoomAssignments', assignmentDocId);
-    const counterRef = getAdminFestivalDoc(db, scope, 'greenRoomCounters', competitionId);
-    const lockRef = getAdminFestivalDoc(db, scope, 'competitionMarkingLocks', competitionId);
-    const assignmentQuery = getAdminFestivalCollection(db, scope, 'greenRoomAssignments')
-      .where('competitionId', '==', competitionId);
-    const registrationQuery = getAdminFestivalCollection(db, scope, 'registrations')
-      .where('competitionId', '==', competitionId);
-    const auditLogRef = getAdminFestivalDoc(db, scope, 'auditLogs', `audit-${randomUUID()}`);
 
-    let assignedCode = '';
-    let isExisting = false;
-    let finalAssignment: FirestoreGreenRoomAssignment | null = null;
+    const [{ data: existingRow }, { data: lockRow }, { data: grRows }, { data: resultRows }] =
+      await Promise.all([
+        admin.from('green_room_assignments').select('*').eq('id', assignmentDocId).maybeSingle(),
+        admin
+          .from('competition_marking_locks')
+          .select('*')
+          .eq('competition_id', competitionId)
+          .maybeSingle(),
+        admin.from('green_room_assignments').select('*').eq('competition_id', competitionId),
+        admin.from('results').select('ranks').eq('competition_id', competitionId),
+      ]);
 
-    await db.runTransaction(async (transaction) => {
-      // All roster/counter/lock reads occur before writes so Firestore can
-      // serialize check-in against judge marking and Code Letter reassignment.
-      const existingDoc = await transaction.get(assignmentRef);
-      const lockDoc = await transaction.get(lockRef);
-      const counterDoc = await transaction.get(counterRef);
-      const assignmentSnapshot = await transaction.get(assignmentQuery);
-      const registrationSnapshot = await transaction.get(registrationQuery);
-      const resultsSnapshot = await transaction.get(
-        getAdminFestivalCollection(db, scope, 'results').where('competitionId', '==', competitionId)
-      );
+    const approvedRegistrationIds = new Set(
+      mappedRegs
+        .filter((r) => String(r.data.status || '').trim().toUpperCase() === 'APPROVED')
+        .map((r) => r.id)
+    );
+    const registrationById = new Map(mappedRegs.map((r) => [r.id, r.data]));
 
-      const lockData = lockDoc.exists ? lockDoc.data() || {} : {};
-      const approvedRegistrationIds = new Set(
-        registrationSnapshot.docs
-          .filter(doc => String(doc.data().status || '').trim().toUpperCase() === 'APPROVED')
-          .map(doc => doc.id)
-      );
-
-      const registrationById = new Map(
-        registrationSnapshot.docs.map(doc => [doc.id, { ...doc.data(), id: doc.id } as Record<string, unknown>])
-      );
-      const resultReferencedRegIds = new Set<string>();
-      resultsSnapshot.docs.forEach(doc => {
-        const ranks = doc.data()?.ranks;
-        if (Array.isArray(ranks)) {
-          ranks.forEach((rank: unknown) => {
-            if (rank && typeof rank === 'object') {
-              const id = String((rank as Record<string, unknown>).registrationId || '').trim();
-              if (id) resultReferencedRegIds.add(id);
-            }
-          });
-        }
-      });
-
-      const canPruneOrphans = !(lockData.locked || lockData.markingStarted || lockData.finalized);
-      const orphanAssignmentDocs = canPruneOrphans
-        ? assignmentSnapshot.docs.filter(doc => {
-            const regId = String(doc.data().registrationId || '').trim();
-            return regId && !registrationById.has(regId) && !resultReferencedRegIds.has(regId);
-          })
-        : [];
-      const orphanDocIds = new Set(orphanAssignmentDocs.map(doc => doc.id));
-      const activeAssignmentDocs = assignmentSnapshot.docs.filter(doc => !orphanDocIds.has(doc.id));
-
-      const roster = buildGreenRoomRosterSnapshot(
-        competitionId,
-        activeAssignmentDocs.map(doc => ({ id: doc.id, data: doc.data() as Record<string, unknown> }))
-      );
-      for (const entry of roster.entries) {
-        if (!approvedRegistrationIds.has(entry.registrationId)) {
-          throw new Error(
-            `Roster Integrity Error: Code Letter "${entry.codeLetter}" points to a registration that is no longer approved.`
-          );
-        }
-        const liveRegistration = registrationById.get(entry.registrationId);
-        if (!liveRegistration) {
-          throw new Error('Roster Integrity Error: A Green Room Code Letter has no live registration record.');
-        }
-        assertGreenRoomEntryMatchesRegistration(entry, liveRegistration);
+    const resultReferencedRegIds = new Set<string>();
+    (resultRows || []).forEach((row) => {
+      const ranks = row.ranks;
+      if (Array.isArray(ranks)) {
+        ranks.forEach((rank) => {
+          if (rank && typeof rank === 'object') {
+            const id = String((rank as Record<string, unknown>).registrationId || '').trim();
+            if (id) resultReferencedRegIds.add(id);
+          }
+        });
       }
+    });
 
-      const currentRegistration = registrationSnapshot.docs.find(doc => doc.id === registrationId);
-      if (
-        !currentRegistration ||
-        String(currentRegistration.data().status || '').trim().toUpperCase() !== 'APPROVED'
-      ) {
-        throw new Error('Eligibility Error: Registration is no longer approved for this competition. Refresh the Green Room roster.');
-      }
+    const canPruneOrphans = !(lockRow?.locked || lockRow?.marking_started || lockRow?.finalized);
+    const orphanIds = canPruneOrphans
+      ? (grRows || [])
+          .filter(
+            (r) =>
+              r.registration_id &&
+              !registrationById.has(r.registration_id) &&
+              !resultReferencedRegIds.has(r.registration_id)
+          )
+          .map((r) => r.id)
+      : [];
 
-      const transactionRegData = currentRegistration.data() as Record<string, unknown>;
-      const assignedCodes = roster.entries.map(entry => entry.codeLetter);
-      const eligibleCount = approvedRegistrationIds.size;
+    if (orphanIds.length > 0) {
+      await admin.from('green_room_assignments').delete().in('id', orphanIds);
+    }
 
-      // Remove unreferenced Green Room orphans whose registrations were previously deleted
-      // so stale entries never reappear or block active check-ins.
-      orphanAssignmentDocs.forEach(orphanDoc => {
-        transaction.delete(orphanDoc.ref);
-      });
+    const orphanSet = new Set(orphanIds);
+    const activeGrRows = (grRows || []).filter((r) => !orphanSet.has(r.id));
 
-      if (existingDoc.exists) {
-        const existing = existingDoc.data() as FirestoreGreenRoomAssignment;
-        const mapped = roster.registrationToCode.get(registrationId);
-        if (!mapped || mapped.codeLetter !== String(existing.codeLetter || '').trim().toUpperCase()) {
-          throw new Error('Roster Integrity Error: Existing check-in record does not match the canonical Green Room roster.');
-        }
+    const roster = buildGreenRoomRosterSnapshot(
+      competitionId,
+      activeGrRows.map((row) => ({
+        id: row.id,
+        data: rowToGreenRoomRecord(row) as unknown as Record<string, unknown>,
+      }))
+    );
 
-        isExisting = true;
-        finalAssignment = existing;
-        assignedCode = mapped.codeLetter;
-
-        // Repair a stale counter from the authoritative assignment documents.
-        const sortedCodes = [...assignedCodes].sort((a, b) => codeLetterToIndex(a) - codeLetterToIndex(b));
-        const counterCodes = Array.isArray(counterDoc.data()?.assignedCodes)
-          ? (counterDoc.data()!.assignedCodes as string[]).map(code => String(code).trim().toUpperCase())
-          : [];
-        if (JSON.stringify(counterCodes) !== JSON.stringify(sortedCodes)) {
-          transaction.set(counterRef, {
-            competitionId,
-            assignedCodes: sortedCodes,
-            totalCheckedIn: sortedCodes.length,
-            lastAssignedCode: sortedCodes[sortedCodes.length - 1] || '',
-            updatedAt: new Date().toISOString()
-          }, { merge: true });
-        }
-        return;
-      }
-
-      if (lockData.locked || lockData.markingStarted || lockData.finalized || lockData.reassignmentInProgress) {
+    for (const entry of roster.entries) {
+      if (!approvedRegistrationIds.has(entry.registrationId)) {
         throw new Error(
-          'Lock Error: Green Room check-in is locked because judge marking has started. New contestants cannot be added after the judging roster is frozen.'
+          `Roster Integrity Error: Code Letter "${entry.codeLetter}" points to a registration that is no longer approved.`
+        );
+      }
+      const liveReg = registrationById.get(entry.registrationId);
+      if (!liveReg) {
+        throw new Error('Roster Integrity Error: A Green Room Code Letter has no live registration record.');
+      }
+      assertGreenRoomEntryMatchesRegistration(entry, liveReg);
+    }
+
+    const assignedCodes = roster.entries.map((entry) => entry.codeLetter);
+    const eligibleCount = approvedRegistrationIds.size;
+
+    if (existingRow) {
+      const existing = rowToGreenRoomRecord(existingRow);
+      const mapped = roster.registrationToCode.get(registrationId);
+      if (!mapped || mapped.codeLetter !== String(existing.codeLetter || '').trim().toUpperCase()) {
+        throw new Error(
+          'Roster Integrity Error: Existing check-in record does not match the canonical Green Room roster.'
         );
       }
 
-      if (roster.entries.length >= eligibleCount) {
-        throw new Error('Conflict Error: Every approved registration already has a Green Room Code Letter.');
-      }
-
-      // Determine Code Letter from the authoritative assignment documents, not
-      // the denormalized counter, which may be stale or incomplete.
-      if (manualCodeLetter) {
-        const cleanManual = manualCodeLetter.trim().toUpperCase();
-        if (!isValidCodeLetter(cleanManual)) {
-          throw new Error(`Validation Error: Invalid manual Code Letter "${manualCodeLetter}". Must be A-Z or AA-ZZ.`);
-        }
-        if (codeLetterToIndex(cleanManual) >= eligibleCount) {
-          throw new Error(`Validation Error: Code Letter "${cleanManual}" is outside the A..N range for ${eligibleCount} approved entries.`);
-        }
-        if (roster.codeToRegistration.has(cleanManual)) {
-          throw new Error(
-            `Conflict Error: Code Letter "${cleanManual}" has already been assigned in competition "${compData.name}". Choose another code or use automatic assignment.`
-          );
-        }
-        assignedCode = cleanManual;
-      } else {
-        assignedCode = getRandomAvailableCodeLetter(assignedCodes, eligibleCount);
-      }
-
-      const codeIndex = codeLetterToIndex(assignedCode);
-      const now = new Date().toISOString();
-
-      const resolvedType = (compData.type || transactionRegData.type || 'SOLO') as 'SOLO' | 'GROUP';
-      const normalizedGroupMemberIds = Array.isArray(transactionRegData.groupMemberIds)
-        ? transactionRegData.groupMemberIds.map((value: unknown) => String(value).trim()).filter(Boolean)
-        : (resolvedType === 'GROUP' ? [] : undefined);
-      const normalizedGroupMemberSnapshots = Array.isArray(transactionRegData.groupMemberSnapshots)
-        ? transactionRegData.groupMemberSnapshots
-            .map((member: unknown) => {
-              if (!member || typeof member !== 'object') return null;
-              const record = member as Record<string, unknown>;
-              const id = String(record.id || '').trim();
-              const name = String(record.name || '').trim();
-              const bib = String(record.bib || '').trim();
-              return id && name ? { id, name, bib } : null;
-            })
-            .filter((member): member is { id: string; name: string; bib: string } => member !== null)
-        : undefined;
-
-      finalAssignment = {
-        id: assignmentDocId,
-        competitionId,
-        competitionCode: compData.code || '',
-        competitionName: compData.name || '',
-        categoryId: compData.categoryId || '',
-        categoryName: compData.categoryName || '',
-        stageId: compData.stageId || '',
-        stageName: compData.stageName || '',
-        registrationId,
-        registrationCode: transactionRegData.code ? String(transactionRegData.code) : '',
-        participantId: transactionRegData.participantId ? String(transactionRegData.participantId) : undefined,
-        participantName: transactionRegData.participantName ? String(transactionRegData.participantName) : 'Contestant',
-        participantNameSnapshot: transactionRegData.participantName ? String(transactionRegData.participantName) : '',
-        teamId: transactionRegData.teamId ? String(transactionRegData.teamId) : '',
-        teamCode: transactionRegData.teamCode ? String(transactionRegData.teamCode) : '',
-        teamName: transactionRegData.teamName ? String(transactionRegData.teamName) : '',
-        chestNumber: transactionRegData.chestNumber ? String(transactionRegData.chestNumber) : '',
-        type: resolvedType,
-        groupMembers: Array.isArray(transactionRegData.groupMembers)
-          ? transactionRegData.groupMembers.map((value: unknown) => String(value))
-          : undefined,
-        groupMemberIds: normalizedGroupMemberIds,
-        groupMemberSnapshots: normalizedGroupMemberSnapshots,
-        groupLeaderId: transactionRegData.groupLeaderId ? String(transactionRegData.groupLeaderId) : undefined,
-        groupSize: transactionRegData.groupSize !== '' &&
-          transactionRegData.groupSize !== null &&
-          transactionRegData.groupSize !== undefined &&
-          Number.isInteger(Number(transactionRegData.groupSize)) &&
-          Number(transactionRegData.groupSize) >= 0
-          ? Number(transactionRegData.groupSize)
-          : undefined,
-        codeLetter: assignedCode,
-        codeIndex,
-        status: 'CHECKED_IN',
-        checkedInAt: now,
-        checkedInBy: operator.uid,
-        checkedInByRole: operator.role as 'ADMIN' | 'GREEN_ROOM_STAFF',
-        notes: notes || '',
-        checkInMethod: resolvedMethod,
-        qrVerified,
-        createdAt: now,
-        updatedAt: now
+      return {
+        success: true,
+        assignment: existing,
+        isExisting: true,
+        checkInMethod: existing.checkInMethod ?? resolvedMethod,
+        qrVerified: existing.qrVerified ?? qrVerified,
+        message: `Contestant already checked in. Existing Code Letter: ${mapped.codeLetter}`,
       };
+    }
 
-      // Validate the new snapshot against the transaction-current registration
-      // before assigning the Code Letter. Missing or malformed identity data is
-      // rejected at check-in, not deferred until a judge opens the scorecard.
-      const previewRoster = buildGreenRoomRosterSnapshot(competitionId, [{
-        id: assignmentDocId,
-        data: finalAssignment as unknown as Record<string, unknown>
-      }]);
-      assertGreenRoomEntryMatchesRegistration(previewRoster.entries[0], {
-        ...transactionRegData,
-        id: registrationId,
-        competitionId
-      });
+    if (
+      lockRow?.locked ||
+      lockRow?.marking_started ||
+      lockRow?.finalized ||
+      lockRow?.reassignment_in_progress
+    ) {
+      throw new Error(
+        'Lock Error: Green Room check-in is locked because judge marking has started. New contestants cannot be added after the judging roster is frozen.'
+      );
+    }
 
-      // Write 1: Green Room Assignment
-      transaction.set(assignmentRef, finalAssignment);
+    if (roster.entries.length >= eligibleCount) {
+      throw new Error('Conflict Error: Every approved registration already has a Green Room Code Letter.');
+    }
 
-      // Write 2: Reconcile the counter from the authoritative roster.
-      const updatedCodes = [...assignedCodes, assignedCode]
-        .sort((a, b) => codeLetterToIndex(a) - codeLetterToIndex(b));
-      transaction.set(counterRef, {
-        competitionId,
-        assignedCodes: updatedCodes,
-        totalCheckedIn: updatedCodes.length,
-        lastAssignedCode: assignedCode,
-        updatedAt: now
-      }, { merge: true });
+    let assignedCode = '';
+    if (manualCodeLetter) {
+      const cleanManual = manualCodeLetter.trim().toUpperCase();
+      if (!isValidCodeLetter(cleanManual)) {
+        throw new Error(
+          `Validation Error: Invalid manual Code Letter "${manualCodeLetter}". Must be A-Z or AA-ZZ.`
+        );
+      }
+      if (codeLetterToIndex(cleanManual) >= eligibleCount) {
+        throw new Error(
+          `Validation Error: Code Letter "${cleanManual}" is outside the A..N range for ${eligibleCount} approved entries.`
+        );
+      }
+      if (roster.codeToRegistration.has(cleanManual)) {
+        throw new Error(
+          `Conflict Error: Code Letter "${cleanManual}" has already been assigned in competition "${compRow.name}". Choose another code or use automatic assignment.`
+        );
+      }
+      assignedCode = cleanManual;
+    } else {
+      assignedCode = getRandomAvailableCodeLetter(assignedCodes, eligibleCount);
+    }
 
-      // Update the same lock document used by judge saves and reassignments.
-      // This makes roster changes serialize against the first mark save.
-      transaction.set(lockRef, {
-        competitionId,
-        rosterRevision: Number(lockData.rosterRevision || 0) + 1,
-        rosterUpdatedAt: now,
-        updatedAt: now
-      }, { merge: true });
+    const codeIndex = codeLetterToIndex(assignedCode);
+    const now = new Date().toISOString();
+    const resolvedType = (compRow.type || regData.type || 'SOLO') as 'SOLO' | 'GROUP';
 
-      // Write 3: Append Audit Log with distinct action and method metadata
-      const auditAction = resolvedMethod === 'QR_SCAN' ? 'GREEN_ROOM_QR_CHECK_IN' : 'GREEN_ROOM_MANUAL_CHECK_IN';
-      const auditEntry: FirestoreAuditLog = {
-        id: auditLogRef.id,
-        action: auditAction,
+    const normalizedGroupMemberIds = Array.isArray(regData.groupMemberIds)
+      ? regData.groupMemberIds.map((v) => String(v).trim()).filter(Boolean)
+      : resolvedType === 'GROUP'
+        ? []
+        : [];
+    const normalizedGroupMemberSnapshots = Array.isArray(regData.groupMemberSnapshots)
+      ? regData.groupMemberSnapshots
+          .map((member) => {
+            if (!member || typeof member !== 'object') return null;
+            const rec = member as Record<string, unknown>;
+            const id = String(rec.id || '').trim();
+            const name = String(rec.name || '').trim();
+            const bib = String(rec.bib || '').trim();
+            return id && name ? { id, name, bib } : null;
+          })
+          .filter((m): m is { id: string; name: string; bib: string } => m !== null)
+      : [];
+
+    const finalAssignment: FirestoreGreenRoomAssignment = {
+      id: assignmentDocId,
+      competitionId,
+      competitionCode: compRow.code || '',
+      competitionName: compRow.name || '',
+      categoryId: compRow.category_id || '',
+      categoryName: compRow.category_name || '',
+      stageId: compRow.stage_id || '',
+      stageName: compRow.stage_name || '',
+      registrationId,
+      registrationCode: regData.code ? String(regData.code) : '',
+      participantId: regData.participantId ? String(regData.participantId) : undefined,
+      participantName: regData.participantName ? String(regData.participantName) : 'Contestant',
+      participantNameSnapshot: regData.participantName ? String(regData.participantName) : '',
+      teamId: regData.teamId ? String(regData.teamId) : '',
+      teamCode: regData.teamCode ? String(regData.teamCode) : '',
+      teamName: regData.teamName ? String(regData.teamName) : '',
+      chestNumber: regData.chestNumber ? String(regData.chestNumber) : '',
+      type: resolvedType,
+      groupMembers: Array.isArray(regData.groupMembers)
+        ? regData.groupMembers.map((v) => String(v))
+        : undefined,
+      groupMemberIds: normalizedGroupMemberIds,
+      groupMemberSnapshots: normalizedGroupMemberSnapshots,
+      groupLeaderId: regData.groupLeaderId ? String(regData.groupLeaderId) : undefined,
+      groupSize:
+        regData.groupSize !== '' &&
+        regData.groupSize !== null &&
+        regData.groupSize !== undefined &&
+        Number.isInteger(Number(regData.groupSize)) &&
+        Number(regData.groupSize) >= 0
+          ? Number(regData.groupSize)
+          : undefined,
+      codeLetter: assignedCode,
+      codeIndex,
+      status: 'CHECKED_IN',
+      checkedInAt: now,
+      checkedInBy: operator.uid,
+      checkedInByRole: operator.role as 'ADMIN' | 'GREEN_ROOM_STAFF',
+      notes: notes || '',
+      checkInMethod: resolvedMethod,
+      qrVerified,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const previewRoster = buildGreenRoomRosterSnapshot(competitionId, [
+      { id: assignmentDocId, data: finalAssignment as unknown as Record<string, unknown> },
+    ]);
+    assertGreenRoomEntryMatchesRegistration(previewRoster.entries[0], {
+      ...regData,
+      id: registrationId,
+      competitionId,
+    });
+
+    const { error: insErr } = await admin.from('green_room_assignments').insert({
+      id: assignmentDocId,
+      competition_id: competitionId,
+      competition_code: finalAssignment.competitionCode,
+      competition_name: finalAssignment.competitionName,
+      category_id: finalAssignment.categoryId,
+      category_name: finalAssignment.categoryName,
+      stage_id: finalAssignment.stageId,
+      stage_name: finalAssignment.stageName,
+      registration_id: registrationId,
+      registration_code: finalAssignment.registrationCode,
+      participant_id: finalAssignment.participantId ?? null,
+      participant_name: finalAssignment.participantName,
+      participant_name_snapshot: finalAssignment.participantNameSnapshot || '',
+      team_id: finalAssignment.teamId,
+      team_code: finalAssignment.teamCode,
+      team_name: finalAssignment.teamName,
+      chest_number: finalAssignment.chestNumber,
+      type: resolvedType,
+      group_members: (finalAssignment.groupMembers || []) as NonNullable<Json>,
+      group_member_ids: (normalizedGroupMemberIds || []) as NonNullable<Json>,
+      group_member_snapshots: (normalizedGroupMemberSnapshots || []) as NonNullable<Json>,
+      group_leader_id: finalAssignment.groupLeaderId ?? null,
+      group_size: finalAssignment.groupSize ?? null,
+      code_letter: assignedCode,
+      code_index: codeIndex,
+      status: 'CHECKED_IN',
+      checked_in_at: now,
+      checked_in_by: operator.uid,
+      checked_in_by_role: finalAssignment.checkedInByRole,
+      notes: notes || '',
+      check_in_method: resolvedMethod,
+      qr_verified: qrVerified,
+      created_at: now,
+      updated_at: now,
+    });
+
+    if (insErr) {
+      throw new Error(`Conflict Error: Could not assign Code Letter (${insErr.message}).`);
+    }
+
+    await Promise.all([
+      admin.from('green_room_counters').upsert({
+        competition_id: competitionId,
+        next_index: assignedCodes.length + 1,
+        updated_at: now,
+      }),
+      admin.from('competition_marking_locks').upsert({
+        competition_id: competitionId,
+        updated_at: now,
+      }),
+      writeAuditLog(admin, {
+        action: resolvedMethod === 'QR_SCAN' ? 'GREEN_ROOM_QR_CHECK_IN' : 'GREEN_ROOM_MANUAL_CHECK_IN',
         actorId: operator.uid,
         actorEmail: operator.email,
         actorRole: operator.role,
@@ -498,44 +568,34 @@ export class GreenRoomService {
           type: finalAssignment.type,
           isManual: Boolean(manualCodeLetter),
           checkInMethod: resolvedMethod,
-          qrVerified
+          qrVerified,
         },
-        timestamp: now
-      };
-      transaction.set(auditLogRef, auditEntry);
-    });
-
-    const isQrVerified = (finalAssignment as FirestoreGreenRoomAssignment | null)?.qrVerified ?? qrVerified;
-    const resolvedCheckInMethod = (finalAssignment as FirestoreGreenRoomAssignment | null)?.checkInMethod ?? resolvedMethod;
+        timestamp: now,
+      }),
+    ]);
 
     return {
       success: true,
-      assignment: finalAssignment!,
-      isExisting,
-      checkInMethod: resolvedCheckInMethod,
-      qrVerified: isQrVerified,
-      message: isExisting
-        ? `Contestant already checked in. Existing Code Letter: ${assignedCode}`
-        : `Successfully assigned Code Letter ${assignedCode} to contestant.`
+      assignment: finalAssignment,
+      isExisting: false,
+      checkInMethod: resolvedMethod,
+      qrVerified,
+      message: `Successfully assigned Code Letter ${assignedCode} to contestant.`,
     };
   }
 
-  /**
-   * Safely reassigns a Code Letter to a contestant with mandatory reason and audit trail.
-   */
   static async reassignCodeLetter(params: ReassignCodeParams): Promise<FirestoreGreenRoomAssignment> {
     const operator = await AuthService.assertAdminOrGreenRoom(params.operatorIdToken);
-    const scope = params.scope ?? resolveFestivalScope(
-      operator.festivalId ? { id: operator.festivalId, slug: operator.festivalSlug, isLegacyRoot: false } : null
-    );
-    const db = getAdminDb();
-    if (!db) {
+    const admin = getSupabaseAdmin();
+    if (!admin) {
       throw new Error('Database Unavailable: Cannot reassign Code Letter.');
     }
 
     const { competitionId, registrationId, newCodeLetter, reason } = params;
     if (!competitionId || !registrationId || !newCodeLetter || !reason || reason.trim().length < 5) {
-      throw new Error('Validation Error: competitionId, registrationId, newCodeLetter, and reason (min 5 chars) are required.');
+      throw new Error(
+        'Validation Error: competitionId, registrationId, newCodeLetter, and reason (min 5 chars) are required.'
+      );
     }
 
     const cleanNewCode = newCodeLetter.trim().toUpperCase();
@@ -543,181 +603,161 @@ export class GreenRoomService {
       throw new Error(`Validation Error: Invalid Code Letter "${newCodeLetter}". Must be A-Z or AA-ZZ.`);
     }
 
-    // Invariant: Lock Code Letter reassignment once judge draft marking begins, marks are submitted, or results are finalized.
-    // 1. Check if official results exist or have been published
-    const resDoc = await getAdminFestivalDoc(db, scope, 'results', `res-${competitionId}`).get();
-    if (resDoc.exists) {
-      const resData = resDoc.data();
-      if (['PUBLISHED', 'READY_TO_PUBLISH', 'SEALED'].includes(resData?.resultStatus) || resData?.published === true) {
-        throw new Error(
-          `Lock Error: Code Letter reassignment is locked. Official results have already been finalized or published for this competition.`
-        );
-      }
+    const [
+      { data: resRow },
+      { data: markRows },
+      { data: submittedJudgeRows },
+      { data: compRow },
+      { data: lockRow },
+      { data: grRows },
+      { data: regRows },
+    ] = await Promise.all([
+      admin.from('results').select('result_status').eq('competition_id', competitionId).maybeSingle(),
+      admin.from('mark_entries').select('status, scores').eq('competition_id', competitionId),
+      admin
+        .from('judge_assignments')
+        .select('id')
+        .eq('competition_id', competitionId)
+        .eq('status', 'SUBMITTED')
+        .limit(1),
+      admin.from('competitions').select('status').eq('id', competitionId).maybeSingle(),
+      admin
+        .from('competition_marking_locks')
+        .select('*')
+        .eq('competition_id', competitionId)
+        .maybeSingle(),
+      admin.from('green_room_assignments').select('*').eq('competition_id', competitionId),
+      admin.from('registrations').select('*').eq('competition_id', competitionId),
+    ]);
+
+    if (resRow && ['PUBLISHED', 'READY_TO_PUBLISH', 'SEALED'].includes(resRow.result_status)) {
+      throw new Error(
+        'Lock Error: Code Letter reassignment is locked. Official results have already been finalized or published for this competition.'
+      );
     }
 
-    // 2. Check if draft mark entries or submitted scorecards exist with marks
-    const markEntriesSnap = await getAdminFestivalCollection(db, scope, 'markEntries')
-      .where('competitionId', '==', competitionId)
-      .get();
-    const hasActiveMarks = markEntriesSnap.docs.some(doc => {
-      const data = doc.data();
-      return (
-        data.status === 'SUBMITTED' ||
-        data.submitted === true ||
-        (data.scores && Object.keys(data.scores).length > 0)
-      );
-    });
-
+    const hasActiveMarks = (markRows || []).some(
+      (m) =>
+        m.status === 'SUBMITTED' ||
+        (m.scores && typeof m.scores === 'object' && Object.keys(m.scores as object).length > 0)
+    );
     if (hasActiveMarks) {
       throw new Error(
-        `Lock Error: Code Letter reassignment is locked. Judge draft marking has begun or scorecards have been submitted for this competition. Reassigning Code Letters during or after evaluation is prohibited to prevent score misattribution.`
+        'Lock Error: Code Letter reassignment is locked. Judge draft marking has begun or scorecards have been submitted for this competition.'
       );
     }
 
-    // 3. Check if any judge assignment has status SUBMITTED
-    const judgeAssignSnap = await getAdminFestivalCollection(db, scope, 'judgeAssignments')
-      .where('competitionId', '==', competitionId)
-      .where('status', '==', 'SUBMITTED')
-      .limit(1)
-      .get();
-
-    if (!judgeAssignSnap.empty) {
+    if (submittedJudgeRows && submittedJudgeRows.length > 0) {
       throw new Error(
-        `Lock Error: Code Letter reassignment is locked. A juror has already submitted official marks for this competition.`
+        'Lock Error: Code Letter reassignment is locked. A juror has already submitted official marks for this competition.'
       );
     }
 
-    // 4. Check if competition is marked COMPLETED
-    const compDoc = await getAdminFestivalDoc(db, scope, 'competitions', competitionId).get();
-    if (compDoc.exists && compDoc.data()?.status === 'COMPLETED') {
+    if (compRow?.status === 'COMPLETED') {
+      throw new Error('Lock Error: Code Letter reassignment is locked. Competition status is marked as COMPLETED.');
+    }
+
+    if (
+      lockRow?.locked ||
+      lockRow?.marking_started ||
+      lockRow?.finalized ||
+      lockRow?.reassignment_in_progress
+    ) {
       throw new Error(
-        `Lock Error: Code Letter reassignment is locked. Competition status is marked as COMPLETED.`
+        'Lock Error: Code Letter reassignment is locked. Judge marking has started or the Green Room roster has been frozen.'
       );
     }
 
     const assignmentDocId = `${competitionId}_${registrationId}`;
-    const assignmentRef = getAdminFestivalDoc(db, scope, 'greenRoomAssignments', assignmentDocId);
-    const counterRef = getAdminFestivalDoc(db, scope, 'greenRoomCounters', competitionId);
-    const auditLogRef = getAdminFestivalDoc(db, scope, 'auditLogs', `audit-${randomUUID()}`);
-    const lockRef = getAdminFestivalDoc(db, scope, 'competitionMarkingLocks', competitionId);
-    const assignmentQuery = getAdminFestivalCollection(db, scope, 'greenRoomAssignments')
-      .where('competitionId', '==', competitionId);
-    const registrationQuery = getAdminFestivalCollection(db, scope, 'registrations')
-      .where('competitionId', '==', competitionId);
+    const targetRow = (grRows || []).find((r) => r.id === assignmentDocId);
+    if (!targetRow) {
+      throw new Error(`Not Found: No Green Room assignment found for registration "${registrationId}".`);
+    }
 
-    let updatedAssignment: FirestoreGreenRoomAssignment | null = null;
+    const roster = buildGreenRoomRosterSnapshot(
+      competitionId,
+      (grRows || []).map((row) => ({
+        id: row.id,
+        data: rowToGreenRoomRecord(row) as unknown as Record<string, unknown>,
+      }))
+    );
 
-    await db.runTransaction(async (transaction) => {
-      // All reads happen before writes. The shared lock serializes this update
-      // with judge score saves and new Green Room check-ins.
-      const lockDoc = await transaction.get(lockRef);
-      const assignmentDoc = await transaction.get(assignmentRef);
-      const assignmentSnapshot = await transaction.get(assignmentQuery);
-      const registrationSnapshot = await transaction.get(registrationQuery);
+    const currentData = rowToGreenRoomRecord(targetRow);
+    const currentEntry = roster.registrationToCode.get(registrationId);
+    if (!currentEntry || currentEntry.codeLetter !== String(currentData.codeLetter || '').trim().toUpperCase()) {
+      throw new Error(
+        'Roster Integrity Error: Target registration does not match its canonical Green Room assignment.'
+      );
+    }
 
-      const lockData = lockDoc.exists ? lockDoc.data() || {} : {};
-      if (lockData.locked || lockData.markingStarted || lockData.finalized || lockData.reassignmentInProgress) {
+    const mappedRegs = (regRows || []).map((r) => ({ id: r.id, data: rowToRegistrationRecord(r) }));
+    const approvedRegistrationIds = new Set(
+      mappedRegs
+        .filter((r) => String(r.data.status || '').trim().toUpperCase() === 'APPROVED')
+        .map((r) => r.id)
+    );
+    if (!approvedRegistrationIds.has(registrationId)) {
+      throw new Error('Eligibility Error: Only an approved registration can keep a Green Room Code Letter.');
+    }
+
+    const registrationById = new Map(mappedRegs.map((r) => [r.id, r.data]));
+    for (const entry of roster.entries) {
+      if (!approvedRegistrationIds.has(entry.registrationId)) {
         throw new Error(
-          'Lock Error: Code Letter reassignment is locked. Judge marking has started or the Green Room roster has been frozen.'
+          `Roster Integrity Error: Code Letter "${entry.codeLetter}" points to a registration that is no longer approved.`
         );
       }
-
-      if (!assignmentDoc.exists) {
-        throw new Error(`Not Found: No Green Room assignment found for registration "${registrationId}".`);
+      const liveReg = registrationById.get(entry.registrationId);
+      if (!liveReg) {
+        throw new Error('Roster Integrity Error: A Green Room Code Letter has no live registration record.');
       }
+      assertGreenRoomEntryMatchesRegistration(entry, liveReg);
+    }
 
-      const roster = buildGreenRoomRosterSnapshot(
-        competitionId,
-        assignmentSnapshot.docs.map(doc => ({ id: doc.id, data: doc.data() as Record<string, unknown> }))
+    const eligibleCount = approvedRegistrationIds.size;
+    if (codeLetterToIndex(cleanNewCode) >= eligibleCount) {
+      throw new Error(
+        `Validation Error: Code Letter "${cleanNewCode}" is outside the A..N range for ${eligibleCount} approved entries.`
       );
-      const currentData = assignmentDoc.data() as FirestoreGreenRoomAssignment;
-      const currentEntry = roster.registrationToCode.get(registrationId);
-      if (
-        !currentEntry ||
-        currentEntry.codeLetter !== String(currentData.codeLetter || '').trim().toUpperCase()
-      ) {
-        throw new Error('Roster Integrity Error: Target registration does not match its canonical Green Room assignment.');
-      }
+    }
 
-      const approvedRegistrationIds = new Set(
-        registrationSnapshot.docs
-          .filter(doc => String(doc.data().status || '').trim().toUpperCase() === 'APPROVED')
-          .map(doc => doc.id)
-      );
-      if (!approvedRegistrationIds.has(registrationId)) {
-        throw new Error('Eligibility Error: Only an approved registration can keep a Green Room Code Letter.');
-      }
-      const registrationById = new Map(
-        registrationSnapshot.docs.map(doc => [doc.id, { ...doc.data(), id: doc.id } as Record<string, unknown>])
-      );
-      for (const entry of roster.entries) {
-        if (!approvedRegistrationIds.has(entry.registrationId)) {
-          throw new Error(
-            `Roster Integrity Error: Code Letter "${entry.codeLetter}" points to a registration that is no longer approved.`
-          );
-        }
-        const liveRegistration = registrationById.get(entry.registrationId);
-        if (!liveRegistration) {
-          throw new Error('Roster Integrity Error: A Green Room Code Letter has no live registration record.');
-        }
-        assertGreenRoomEntryMatchesRegistration(entry, liveRegistration);
-      }
+    const oldCode = currentEntry.codeLetter;
+    if (oldCode === cleanNewCode) {
+      throw new Error(`Validation Error: Contestant is already assigned Code Letter "${cleanNewCode}".`);
+    }
 
-      const eligibleCount = approvedRegistrationIds.size;
-      if (codeLetterToIndex(cleanNewCode) >= eligibleCount) {
-        throw new Error(`Validation Error: Code Letter "${cleanNewCode}" is outside the A..N range for ${eligibleCount} approved entries.`);
-      }
+    const occupiedByOther = roster.codeToRegistration.get(cleanNewCode);
+    if (occupiedByOther && occupiedByOther !== registrationId) {
+      throw new Error(`Conflict Error: Code Letter "${cleanNewCode}" is already in use by another contestant.`);
+    }
 
-      const oldCode = currentEntry.codeLetter;
-      if (oldCode === cleanNewCode) {
-        throw new Error(`Validation Error: Contestant is already assigned Code Letter "${cleanNewCode}".`);
-      }
+    const now = new Date().toISOString();
+    const newIndex = codeLetterToIndex(cleanNewCode);
 
-      const occupiedByOther = roster.codeToRegistration.get(cleanNewCode);
-      if (occupiedByOther && occupiedByOther !== registrationId) {
-        throw new Error(`Conflict Error: Code Letter "${cleanNewCode}" is already in use by another contestant.`);
-      }
+    const { data: updatedRow, error: updErr } = await admin
+      .from('green_room_assignments')
+      .update({
+        code_letter: cleanNewCode,
+        code_index: newIndex,
+        reassigned_from: oldCode,
+        reassigned_at: now,
+        reassignment_reason: reason.trim(),
+        updated_at: now,
+      })
+      .eq('id', assignmentDocId)
+      .select('*')
+      .single();
 
-      const now = new Date().toISOString();
-      const newIndex = codeLetterToIndex(cleanNewCode);
+    if (updErr || !updatedRow) {
+      throw new Error(`Unable to reassign Code Letter: ${updErr?.message || 'unknown error'}`);
+    }
 
-      updatedAssignment = {
-        ...currentData,
-        codeLetter: cleanNewCode,
-        codeIndex: newIndex,
-        reassignedFrom: oldCode,
-        reassignedAt: now,
-        reassignmentReason: reason.trim(),
-        updatedAt: now
-      };
-
-      transaction.set(assignmentRef, updatedAssignment);
-
-      const updatedCodes = roster.entries
-        .filter(entry => entry.registrationId !== registrationId)
-        .map(entry => entry.codeLetter)
-        .concat(cleanNewCode)
-        .sort((a, b) => codeLetterToIndex(a) - codeLetterToIndex(b));
-
-      transaction.set(counterRef, {
-        competitionId,
-        assignedCodes: updatedCodes,
-        totalCheckedIn: updatedCodes.length,
-        lastAssignedCode: cleanNewCode,
-        updatedAt: now
-      }, { merge: true });
-
-      // Increment the same versioned lock read by the Judge save transaction.
-      transaction.set(lockRef, {
-        competitionId,
-        rosterRevision: Number(lockData.rosterRevision || 0) + 1,
-        rosterUpdatedAt: now,
-        updatedAt: now
-      }, { merge: true });
-
-      // Append Audit Log
-      const auditEntry: FirestoreAuditLog = {
-        id: auditLogRef.id,
+    await Promise.all([
+      admin.from('competition_marking_locks').upsert({
+        competition_id: competitionId,
+        updated_at: now,
+      }),
+      writeAuditLog(admin, {
         action: 'GREEN_ROOM_CODE_REASSIGNED',
         actorId: operator.uid,
         actorEmail: operator.email,
@@ -729,49 +769,40 @@ export class GreenRoomService {
           registrationId,
           oldCode,
           newCode: cleanNewCode,
-          reason: reason.trim()
+          reason: reason.trim(),
         },
-        timestamp: now
-      };
-      transaction.set(auditLogRef, auditEntry);
+        timestamp: now,
+      }),
+    ]);
 
-    });
-
-    return updatedAssignment!;
+    return rowToGreenRoomRecord(updatedRow);
   }
 
-  /**
-   * Updates stage appearance status of a checked-in contestant.
-   */
   static async updateContestantStatus(params: UpdateStatusParams): Promise<FirestoreGreenRoomAssignment> {
     const operator = await AuthService.assertAdminOrGreenRoom(params.operatorIdToken);
-    const scope = params.scope ?? resolveFestivalScope(
-      operator.festivalId ? { id: operator.festivalId, slug: operator.festivalSlug, isLegacyRoot: false } : null
-    );
-    const db = getAdminDb();
-    if (!db) {
+    const admin = getSupabaseAdmin();
+    if (!admin) {
       throw new Error('Database Unavailable: Cannot update contestant status.');
     }
 
     const { competitionId, registrationId, status } = params;
     const assignmentDocId = `${competitionId}_${registrationId}`;
-    const assignmentRef = getAdminFestivalDoc(db, scope, 'greenRoomAssignments', assignmentDocId);
-
-    const docSnap = await assignmentRef.get();
-    if (!docSnap.exists) {
-      throw new Error(`Not Found: Green Room assignment for registration "${registrationId}" does not exist.`);
-    }
 
     const now = new Date().toISOString();
-    await assignmentRef.update({
-      status,
-      updatedAt: now
-    });
+    const { data: updatedRow, error } = await admin
+      .from('green_room_assignments')
+      .update({ status, updated_at: now })
+      .eq('id', assignmentDocId)
+      .select('*')
+      .maybeSingle();
 
-    const updated = (await assignmentRef.get()).data() as FirestoreGreenRoomAssignment;
+    if (error || !updatedRow) {
+      throw new Error(
+        `Not Found: Green Room assignment for registration "${registrationId}" does not exist.`
+      );
+    }
 
-    // Log status change
-    await getAdminFestivalCollection(db, scope, 'auditLogs').add({
+    await writeAuditLog(admin, {
       action: 'GREEN_ROOM_STATUS_CHANGED',
       actorId: operator.uid,
       actorEmail: operator.email,
@@ -781,87 +812,68 @@ export class GreenRoomService {
       details: {
         competitionId,
         registrationId,
-        newStatus: status
+        newStatus: status,
       },
-      timestamp: now
+      timestamp: now,
     });
 
-    return updated;
+    return rowToGreenRoomRecord(updatedRow);
   }
 
-  /**
-   * Fetches all Green Room assignments for a competition, ordered by Code Letter.
-   * Access restricted to Admin & Green Room Staff.
-   */
   static async getCompetitionRoster(
     competitionId: string,
     operatorIdToken: string,
-    scopeOverride?: FestivalScopeTarget
+    _scopeOverride?: unknown
   ): Promise<FirestoreGreenRoomAssignment[]> {
-    const operator = await AuthService.assertAdminOrGreenRoom(operatorIdToken);
-    const scope = scopeOverride ?? resolveFestivalScope(
-      operator.festivalId ? { id: operator.festivalId, slug: operator.festivalSlug, isLegacyRoot: false } : null
-    );
-    const db = getAdminDb();
-    if (!db) return [];
+    await AuthService.assertAdminOrGreenRoom(operatorIdToken);
+    const admin = getSupabaseAdmin();
+    if (!admin) return [];
 
-    const [snap, registrationsSnapshot] = await Promise.all([
-      getAdminFestivalCollection(db, scope, 'greenRoomAssignments')
-        .where('competitionId', '==', competitionId)
-        .get(),
-      getAdminFestivalCollection(db, scope, 'registrations')
-        .where('competitionId', '==', competitionId)
-        .get()
+    const [{ data: grRows }, { data: regRows }] = await Promise.all([
+      admin.from('green_room_assignments').select('*').eq('competition_id', competitionId),
+      admin.from('registrations').select('id, status').eq('competition_id', competitionId),
     ]);
 
     const liveApprovedRegIds = new Set(
-      registrationsSnapshot.docs
-        .filter(doc => String(doc.data().status || '').trim().toUpperCase() === 'APPROVED')
-        .map(doc => doc.id)
+      (regRows || [])
+        .filter((r) => String(r.status || '').trim().toUpperCase() === 'APPROVED')
+        .map((r) => r.id)
     );
 
-    // Never surface orphaned assignments whose registration was deleted or revoked.
-    const assignments = snap.docs
-      .map(doc => doc.data() as FirestoreGreenRoomAssignment)
-      .filter(assignment => liveApprovedRegIds.has(assignment.registrationId));
-    assignments.sort((a, b) => (a.codeIndex ?? 0) - (b.codeIndex ?? 0));
-    return assignments;
+    return (grRows || [])
+      .map(rowToGreenRoomRecord)
+      .filter((a) => liveApprovedRegIds.has(a.registrationId))
+      .sort((a, b) => (a.codeIndex ?? 0) - (b.codeIndex ?? 0));
   }
 
-  /**
-   * Server helper for Judge scoring resolution:
-   * Resolves anonymous Code Letters for a competition to actual registration IDs.
-   * Does NOT return participant names or teams to maintain server-side isolation.
-   */
   static async resolveCodeLettersToRegistrations(
     competitionId: string,
-    scope: FestivalScopeTarget = resolveFestivalScope(null)
+    _scope?: unknown
   ): Promise<Map<string, string>> {
-    const db = getAdminDb();
-    if (!db) return new Map();
+    const admin = getSupabaseAdmin();
+    if (!admin) return new Map();
 
-    const [snap, registrationsSnapshot] = await Promise.all([
-      getAdminFestivalCollection(db, scope, 'greenRoomAssignments')
-        .where('competitionId', '==', competitionId)
-        .get(),
-      getAdminFestivalCollection(db, scope, 'registrations')
-        .where('competitionId', '==', competitionId)
-        .get()
+    const [{ data: grRows }, { data: regRows }] = await Promise.all([
+      admin.from('green_room_assignments').select('*').eq('competition_id', competitionId),
+      admin.from('registrations').select('*').eq('competition_id', competitionId),
     ]);
 
     const roster = buildGreenRoomRosterSnapshot(
       competitionId,
-      snap.docs.map(doc => ({ id: doc.id, data: doc.data() as Record<string, unknown> }))
+      (grRows || []).map((row) => ({
+        id: row.id,
+        data: rowToGreenRoomRecord(row) as unknown as Record<string, unknown>,
+      }))
     );
     const registrationById = new Map(
-      registrationsSnapshot.docs.map(doc => [doc.id, { ...doc.data(), id: doc.id } as Record<string, unknown>])
+      (regRows || []).map((row) => [row.id, rowToRegistrationRecord(row)])
     );
     for (const entry of roster.entries) {
-      const liveRegistration = registrationById.get(entry.registrationId);
-      if (!liveRegistration || String(liveRegistration.status || '').trim().toUpperCase() !== 'APPROVED') {
+      const liveReg = registrationById.get(entry.registrationId);
+      if (!liveReg || String(liveReg.status || '').trim().toUpperCase() !== 'APPROVED') {
         throw new Error('Roster Integrity Error: Code Letter does not resolve to a current approved registration.');
       }
-      assertGreenRoomEntryMatchesRegistration(entry, liveRegistration);
+      assertGreenRoomEntryMatchesRegistration(entry, liveReg);
     }
     return roster.codeToRegistration;
   }

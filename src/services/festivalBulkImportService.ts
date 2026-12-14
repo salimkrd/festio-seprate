@@ -1,9 +1,16 @@
-import { randomUUID } from 'node:crypto';
+﻿import { randomUUID } from 'node:crypto';
 import ExcelJS from 'exceljs';
-import { getAdminDb } from '@/lib/firebase/admin';
-import { getAdminFestivalCollection, getAdminFestivalDoc } from '@/lib/firebase/festivalApiScope';
-import type { FestivalScopeTarget } from '@/lib/firebase/festivalScope';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
+import { writeAuditLog } from '@/lib/supabase/audit';
+import {
+  rowToCategoryRecord,
+  rowToCompetitionRecord,
+  rowToParticipantRecord,
+  rowToTeamRecord,
+} from '@/lib/supabase/mappers';
+import { PRIMARY_FESTIVAL_ID } from '@/lib/festival/scope';
 import { getNextCompetitionCode, normalizeCompetitionCode } from '@/domain/competitionCode';
+import type { Database, Json } from '@/types/supabase';
 import {
   computeNextCategoryChestNumber,
   formatChestNumber,
@@ -841,41 +848,40 @@ export function planBulkImport(
 }
 
 export class FestivalBulkImportService {
-  static async loadExistingSnapshot(
-    db: FirebaseFirestore.Firestore,
-    scope: FestivalScopeTarget
-  ): Promise<ExistingFestivalSnapshot> {
-    const [catSnap, teamSnap, compSnap, partSnap] = await Promise.all([
-      getAdminFestivalCollection(db, scope, 'categories').get(),
-      getAdminFestivalCollection(db, scope, 'teams').get(),
-      getAdminFestivalCollection(db, scope, 'competitions').get(),
-      getAdminFestivalCollection(db, scope, 'participants').get(),
+  static async loadExistingSnapshot(): Promise<ExistingFestivalSnapshot> {
+    const admin = getSupabaseAdmin();
+    if (!admin) throw new Error('Database Service Unavailable.');
+
+    const [catRes, teamRes, compRes, partRes] = await Promise.all([
+      admin.from('categories').select('*'),
+      admin.from('teams').select('*'),
+      admin.from('competitions').select('*'),
+      admin.from('participants').select('*'),
     ]);
 
     return {
-      categories: catSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Category, 'id'>) })),
-      teams: teamSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Team, 'id'>) })),
-      competitions: compSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Competition, 'id'>) })),
-      participants: partSnap.docs.map((d) => ({
-        id: d.id,
-        ...(d.data() as Omit<Participant, 'id'> & { erpExternalId?: string }),
-      })),
+      categories: (catRes.data || []).map((row) => rowToCategoryRecord(row) as unknown as Category),
+      teams: (teamRes.data || []).map((row) => rowToTeamRecord(row) as unknown as Team),
+      competitions: (compRes.data || []).map((row) => rowToCompetitionRecord(row) as unknown as Competition),
+      participants: (partRes.data || []).map(
+        (row) => rowToParticipantRecord(row) as unknown as Participant & { erpExternalId?: string }
+      ),
     };
   }
 
   /**
    * Reserves sequential category-wise Chest Numbers (#1001+, #2001+, #3001+...) atomically
-   * via per-category counters (systemCounters/participantChest_{categoryId}) so concurrent writes
-   * and bulk imports remain collision-free across all categories.
+   * via per-category counters in `system_counters` (`participantChest_{categoryId}`).
    */
   static async reserveCategoryChestNumbers(
-    db: FirebaseFirestore.Firestore,
-    scope: FestivalScopeTarget,
     planned: PlannedImportData
   ): Promise<{
     assignedByParticipantId: Map<string, string>;
     assignedChestRanges: CategoryChestRangeSummary[];
   }> {
+    const admin = getSupabaseAdmin();
+    if (!admin) throw new Error('Database Service Unavailable.');
+
     const assignedByParticipantId = new Map<string, string>();
     const assignedChestRanges: CategoryChestRangeSummary[] = [];
     if (planned.participantsToCreate.length === 0) {
@@ -890,175 +896,230 @@ export class FestivalBulkImportService {
     }
 
     const categoryIds = Array.from(byCategory.keys());
-    const counterRefs = categoryIds.map((catId) =>
-      getAdminFestivalDoc(db, scope, 'systemCounters', getParticipantChestCounterDocId(catId))
+    const counterIds = categoryIds.map((catId) => getParticipantChestCounterDocId(catId));
+
+    const [catsRes, partsRes, countersRes] = await Promise.all([
+      admin.from('categories').select('*'),
+      admin.from('participants').select('category_id, bib'),
+      admin.from('system_counters').select('*').in('id', counterIds),
+    ]);
+
+    const allCategories: CategoryChestConfigLike[] = [
+      ...(catsRes.data || []).map((row) => rowToCategoryRecord(row) as unknown as CategoryChestConfigLike),
+      ...planned.categoriesToCreate,
+    ];
+    const catNameById = new Map(allCategories.map((c) => [c.id, c.name || c.code || c.id]));
+
+    const existingParticipants: Array<{ categoryId?: string; bib?: string }> = (partsRes.data || []).map(
+      (row) => ({
+        categoryId: String(row.category_id || ''),
+        bib: String(row.bib || ''),
+      })
     );
 
-    return db.runTransaction(async (tx) => {
-      const [existingCatsSnap, existingPartsSnap, ...counterSnaps] = await Promise.all([
-        tx.get(getAdminFestivalCollection(db, scope, 'categories')),
-        tx.get(getAdminFestivalCollection(db, scope, 'participants')),
-        ...counterRefs.map((ref) => tx.get(ref)),
-      ]);
+    const counterById = new Map<string, number>();
+    for (const c of countersRes.data || []) {
+      counterById.set(c.id, Number(c.value));
+    }
 
-      const allCategories: CategoryChestConfigLike[] = [
-        ...existingCatsSnap.docs.map(
-          (d) => ({ id: d.id, ...(d.data() as Omit<CategoryChestConfigLike, 'id'>) })
-        ),
-        ...planned.categoriesToCreate,
-      ];
-      const catNameById = new Map(allCategories.map((c) => [c.id, c.name || c.code || c.id]));
+    const now = new Date().toISOString();
+    const counterUpserts: Database['public']['Tables']['system_counters']['Insert'][] = [];
 
-      const existingParticipants: Array<{ categoryId?: string; bib?: string }> = existingPartsSnap.docs.map((d) => ({
-        categoryId: String(d.data().categoryId || ''),
-        bib: String(d.data().bib || ''),
-      }));
+    categoryIds.forEach((catId, idx) => {
+      const parts = byCategory.get(catId) || [];
+      const counterId = counterIds[idx];
+      const counterLastValue = counterById.get(counterId);
+      let firstNum: number | null = null;
+      let lastNum: number | null = null;
 
-      const now = new Date().toISOString();
+      let rollingCounter =
+        counterLastValue !== undefined && Number.isInteger(counterLastValue)
+          ? counterLastValue
+          : undefined;
 
-      categoryIds.forEach((catId, idx) => {
-        const parts = byCategory.get(catId) || [];
-        const counterLastValue = Number(counterSnaps[idx]?.data()?.value);
-        let firstNum: number | null = null;
-        let lastNum: number | null = null;
+      for (const part of parts) {
+        const nextNum = computeNextCategoryChestNumber({
+          categoryId: catId,
+          allCategories,
+          existingParticipants,
+          counterLastValue: rollingCounter,
+        });
+        const formatted = formatChestNumber(nextNum);
+        assignedByParticipantId.set(part.id, formatted);
+        existingParticipants.push({ categoryId: catId, bib: formatted });
+        rollingCounter = nextNum;
+        if (firstNum === null) firstNum = nextNum;
+        lastNum = nextNum;
+      }
 
-        let rollingCounter = Number.isInteger(counterLastValue) ? counterLastValue : undefined;
-        for (const part of parts) {
-          const nextNum = computeNextCategoryChestNumber({
-            categoryId: catId,
-            allCategories,
-            existingParticipants,
-            counterLastValue: rollingCounter,
-          });
-          const formatted = formatChestNumber(nextNum);
-          assignedByParticipantId.set(part.id, formatted);
-          existingParticipants.push({ categoryId: catId, bib: formatted });
-          rollingCounter = nextNum;
-          if (firstNum === null) firstNum = nextNum;
-          lastNum = nextNum;
-        }
-
-        if (firstNum !== null && lastNum !== null) {
-          tx.set(
-            counterRefs[idx],
-            { value: lastNum, categoryId: catId, updatedAt: now },
-            { merge: true }
-          );
-          assignedChestRanges.push({
-            categoryId: catId,
-            categoryName: catNameById.get(catId) || catId,
-            from: formatChestNumber(firstNum),
-            to: formatChestNumber(lastNum),
-          });
-        }
-      });
-
-      return { assignedByParticipantId, assignedChestRanges };
+      if (firstNum !== null && lastNum !== null) {
+        counterUpserts.push({
+          id: counterId,
+          value: lastNum,
+          updated_at: now,
+        });
+        assignedChestRanges.push({
+          categoryId: catId,
+          categoryName: catNameById.get(catId) || catId,
+          from: formatChestNumber(firstNum),
+          to: formatChestNumber(lastNum),
+        });
+      }
     });
+
+    if (counterUpserts.length > 0) {
+      const { error: counterErr } = await admin
+        .from('system_counters')
+        .upsert(counterUpserts, { onConflict: 'id' });
+      if (counterErr) {
+        throw new Error(`Database Error updating chest counters: ${counterErr.message}`);
+      }
+    }
+
+    return { assignedByParticipantId, assignedChestRanges };
   }
 
   static async commitPlannedData(params: {
-    db: FirebaseFirestore.Firestore;
-    scope: FestivalScopeTarget;
     planned: PlannedImportData;
     actor: { uid: string; email: string };
     auditAction: string;
     auditDetails?: Record<string, unknown>;
   }): Promise<BulkImportCommitResult> {
-    const { db, scope, planned, actor, auditAction, auditDetails } = params;
+    const { planned, actor, auditAction, auditDetails } = params;
     if (!planned.preview.canCommit) {
       throw new Error(
         planned.preview.errors[0]?.message || 'Validation Error: Resolve import errors before committing.'
       );
     }
 
-    const { assignedByParticipantId, assignedChestRanges } = await this.reserveCategoryChestNumbers(
-      db,
-      scope,
-      planned
-    );
-    const writes: Array<{ ref: FirebaseFirestore.DocumentReference; data: Record<string, unknown>; merge?: boolean }> = [];
+    const admin = getSupabaseAdmin();
+    if (!admin) throw new Error('Database Service Unavailable.');
 
-    for (const cat of planned.categoriesToCreate) {
-      writes.push({
-        ref: getAdminFestivalDoc(db, scope, 'categories', cat.id),
-        data: cat as unknown as Record<string, unknown>,
-      });
+    const { assignedByParticipantId, assignedChestRanges } =
+      await this.reserveCategoryChestNumbers(planned);
+
+    const now = new Date().toISOString();
+
+    if (planned.categoriesToCreate.length > 0) {
+      const catRows: Database['public']['Tables']['categories']['Insert'][] =
+        planned.categoriesToCreate.map((cat) => ({
+          id: cat.id,
+          name: cat.name,
+          code: cat.code,
+          eligibility: cat.eligibility || '',
+          age_range: cat.ageRange || '',
+          class_range: cat.classRange || '',
+          status: cat.status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
+          participant_eligibility:
+            cat.participantEligibility === 'OPEN_TO_ALL' ? 'OPEN_TO_ALL' : 'CATEGORY_ONLY',
+          chest_number_start:
+            typeof cat.chestNumberStart === 'number' ? cat.chestNumberStart : null,
+          chest_number_mode: cat.chestNumberMode || 'AUTO',
+          created_at: cat.createdAt || now,
+          updated_at: cat.updatedAt || now,
+        }));
+      const { error } = await admin.from('categories').upsert(catRows, { onConflict: 'id' });
+      if (error) throw new Error(`Database Error inserting categories: ${error.message}`);
     }
 
-    const addedCountByTeam = new Map<string, number>();
-    for (const part of planned.participantsToCreate) {
-      addedCountByTeam.set(part.teamId, (addedCountByTeam.get(part.teamId) || 0) + 1);
+    if (planned.teamsToCreate.length > 0) {
+      const teamRows: Database['public']['Tables']['teams']['Insert'][] =
+        planned.teamsToCreate.map(({ publicDoc }) => ({
+          id: publicDoc.id,
+          name: publicDoc.name,
+          code: publicDoc.code,
+          color: publicDoc.color,
+          zone: publicDoc.zone,
+          status: publicDoc.status === 'DISABLED' ? 'DISABLED' : 'ACTIVE',
+          created_at: publicDoc.createdAt || now,
+          updated_at: publicDoc.updatedAt || now,
+        }));
+      const { error: teamErr } = await admin.from('teams').upsert(teamRows, { onConflict: 'id' });
+      if (teamErr) throw new Error(`Database Error inserting teams: ${teamErr.message}`);
+
+      const privateRows: Database['public']['Tables']['team_private']['Insert'][] =
+        planned.teamsToCreate.map(({ publicDoc, privateDoc }) => ({
+          team_id: publicDoc.id,
+          manager_name: privateDoc.managerName || null,
+          manager_email: privateDoc.managerEmail || null,
+          manager_phone: privateDoc.managerPhone || null,
+          portal_access: privateDoc.portalAccess !== false,
+          provisioning_status: privateDoc.provisioningStatus || 'AWAITING_MANAGER',
+          invitation_status: privateDoc.invitationStatus || 'PENDING',
+          invitation_redeemed: Boolean(privateDoc.invitationRedeemed),
+          created_at: privateDoc.createdAt || now,
+          updated_at: privateDoc.updatedAt || now,
+        }));
+      const { error: privErr } = await admin
+        .from('team_private')
+        .upsert(privateRows, { onConflict: 'team_id' });
+      if (privErr) throw new Error(`Database Error inserting team private profiles: ${privErr.message}`);
     }
 
-    for (const { publicDoc, privateDoc } of planned.teamsToCreate) {
-      const teamRef = getAdminFestivalDoc(db, scope, 'teams', publicDoc.id);
-      const initialCount = addedCountByTeam.get(publicDoc.id) || 0;
-      const publicPayload = {
-        id: publicDoc.id,
-        name: publicDoc.name,
-        code: publicDoc.code,
-        color: publicDoc.color,
-        zone: publicDoc.zone,
-        status: publicDoc.status,
-        contestantsCount: initialCount,
-        createdAt: publicDoc.createdAt,
-        updatedAt: publicDoc.updatedAt,
-      };
-      writes.push({ ref: teamRef, data: publicPayload });
-      writes.push({
-        ref: teamRef.collection('private').doc('managerInfo'),
-        data: privateDoc as unknown as Record<string, unknown>,
-      });
+    if (planned.competitionsToCreate.length > 0) {
+      const compRows: Database['public']['Tables']['competitions']['Insert'][] =
+        planned.competitionsToCreate.map((comp) => ({
+          id: comp.id,
+          code: comp.code,
+          name: comp.name,
+          category_id: comp.categoryId,
+          category_name: comp.categoryName,
+          type: comp.type === 'GROUP' ? 'GROUP' : 'SOLO',
+          performance_mode: comp.performanceMode === 'OFF_STAGE' ? 'OFF_STAGE' : 'STAGE',
+          group_size: comp.groupSize ?? null,
+          stage_id: comp.stageId || null,
+          stage_name: comp.stageName || '',
+          assigned_judges: (comp.assignedJudges || []) as unknown as NonNullable<Json>,
+          status: comp.status || 'SCHEDULED',
+          schedule_status: comp.scheduleStatus || 'SCHEDULED',
+          date: comp.date || '',
+          time_slot: comp.timeSlot || '',
+          duration_minutes: comp.durationMinutes || 60,
+          max_entries_per_team: comp.maxEntriesPerTeam || 2,
+          criteria: (comp.criteria || []) as unknown as NonNullable<Json>,
+          created_at: comp.createdAt || now,
+          updated_at: comp.updatedAt || now,
+        }));
+      const { error: compErr } = await admin
+        .from('competitions')
+        .upsert(compRows, { onConflict: 'id' });
+      if (compErr) throw new Error(`Database Error inserting competitions: ${compErr.message}`);
     }
 
-    // Increment contestantsCount on pre-existing teams that received new participants
-    const newlyCreatedTeamIds = new Set(planned.teamsToCreate.map((t) => t.publicDoc.id));
-    if (addedCountByTeam.size > 0) {
-      const existingTeamsSnap = await getAdminFestivalCollection(db, scope, 'teams').get();
-      const existingCounts = new Map<string, number>();
-      existingTeamsSnap.docs.forEach((d) => {
-        existingCounts.set(d.id, Number(d.data().contestantsCount || 0));
-      });
-      for (const [teamId, delta] of addedCountByTeam.entries()) {
-        if (newlyCreatedTeamIds.has(teamId)) continue;
-        const current = existingCounts.get(teamId) || 0;
-        writes.push({
-          ref: getAdminFestivalDoc(db, scope, 'teams', teamId),
-          data: { contestantsCount: current + delta, updatedAt: new Date().toISOString() },
-          merge: true,
-        });
+    if (planned.participantsToCreate.length > 0) {
+      const CHUNK_SIZE = 250;
+      const partRows: Array<Database['public']['Tables']['participants']['Insert'] & { erp_external_id?: string | null }> =
+        planned.participantsToCreate.map((part) => ({
+          id: part.id,
+          bib: assignedByParticipantId.get(part.id) || '#1001',
+          name: part.name,
+          place: part.place || null,
+          email: part.email || '',
+          phone: part.phone || '',
+          team_id: part.teamId,
+          team_code: part.teamCode,
+          team_name: part.teamName,
+          category_id: part.categoryId,
+          category_name: part.categoryName,
+          class_grade: part.classGrade || '',
+          division: part.division || '',
+          dob: part.dob || '',
+          photo_url: part.photoUrl || '',
+          registered_event_ids: (part.registeredEventIds || []) as NonNullable<Json>,
+          id_status: part.idStatus || 'GENERATED',
+          remarks: part.remarks || null,
+          erp_external_id: part.erpExternalId || null,
+          created_at: part.createdAt || now,
+          updated_at: part.updatedAt || now,
+        }));
+
+      for (let i = 0; i < partRows.length; i += CHUNK_SIZE) {
+        const chunk = partRows.slice(i, i + CHUNK_SIZE);
+        const { error: partErr } = await admin
+          .from('participants')
+          .upsert(chunk as Database['public']['Tables']['participants']['Insert'][], { onConflict: 'id' });
+        if (partErr) throw new Error(`Database Error inserting participants: ${partErr.message}`);
       }
-    }
-
-    for (const comp of planned.competitionsToCreate) {
-      writes.push({
-        ref: getAdminFestivalDoc(db, scope, 'competitions', comp.id),
-        data: comp as unknown as Record<string, unknown>,
-      });
-    }
-
-    planned.participantsToCreate.forEach((part) => {
-      const bib = assignedByParticipantId.get(part.id) || '#1001';
-      writes.push({
-        ref: getAdminFestivalDoc(db, scope, 'participants', part.id),
-        data: { ...part, bib } as unknown as Record<string, unknown>,
-      });
-    });
-
-    // Commit in batches of 400 (well under Firestore 500 ops limit)
-    const BATCH_SIZE = 400;
-    for (let i = 0; i < writes.length; i += BATCH_SIZE) {
-      const batch = db.batch();
-      const chunk = writes.slice(i, i + BATCH_SIZE);
-      for (const item of chunk) {
-        if (item.merge) {
-          batch.set(item.ref, item.data, { merge: true });
-        } else {
-          batch.set(item.ref, item.data);
-        }
-      }
-      await batch.commit();
     }
 
     const createdCounts: Record<ImportSheetKey, number> = {
@@ -1068,26 +1129,16 @@ export class FestivalBulkImportService {
       participants: planned.participantsToCreate.length,
     };
 
-    await Promise.all([
-      getAdminFestivalCollection(db, scope, 'auditLogs').doc().set({
-        action: auditAction,
-        actorId: actor.uid,
-        actorEmail: actor.email,
-        actorRole: 'SUPER_ADMIN',
-        details: { createdCounts, assignedChestRanges, ...auditDetails },
-        timestamp: new Date().toISOString(),
-      }),
-      db.collection('auditLogs').doc().set({
-        action: auditAction,
-        actorId: actor.uid,
-        actorEmail: actor.email,
-        actorRole: 'SUPER_ADMIN',
-        targetCollection: 'festivals',
-        targetDocId: scope.festivalId,
-        details: { createdCounts, assignedChestRanges, ...auditDetails },
-        timestamp: new Date().toISOString(),
-      }),
-    ]);
+    await writeAuditLog(admin, {
+      action: auditAction,
+      actorId: actor.uid,
+      actorEmail: actor.email,
+      actorRole: 'SUPER_ADMIN',
+      targetCollection: 'festival_config',
+      targetDocId: PRIMARY_FESTIVAL_ID,
+      details: { createdCounts, assignedChestRanges, ...auditDetails },
+      timestamp: now,
+    });
 
     return {
       ...planned.preview,
@@ -1097,37 +1148,25 @@ export class FestivalBulkImportService {
     };
   }
 
-  static async previewWorkbookImport(
-    scope: FestivalScopeTarget,
-    buffer: Buffer | ArrayBuffer
-  ): Promise<BulkImportPreviewResult> {
-    const db = getAdminDb();
-    if (!db) throw new Error('Database Service Unavailable.');
-
+  static async previewWorkbookImport(buffer: Buffer | ArrayBuffer): Promise<BulkImportPreviewResult> {
     const [parsed, existing] = await Promise.all([
       parseSetupWorkbookBuffer(buffer),
-      this.loadExistingSnapshot(db, scope),
+      this.loadExistingSnapshot(),
     ]);
     return planBulkImport(parsed, existing).preview;
   }
 
   static async commitWorkbookImport(params: {
-    scope: FestivalScopeTarget;
     buffer: Buffer | ArrayBuffer;
     actor: { uid: string; email: string };
   }): Promise<BulkImportCommitResult> {
-    const db = getAdminDb();
-    if (!db) throw new Error('Database Service Unavailable.');
-
     const [parsed, existing] = await Promise.all([
       parseSetupWorkbookBuffer(params.buffer),
-      this.loadExistingSnapshot(db, params.scope),
+      this.loadExistingSnapshot(),
     ]);
     const planned = planBulkImport(parsed, existing);
 
     return this.commitPlannedData({
-      db,
-      scope: params.scope,
       planned,
       actor: params.actor,
       auditAction: 'BULK_IMPORT_FESTIVAL_SETUP',

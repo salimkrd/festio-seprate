@@ -83,8 +83,7 @@ export function ParticipantProfileEditor({ participantId, profile, onSaved }: Pr
       if (!response.ok) throw new Error(result.error || 'Could not save your profile.');
 
       if (photoFile) {
-        const scopedFestId = fest && !fest.festivalScope.isLegacyRoot ? fest.festivalId : undefined;
-        await uploadParticipantPhoto(participantId, photoFile, 'participant', scopedFestId);
+        await uploadParticipantPhoto(participantId, photoFile, 'participant');
       }
       await onSaved();
       setOpen(false);

@@ -67,22 +67,9 @@ export async function PATCH(
   }
 }
 
-export async function DELETE(
-  req: NextRequest,
-  { params }: { params: Promise<{ id: string }> }
-) {
-  try {
-    const idToken = extractBearerToken(req);
-    if (!idToken) {
-      return NextResponse.json({ error: 'Unauthorized: Missing authentication token.' }, { status: 401 });
-    }
-    const { id } = await params;
-    const body = await req.json().catch(() => ({}));
-    const confirmSlug = typeof body?.confirmSlug === 'string' ? body.confirmSlug : '';
-    const result = await FestivalService.deleteFestival(idToken, id, confirmSlug);
-    return NextResponse.json(result);
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'Could not delete festival.';
-    return NextResponse.json({ error: message }, { status: mapErrorStatus(message) });
-  }
+export async function DELETE() {
+  return NextResponse.json(
+    { error: 'Single-festival deployments do not allow deleting the primary festival.' },
+    { status: 400 }
+  );
 }

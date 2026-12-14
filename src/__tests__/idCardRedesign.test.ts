@@ -30,8 +30,8 @@ vi.mock('@/utils/canvasExport', () => ({
   exportDigitalIdAsPng: vi.fn()
 }));
 
-vi.mock('@/lib/firebase/client', () => ({
-  auth: { currentUser: null }
+vi.mock('@/lib/supabase/clientAuth', () => ({
+  getSupabaseAccessToken: vi.fn().mockResolvedValue(null),
 }));
 
 describe('INSPIRATH ID Card Canonical SVG Architecture (74mm x 105mm)', () => {
@@ -79,7 +79,7 @@ describe('INSPIRATH ID Card Canonical SVG Architecture (74mm x 105mm)', () => {
       expect(ID_CARD_COLORS.headerRed).toBe('#9E1B1E');
       expect(ID_CARD_COLORS.nameYellow).toBe('#FBBF24');
       expect(ID_CARD_COLORS.cardBgWhite).toBe('#FFFFFF');
-      expect(ID_CARD_COLORS.qrBorderBlack).toBe('#000000');
+      expect(ID_CARD_COLORS.qrBorderBlack).toBe('#111111');
     });
   });
 

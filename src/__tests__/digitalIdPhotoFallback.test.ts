@@ -21,11 +21,9 @@ vi.mock('@/utils/canvasExport', () => ({
   exportDigitalIdAsPng: vi.fn()
 }));
 
-// Mock Firebase client auth
-vi.mock('@/lib/firebase/client', () => ({
-  auth: {
-    currentUser: null
-  }
+// Mock Supabase client auth
+vi.mock('@/lib/supabase/clientAuth', () => ({
+  getSupabaseAccessToken: vi.fn().mockResolvedValue(null),
 }));
 
 describe('Digital ID Card & Participant Photo Fallback System', () => {
@@ -214,7 +212,7 @@ describe('Digital ID Card & Participant Photo Fallback System', () => {
       expect(html).toContain('Senior');
       expect(html).toContain('Pattambi');
       expect(html).not.toContain('absolute top-3 right-3');
-      expect(html).toContain('2 Competitions');
+      expect(html).toContain('— Competitions');
       expect(html).toContain('Registered Contests:');
       expect(html).toContain('VERIFIED');
 

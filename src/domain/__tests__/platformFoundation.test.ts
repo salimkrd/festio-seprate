@@ -27,15 +27,12 @@ import {
 } from '@/domain/publicChampionship';
 import { festivalCalendarDate, getFestivalStatus } from '@/domain/festivalSettings';
 import {
-  buildFestivalPortalUrls,
-  getFestivalCollectionPath,
-  getFestivalDocPath,
-  getFestivalStoragePath,
-  resolveFestivalScope,
-} from '@/lib/firebase/festivalScope';
+  PRIMARY_FESTIVAL_ID,
+  SINGLE_FEST_PORTAL_URLS,
+} from '@/lib/festival/scope';
 import type { CompetitionResult, PublicThemeSettings, Team } from '@/types/fest';
 
-describe('Phase 1 — Multi-Festival Config, Scope & Scoring Foundation', () => {
+describe('Phase 1 — Single-Festival Config, Scope & Scoring Foundation', () => {
   describe('Festival slugs, theme patches, localization & section toggles', () => {
     it('validates festival slugs and rejects reserved or malformed slugs', () => {
       expect(isValidFestivalSlug('2018')).toBe(true);
@@ -116,31 +113,16 @@ describe('Phase 1 — Multi-Festival Config, Scope & Scoring Foundation', () => 
     });
   });
 
-  describe('Festival scope path & URL resolution', () => {
-    it('preserves legacy root paths for INSPIRATH and isolates new festivals by path', () => {
-      const legacyScope = resolveFestivalScope({ id: 'default', slug: '2025', isLegacyRoot: true });
-      expect(getFestivalCollectionPath(legacyScope, 'teams')).toBe('teams');
-      expect(getFestivalDocPath(legacyScope, 'settings', 'publicTheme')).toBe('settings/publicTheme');
-      expect(getFestivalStoragePath(legacyScope, 'branding/logo.png')).toBe('branding/logo.png');
-      expect(buildFestivalPortalUrls(legacyScope).publicHome).toBe('/');
-      expect(buildFestivalPortalUrls(legacyScope).teamPortal).toBe('/team');
-
-      const fest2019Scope = resolveFestivalScope({ id: 'fest-2019', slug: '2019', isLegacyRoot: false });
-      expect(getFestivalCollectionPath(fest2019Scope, 'teams')).toBe('festivals/fest-2019/teams');
-      expect(getFestivalDocPath(fest2019Scope, 'settings', 'publicTheme')).toBe('festivals/fest-2019/settings/publicTheme');
-      expect(getFestivalStoragePath(fest2019Scope, 'branding/logo.png')).toBe('festivals/fest-2019/branding/logo.png');
-
-      const urls2019 = buildFestivalPortalUrls(fest2019Scope);
-      expect(urls2019.publicHome).toBe('/2019');
-      expect(urls2019.publicChampionship).toBe('/2019/championship');
-      expect(urls2019.login).toBe('/2019/login');
-      expect(urls2019.adminDashboard).toBe('/2019/admin');
-      expect(urls2019.teamPortal).toBe('/2019/team');
-      expect(urls2019.judgeLogin).toBe('/2019/judge/login');
-      expect(urls2019.participantLogin).toBe('/2019/participant/login');
-
-      expect(() => getFestivalCollectionPath({ festivalId: '../evil', isLegacyRoot: false }, 'teams')).toThrow();
-      expect(() => getFestivalStoragePath(fest2019Scope, '../secret.json')).toThrow();
+  describe('Single-festival scope & portal URL resolution', () => {
+    it('resolves primary festival ID and flat portal URLs cleanly', () => {
+      expect(PRIMARY_FESTIVAL_ID).toBe('primary');
+      expect(SINGLE_FEST_PORTAL_URLS.publicHome).toBe('/');
+      expect(SINGLE_FEST_PORTAL_URLS.publicChampionship).toBe('/public/championship');
+      expect(SINGLE_FEST_PORTAL_URLS.login).toBe('/login');
+      expect(SINGLE_FEST_PORTAL_URLS.adminDashboard).toBe('/admin');
+      expect(SINGLE_FEST_PORTAL_URLS.teamPortal).toBe('/team');
+      expect(SINGLE_FEST_PORTAL_URLS.judgeLogin).toBe('/judge/login');
+      expect(SINGLE_FEST_PORTAL_URLS.participantLogin).toBe('/participant/login');
     });
   });
 

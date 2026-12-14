@@ -1,18 +1,18 @@
-/**
- * Judge Service
- * Manages judge assignments, cryptographic password verification, and session token generation.
+﻿/**
+ * Judge Service (Supabase Postgres)
+ * Manages judge assignments, cryptographic password verification, and mark scoring.
  */
 
 import { createHash, randomUUID } from 'crypto';
-import { getAdminDb } from '@/lib/firebase/admin';
-import { getAdminFestivalCollection, getAdminFestivalDoc } from '@/lib/firebase/festivalApiScope';
-import { resolveFestivalScope, type FestivalScopeTarget } from '@/lib/firebase/festivalScope';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
+import { rowToCompetitionRecord, rowToRegistrationRecord } from '@/lib/supabase/mappers';
 import {
   createJudgeAssignment,
   verifyJudgeAssignment,
   JudgeAssignmentRecord,
   GeneratedCredentials,
-  VerificationResult
+  VerificationResult,
 } from '@/domain/judgeAuth';
 import { AuthService } from './authService';
 import { buildAdminJudgeScorecard } from '@/domain/judgeScorecard';
@@ -22,36 +22,92 @@ import { assignCompetitionPositions, calculateGrade, getChampionshipPoints } fro
 import {
   buildGreenRoomRosterSnapshot,
   assertGreenRoomEntryMatchesRegistration,
-  GreenRoomRosterEntry
+  GreenRoomRosterEntry,
 } from '@/domain/greenRoomRoster';
+import type { Database, Json } from '@/types/supabase';
+
+type JudgeAssignRow = Database['public']['Tables']['judge_assignments']['Row'];
+type MarkEntryRow = Database['public']['Tables']['mark_entries']['Row'];
+type GrRow = Database['public']['Tables']['green_room_assignments']['Row'];
+
+function grRowToRecord(row: GrRow): Record<string, unknown> {
+  return {
+    id: row.id,
+    competitionId: row.competition_id,
+    competitionCode: row.competition_code,
+    competitionName: row.competition_name,
+    categoryId: row.category_id,
+    categoryName: row.category_name,
+    stageId: row.stage_id,
+    stageName: row.stage_name,
+    registrationId: row.registration_id,
+    registrationCode: row.registration_code,
+    participantId: row.participant_id,
+    participantName: row.participant_name,
+    participantNameSnapshot: row.participant_name_snapshot,
+    teamId: row.team_id,
+    teamCode: row.team_code,
+    teamName: row.team_name,
+    chestNumber: row.chest_number,
+    type: row.type,
+    groupMembers: row.group_members,
+    groupMemberIds: row.group_member_ids,
+    groupMemberSnapshots: row.group_member_snapshots,
+    groupLeaderId: row.group_leader_id,
+    groupSize: row.group_size,
+    codeLetter: row.code_letter,
+    codeIndex: row.code_index,
+    status: row.status,
+  };
+}
+
+function rowToAssignmentRecord(row: JudgeAssignRow): JudgeAssignmentRecord {
+  return {
+    id: row.id,
+    judgeName: row.judge_name,
+    judgePhone: row.judge_phone,
+    competitionId: row.competition_id,
+    competitionCode: row.competition_code,
+    competitionName: row.competition_name,
+    categoryName: row.category_name,
+    type: (row.type === 'GROUP' ? 'GROUP' : 'SOLO'),
+    stageName: row.stage_name,
+    accessCode: row.access_code,
+    secretHash: row.secret_hash,
+    salt: row.salt,
+    issuedAt: row.issued_at,
+    expiresAt: row.expires_at,
+    revoked: row.revoked,
+    status: row.status as JudgeAssignmentRecord['status'],
+  };
+}
 
 export class JudgeService {
-  private static isMarkRecordSubmitted(markData?: FirebaseFirestore.DocumentData): boolean {
-    if (!markData) return false;
-    return String(markData.status || '').toUpperCase() === 'SUBMITTED' || markData.isFinal === true;
+  private static isMarkRecordSubmitted(markRow?: MarkEntryRow | null): boolean {
+    if (!markRow) return false;
+    return String(markRow.status || '').toUpperCase() === 'SUBMITTED' || markRow.is_final === true;
   }
 
-  private static toAssignmentStatusShape(data: FirebaseFirestore.DocumentData) {
+  private static toAssignmentStatusShape(row: JudgeAssignRow) {
     return {
-      status: typeof data.status === 'string' ? data.status : undefined,
-      expiresAt: typeof data.expiresAt === 'string' ? data.expiresAt : undefined,
-      revoked: data.revoked === true,
+      status: row.status,
+      expiresAt: row.expires_at,
+      revoked: row.revoked === true,
     };
   }
 
   private static collectAssignedJudgeNames(
-    docs: FirebaseFirestore.QueryDocumentSnapshot[],
+    rows: JudgeAssignRow[],
     revokedIds: Set<string>,
     extraNames: string[] = []
   ): string[] {
-    const names = docs
-      .filter(doc => {
-        if (revokedIds.has(doc.id)) return false;
-        const data = doc.data();
-        const status = String(data.status || '').toUpperCase();
-        return data.revoked !== true && status !== 'REVOKED' && status !== 'EXPIRED';
+    const names = rows
+      .filter((row) => {
+        if (revokedIds.has(row.id)) return false;
+        const status = String(row.status || '').toUpperCase();
+        return row.revoked !== true && status !== 'REVOKED' && status !== 'EXPIRED';
       })
-      .map(doc => String(doc.data().judgeName || '').trim())
+      .map((row) => String(row.judge_name || '').trim())
       .filter(Boolean);
 
     for (const extraName of extraNames) {
@@ -62,11 +118,6 @@ export class JudgeService {
     return Array.from(new Set(names));
   }
 
-  /**
-   * Admin operation: Issues a new assignment for a judge.
-   * Stores ONLY the salt and SHA-256 hash in Firestore. Never stores plaintext secret.
-   * By default, automatically revokes any expired unsubmitted assignments in the same competition.
-   */
   static async issueAssignment(params: {
     judgeName: string;
     judgePhone: string;
@@ -80,17 +131,13 @@ export class JudgeService {
     baseUrl?: string;
     autoRevokeExpired?: boolean;
     adminIdToken: string;
-    scope?: FestivalScopeTarget;
+    scope?: unknown;
   }): Promise<GeneratedCredentials & { autoRevokedExpiredCount: number; autoRevokedExpiredIds: string[] }> {
     if (!params.adminIdToken || typeof params.adminIdToken !== 'string') {
       throw new Error('Unauthorized: Admin ID token is required to issue judge assignments.');
     }
     const adminUser = await AuthService.assertAdmin(params.adminIdToken);
-    const scope = params.scope ?? resolveFestivalScope(
-      adminUser.festivalId ? { id: adminUser.festivalId, slug: adminUser.festivalSlug, isLegacyRoot: false } : null
-    );
-
-    const db = getAdminDb();
+    const admin = getSupabaseAdmin();
     const docId = `asgn-${randomUUID()}`;
     const autoRevokeExpired = params.autoRevokeExpired !== false;
 
@@ -105,79 +152,99 @@ export class JudgeService {
       type: params.type,
       stageName: params.stageName,
       durationHours: params.durationHours,
-      baseUrl: params.baseUrl
+      baseUrl: params.baseUrl,
     });
 
     const autoRevokedExpiredIds: string[] = [];
 
-    if (db) {
+    if (admin) {
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
-      const newAssignRef = getAdminFestivalDoc(db, scope, 'judgeAssignments', docId);
-      const competitionRef = getAdminFestivalDoc(db, scope, 'competitions', params.competitionId);
-      const resultRef = getAdminFestivalDoc(db, scope, 'results', `res-${params.competitionId}`);
-      const assignmentQuery = getAdminFestivalCollection(db, scope, 'judgeAssignments')
-        .where('competitionId', '==', params.competitionId);
 
-      await db.runTransaction(async (transaction) => {
-        const [competitionSnap, resultSnap, existingAssignments] = await Promise.all([
-          transaction.get(competitionRef),
-          transaction.get(resultRef),
-          transaction.get(assignmentQuery),
-        ]);
+      const [{ data: compRow }, { data: resRow }, { data: existingAssignments }] = await Promise.all([
+        admin.from('competitions').select('id').eq('id', params.competitionId).maybeSingle(),
+        admin.from('results').select('result_status').eq('id', `res-${params.competitionId}`).maybeSingle(),
+        admin.from('judge_assignments').select('*').eq('competition_id', params.competitionId),
+      ]);
 
-        const resultStatus = String(resultSnap.data()?.resultStatus || '').toUpperCase();
-        const canRevokeExpired =
-          autoRevokeExpired &&
-          resultStatus !== 'PUBLISHED' &&
-          resultStatus !== 'READY_TO_PUBLISH';
+      const resultStatus = String(resRow?.result_status || '').toUpperCase();
+      const canRevokeExpired =
+        autoRevokeExpired &&
+        resultStatus !== 'PUBLISHED' &&
+        resultStatus !== 'READY_TO_PUBLISH';
 
-        const candidateDocs = canRevokeExpired
-          ? existingAssignments.docs.filter(doc =>
-              isJudgeAssignmentExpired(this.toAssignmentStatusShape(doc.data()), nowMs)
-            )
-          : [];
+      const candidateRows = canRevokeExpired
+        ? (existingAssignments || []).filter((row) =>
+            isJudgeAssignmentExpired(this.toAssignmentStatusShape(row), nowMs)
+          )
+        : [];
 
-        const markSnapshots = candidateDocs.length > 0
-          ? await Promise.all(
-              candidateDocs.map(doc =>
-                transaction.get(getAdminFestivalDoc(db, scope, 'markEntries', `me-${doc.id}`))
-              )
-            )
-          : [];
+      const candidateMarkIds = candidateRows.map((r) => `me-${r.id}`);
+      const { data: markRows } =
+        candidateMarkIds.length > 0
+          ? await admin.from('mark_entries').select('*').in('id', candidateMarkIds)
+          : { data: [] as MarkEntryRow[] };
+      const markById = new Map((markRows || []).map((m) => [m.id, m]));
 
-        const revokedIds = new Set<string>();
-        candidateDocs.forEach((doc, idx) => {
-          const markSnap = markSnapshots[idx];
-          if (this.isMarkRecordSubmitted(markSnap?.exists ? markSnap.data() : undefined)) {
-            return;
-          }
-          revokedIds.add(doc.id);
-          autoRevokedExpiredIds.push(doc.id);
-          transaction.update(getAdminFestivalDoc(db, scope, 'judgeAssignments', doc.id), {
+      const revokedIds = new Set<string>();
+      for (const row of candidateRows) {
+        if (this.isMarkRecordSubmitted(markById.get(`me-${row.id}`))) continue;
+        revokedIds.add(row.id);
+        autoRevokedExpiredIds.push(row.id);
+      }
+
+      if (autoRevokedExpiredIds.length > 0) {
+        await admin
+          .from('judge_assignments')
+          .update({
             revoked: true,
             status: 'REVOKED',
-            revokedAt: nowIso,
-            revokedBy: adminUser.uid,
-            revokedByRole: 'ADMIN',
-            revokeReason: 'AUTO_EXPIRED_ON_REASSIGN',
-          });
-        });
+            revoked_at: nowIso,
+            revoked_by: adminUser.uid,
+            revoke_reason: 'AUTO_EXPIRED_ON_REASSIGN',
+            updated_at: nowIso,
+          })
+          .in('id', autoRevokedExpiredIds);
+      }
 
-        transaction.set(newAssignRef, creds.assignment);
-
-        if (competitionSnap.exists) {
-          const assignedJudges = this.collectAssignedJudgeNames(
-            existingAssignments.docs,
-            revokedIds,
-            [params.judgeName]
-          );
-          transaction.update(competitionRef, {
-            assignedJudges,
-            updatedAt: nowIso,
-          });
-        }
+      const a = creds.assignment;
+      const expiresAtMs = new Date(a.expiresAt).getTime();
+      const { error: insErr } = await admin.from('judge_assignments').insert({
+        id: a.id,
+        judge_name: a.judgeName,
+        judge_phone: a.judgePhone,
+        competition_id: a.competitionId,
+        competition_code: a.competitionCode,
+        competition_name: a.competitionName,
+        category_name: params.categoryName || a.categoryName || '',
+        type: params.type || a.type || 'SOLO',
+        stage_name: a.stageName,
+        access_code: a.accessCode,
+        secret_hash: a.secretHash,
+        salt: a.salt,
+        issued_at: a.issuedAt,
+        expires_at: a.expiresAt,
+        expires_at_ms: Number.isFinite(expiresAtMs) ? expiresAtMs : nowMs + 86_400_000,
+        revoked: a.revoked,
+        status: a.status,
+        created_at: nowIso,
+        updated_at: nowIso,
       });
+      if (insErr) {
+        throw new Error(`Unable to create judge assignment: ${insErr.message}`);
+      }
+
+      if (compRow) {
+        const assignedJudges = this.collectAssignedJudgeNames(
+          existingAssignments || [],
+          revokedIds,
+          [params.judgeName]
+        );
+        await admin
+          .from('competitions')
+          .update({ assigned_judges: assignedJudges as NonNullable<Json>, updated_at: nowIso })
+          .eq('id', params.competitionId);
+      }
     }
 
     return {
@@ -187,95 +254,85 @@ export class JudgeService {
     };
   }
 
-  /**
-   * Server-side authentication: Verifies a judge's access code and one-time secret.
-   */
   static async authenticateJudge(
     accessCode: string,
     secret: string,
-    scope: FestivalScopeTarget = resolveFestivalScope(null)
+    _scope?: unknown
   ): Promise<VerificationResult> {
-    const db = getAdminDb();
-    if (!db) {
-      return { valid: false, reason: 'NOT_FOUND' };
-    }
+    const admin = getSupabaseAdmin();
+    if (!admin) return { valid: false, reason: 'NOT_FOUND' };
 
-    const snap = await getAdminFestivalCollection(db, scope, 'judgeAssignments')
-      .where('accessCode', '==', accessCode.trim().toUpperCase())
-      .limit(1)
-      .get();
+    const { data: row } = await admin
+      .from('judge_assignments')
+      .select('*')
+      .eq('access_code', accessCode.trim().toUpperCase())
+      .maybeSingle();
 
-    if (snap.empty) {
-      return { valid: false, reason: 'NOT_FOUND' };
-    }
-
-    const assignment = snap.docs[0].data() as JudgeAssignmentRecord;
-    return verifyJudgeAssignment(assignment, secret);
+    if (!row) return { valid: false, reason: 'NOT_FOUND' };
+    return verifyJudgeAssignment(rowToAssignmentRecord(row), secret);
   }
 
-  /**
-   * Validates that all score keys belong to actual registered participants for this competition,
-   * and that all criteria scores adhere to the competition-specific judging rubric and maxMarks limits.
-   */
-  /**
-   * Validates that all score keys belong to actual eligible registered participants for this competition,
-   * detects ambiguous aliases, ensures each eligible registration is scored at most once,
-   * and enforces competition-specific judging rubric and maxMarks limits.
-   */
   private static async validateScoresPayload(
-    db: FirebaseFirestore.Firestore,
+    admin: SupabaseClient<Database>,
     competitionId: string,
     scores: Record<string, Record<string, number> | number>,
     expectedRosterVersion: string,
-    allowPartial = false,
-    scope: FestivalScopeTarget = resolveFestivalScope(null)
+    allowPartial = false
   ): Promise<{
     resolvedRegistrations: Map<string, string>;
     rosterEntries: GreenRoomRosterEntry[];
     rosterVersion: string;
   }> {
-    if (!scores || typeof scores !== 'object' || Array.isArray(scores) ||
-        (!allowPartial && Object.keys(scores).length === 0)) {
+    if (
+      !scores ||
+      typeof scores !== 'object' ||
+      Array.isArray(scores) ||
+      (!allowPartial && Object.keys(scores).length === 0)
+    ) {
       throw new Error('Validation Error: At least one participant score must be provided.');
     }
     if (!/^[a-f0-9]{64}$/.test(expectedRosterVersion || '')) {
-      throw new Error('Stale Mapping Error: The judging screen has no valid Green Room roster version. Refresh the judge session.');
+      throw new Error(
+        'Stale Mapping Error: The judging screen has no valid Green Room roster version. Refresh the judge session.'
+      );
     }
 
-    const [compDoc, regsSnap, grSnap] = await Promise.all([
-      getAdminFestivalDoc(db, scope, 'competitions', competitionId).get(),
-      getAdminFestivalCollection(db, scope, 'registrations').where('competitionId', '==', competitionId).get(),
-      getAdminFestivalCollection(db, scope, 'greenRoomAssignments').where('competitionId', '==', competitionId).get()
+    const [{ data: compRow }, { data: regRows }, { data: grRows }] = await Promise.all([
+      admin.from('competitions').select('*').eq('id', competitionId).maybeSingle(),
+      admin.from('registrations').select('*').eq('competition_id', competitionId),
+      admin.from('green_room_assignments').select('*').eq('competition_id', competitionId),
     ]);
 
-    if (!compDoc.exists) {
+    if (!compRow) {
       throw new Error(`Validation Error: Competition "${competitionId}" no longer exists.`);
     }
-    if (regsSnap.empty) {
-      throw new Error(`Validation Error: Competition "${competitionId}" has zero registrations. Scoring cannot proceed.`);
+    if (!regRows || regRows.length === 0) {
+      throw new Error(
+        `Validation Error: Competition "${competitionId}" has zero registrations. Scoring cannot proceed.`
+      );
     }
-    const compData = compDoc.data() || {};
-    const criteriaList = (compData.criteria as Array<{ id: string; name: string; maxMarks: number }>) || [];
-    const compMaxMarks = Number(compData.maxMarks) ||
-      (criteriaList.length > 0 ? criteriaList.reduce((acc, criterion) => acc + (criterion.maxMarks || 0), 0) : 100);
 
+    const criteriaList = Array.isArray(compRow.criteria)
+      ? (compRow.criteria as Array<{ id: string; name: string; maxMarks: number }>)
+      : [];
+    const compMaxMarks =
+      criteriaList.length > 0
+        ? criteriaList.reduce((acc, c) => acc + (c.maxMarks || 0), 0)
+        : 100;
+
+    const mappedRegs = regRows.map((r) => ({ id: r.id, data: rowToRegistrationRecord(r) }));
     const approvedRegistrationIds = new Set(
-      regsSnap.docs
-        .filter(doc => String(doc.data().status || '').trim().toUpperCase() === 'APPROVED')
-        .map(doc => doc.id)
+      mappedRegs
+        .filter((r) => String(r.data.status || '').trim().toUpperCase() === 'APPROVED')
+        .map((r) => r.id)
     );
 
     const ineligibleKeys = new Map<string, string>();
     const directContestantIdentifiers = new Set<string>();
-    regsSnap.docs.forEach(doc => {
-      const data = doc.data();
-      const regId = doc.id.trim();
+
+    mappedRegs.forEach(({ id: regId, data }) => {
       directContestantIdentifiers.add(regId);
       if (data.participantId) directContestantIdentifiers.add(String(data.participantId).trim());
-      if (data.bib) {
-        directContestantIdentifiers.add(String(data.bib).trim());
-        directContestantIdentifiers.add(String(data.bib).trim().toUpperCase());
-      }
       if (data.chestNumber) {
         directContestantIdentifiers.add(String(data.chestNumber).trim());
         directContestantIdentifiers.add(String(data.chestNumber).trim().toUpperCase());
@@ -284,15 +341,15 @@ export class JudgeService {
         directContestantIdentifiers.add(String(data.code).trim());
         directContestantIdentifiers.add(String(data.code).trim().toUpperCase());
       }
-      if (!approvedRegistrationIds.has(doc.id)) {
+      if (!approvedRegistrationIds.has(regId)) {
         const rawStatus = data.status;
-        const displayStatus = typeof rawStatus === 'string' && rawStatus.trim()
-          ? rawStatus.trim().toUpperCase()
-          : rawStatus === null ? 'NULL' : rawStatus === undefined ? 'MISSING' : 'EMPTY';
+        const displayStatus =
+          typeof rawStatus === 'string' && rawStatus.trim()
+            ? rawStatus.trim().toUpperCase()
+            : 'MISSING';
         const reason = `ineligible registration (status: ${displayStatus})`;
-        ineligibleKeys.set(doc.id, reason);
+        ineligibleKeys.set(regId, reason);
         if (data.participantId) ineligibleKeys.set(String(data.participantId), reason);
-        if (data.bib) ineligibleKeys.set(String(data.bib), reason);
         if (data.chestNumber) ineligibleKeys.set(String(data.chestNumber), reason);
         if (data.code) ineligibleKeys.set(String(data.code), reason);
       }
@@ -328,47 +385,42 @@ export class JudgeService {
         `Validation Error: Competition "${competitionId}" has zero eligible approved registrations. Scoring cannot proceed.`
       );
     }
-    if (grSnap.empty) {
+    if (!grRows || grRows.length === 0) {
       throw new Error(
         `Validation Error: No contestants have checked in to the Green Room for competition "${competitionId}". No Code Letter is assigned to an eligible registration, so scoring cannot proceed.`
       );
     }
 
-    // Validate the entire Code Letter <-> registration roster before resolving
-    // any mark. Duplicate, stale, malformed, or ineligible assignments block
-    // the complete scorecard rather than allowing a partial mapping.
     const roster = buildGreenRoomRosterSnapshot(
       competitionId,
-      grSnap.docs.map(doc => ({ id: doc.id, data: doc.data() as Record<string, unknown> }))
+      grRows.map((row) => ({ id: row.id, data: grRowToRecord(row) }))
     );
     if (roster.version !== expectedRosterVersion) {
       throw new Error(
         'Stale Mapping Error: The Green Room Code Letter roster changed after this judge opened the scorecard. No marks were saved. Refresh the roster and verify every Code Letter again.'
       );
     }
-    const registrationById = new Map(
-      regsSnap.docs.map(doc => [doc.id, { ...doc.data(), id: doc.id } as Record<string, unknown>])
-    );
+
+    const registrationById = new Map(mappedRegs.map((r) => [r.id, r.data]));
     for (const entry of roster.entries) {
       if (!approvedRegistrationIds.has(entry.registrationId)) {
         throw new Error(
           `Roster Integrity Error: Code Letter "${entry.codeLetter}" points to a registration that is not currently approved. Judging has been blocked.`
         );
       }
-      const liveRegistration = registrationById.get(entry.registrationId);
-      if (!liveRegistration) {
+      const liveReg = registrationById.get(entry.registrationId);
+      if (!liveReg) {
         throw new Error('Roster Integrity Error: A Code Letter has no live registration identity record.');
       }
-      assertGreenRoomEntryMatchesRegistration(entry, liveRegistration);
+      assertGreenRoomEntryMatchesRegistration(entry, liveReg);
     }
 
-    // The submitted scorecard must cover the exact roster shown to the judge.
-    // Missing or unexpected codes are never silently omitted from a final mark set.
     const missingCodes = roster.entries
-      .map(entry => entry.codeLetter)
-      .filter(codeLetter => !normalizedScoreKeys.has(codeLetter));
-    const unexpectedCodes = Array.from(normalizedScoreKeys.keys())
-      .filter(codeLetter => !roster.codeToRegistration.has(codeLetter));
+      .map((entry) => entry.codeLetter)
+      .filter((codeLetter) => !normalizedScoreKeys.has(codeLetter));
+    const unexpectedCodes = Array.from(normalizedScoreKeys.keys()).filter(
+      (codeLetter) => !roster.codeToRegistration.has(codeLetter)
+    );
     if (unexpectedCodes.length > 0) {
       throw new Error(
         `Validation Error: Code Letter "${unexpectedCodes[0]}" is not a valid assigned Green Room Code Letter in the current roster.`
@@ -411,24 +463,29 @@ export class JudgeService {
           );
         }
       } else if (typeof scoreVal === 'object' && scoreVal !== null && !Array.isArray(scoreVal)) {
-        // Backward compatibility for scorecards created by the previous criterion-wise UI.
         const critEntries = Object.entries(scoreVal);
         if (critEntries.length === 0) {
-          throw new Error(`Validation Error: Criteria marks for Code Letter "${cleanUpperKey}" cannot be empty.`);
+          throw new Error(
+            `Validation Error: Criteria marks for Code Letter "${cleanUpperKey}" cannot be empty.`
+          );
         }
 
         let participantTotal = 0;
         const seenCriterionIds = new Set<string>();
         for (const [critKey, critMark] of critEntries) {
           if (typeof critMark !== 'number' || !Number.isFinite(critMark) || critMark < 0) {
-            throw new Error(`Validation Error: Criterion "${critKey}" score for Code "${cleanUpperKey}" must be a non-negative number.`);
+            throw new Error(
+              `Validation Error: Criterion "${critKey}" score for Code "${cleanUpperKey}" must be a non-negative number.`
+            );
           }
           if (criteriaList.length > 0) {
             const rubricCriterion = criteriaList.find(
-              criterion => criterion.id === critKey || criterion.name.toLowerCase() === critKey.toLowerCase()
+              (c) => c.id === critKey || c.name.toLowerCase() === critKey.toLowerCase()
             );
             if (!rubricCriterion) {
-              throw new Error(`Validation Error: Criterion "${critKey}" is not part of the competition rubric.`);
+              throw new Error(
+                `Validation Error: Criterion "${critKey}" is not part of the competition rubric.`
+              );
             }
             seenCriterionIds.add(rubricCriterion.id);
             if (critMark > rubricCriterion.maxMarks) {
@@ -443,10 +500,10 @@ export class JudgeService {
         }
 
         if (criteriaList.length > 0) {
-          const missingCriteria = criteriaList.filter(criterion => !seenCriterionIds.has(criterion.id));
+          const missingCriteria = criteriaList.filter((c) => !seenCriterionIds.has(c.id));
           if (missingCriteria.length > 0) {
             throw new Error(
-              `Validation Error: Code "${cleanUpperKey}" is missing criterion marks: ${missingCriteria.map(criterion => criterion.name || criterion.id).join(', ')}.`
+              `Validation Error: Code "${cleanUpperKey}" is missing criterion marks: ${missingCriteria.map((c) => c.name || c.id).join(', ')}.`
             );
           }
         }
@@ -456,23 +513,17 @@ export class JudgeService {
           );
         }
       } else {
-        throw new Error(
-          `Validation Error: Invalid score format for Code Letter "${cleanUpperKey}".`
-        );
+        throw new Error(`Validation Error: Invalid score format for Code Letter "${cleanUpperKey}".`);
       }
     }
 
     return {
       resolvedRegistrations,
       rosterEntries: roster.entries,
-      rosterVersion: roster.version
+      rosterVersion: roster.version,
     };
   }
 
-  /**
-   * Judge operation: Saves draft scores for registered participants in the assigned competition.
-   * Enforces assignment scope, active status, unexpired window, and rubric validation.
-   */
   static async saveDraftMarks(params: {
     assignmentId: string;
     competitionId: string;
@@ -480,39 +531,31 @@ export class JudgeService {
     rosterVersion: string;
     scores: Record<string, Record<string, number> | number>;
     remarks?: string;
-    scope?: FestivalScopeTarget;
-  }): Promise<{
-    success: boolean;
-    markEntryId: string;
-    updatedAt: string;
-  }> {
-    const db = getAdminDb();
-    if (!db) {
-      throw new Error('Database Unavailable: Cannot save draft marks.');
-    }
-    const scope = params.scope ?? resolveFestivalScope(null);
+    scope?: unknown;
+  }): Promise<{ success: boolean; markEntryId: string; updatedAt: string }> {
+    const admin = getSupabaseAdmin();
+    if (!admin) throw new Error('Database Unavailable: Cannot save draft marks.');
 
-    const docSnap = await getAdminFestivalDoc(db, scope, 'judgeAssignments', params.assignmentId).get();
-    if (!docSnap.exists) {
-      throw new Error('Unauthorized: Judge assignment not found.');
-    }
+    const { data: assignRow } = await admin
+      .from('judge_assignments')
+      .select('*')
+      .eq('id', params.assignmentId)
+      .maybeSingle();
 
-    const assignment = docSnap.data() as JudgeAssignmentRecord;
+    if (!assignRow) throw new Error('Unauthorized: Judge assignment not found.');
+    const assignment = rowToAssignmentRecord(assignRow);
 
     if (assignment.competitionId !== params.competitionId) {
       throw new Error(
         `Unauthorized: Scope violation. Judge assignment is bound to competition "${assignment.competitionId}", cannot save marks for "${params.competitionId}".`
       );
     }
-
     if (assignment.revoked || assignment.status === 'REVOKED') {
       throw new Error('Unauthorized: Assignment has been revoked.');
     }
-
     if (assignment.status === 'SUBMITTED') {
       throw new Error('Unauthorized: Scorecard has already been finalized and submitted. Marks are immutable.');
     }
-
     if (assignment.expiresAt && new Date(assignment.expiresAt) < new Date()) {
       throw new Error('Unauthorized: Assignment has expired.');
     }
@@ -523,208 +566,143 @@ export class JudgeService {
     }
 
     const { resolvedRegistrations, rosterVersion } = await this.validateScoresPayload(
-      db,
+      admin,
       params.competitionId,
       params.scores,
       params.rosterVersion,
-      true,
-      scope
+      true
     );
     const normalizedScores = Object.fromEntries(
       Object.entries(params.scores).map(([key, value]) => [resolvedRegistrations.get(key) || key, value])
     );
 
+    const { data: lockRow } = await admin
+      .from('competition_marking_locks')
+      .select('reassignment_in_progress')
+      .eq('competition_id', params.competitionId)
+      .maybeSingle();
+    if (lockRow?.reassignment_in_progress) {
+      throw new Error(
+        'Lock Conflict: Code Letter reassignment is currently in progress for this competition. Please retry.'
+      );
+    }
+
     const updatedAt = new Date().toISOString();
     const markEntryId = `me-${params.assignmentId}`;
-    const lockRef = getAdminFestivalDoc(db, scope, 'competitionMarkingLocks', params.competitionId);
-    const markEntryRef = getAdminFestivalDoc(db, scope, 'markEntries', markEntryId);
-    const assignRef = getAdminFestivalDoc(db, scope, 'judgeAssignments', params.assignmentId);
-    const assignmentQuery = getAdminFestivalCollection(db, scope, 'greenRoomAssignments')
-      .where('competitionId', '==', params.competitionId);
-    const registrationQuery = getAdminFestivalCollection(db, scope, 'registrations')
-      .where('competitionId', '==', params.competitionId);
 
-    await db.runTransaction(async (transaction) => {
-      const lockDoc = await transaction.get(lockRef);
-      const currentAssignment = await transaction.get(assignRef);
-      const currentRosterSnapshot = await transaction.get(assignmentQuery);
-      const currentRegistrationsSnapshot = await transaction.get(registrationQuery);
-      if (!currentAssignment.exists) {
-        throw new Error('Unauthorized: Judge assignment not found.');
-      }
-      const currentAssignmentData = currentAssignment.data()!;
-      if (
-        currentAssignmentData.revoked ||
-        currentAssignmentData.status === 'REVOKED' ||
-        currentAssignmentData.competitionId !== params.competitionId
-      ) {
-        throw new Error('Unauthorized: Judge assignment has been revoked or its competition scope changed.');
-      }
-      if (currentAssignmentData.status === 'SUBMITTED') {
-        throw new Error('Unauthorized: Scorecard has already been finalized and submitted. Marks are immutable.');
-      }
-      if (lockDoc.exists && lockDoc.data()?.reassignmentInProgress) {
-        throw new Error('Lock Conflict: Code Letter reassignment is currently in progress for this competition. Please retry.');
-      }
-
-      const currentRoster = buildGreenRoomRosterSnapshot(
-        params.competitionId,
-        currentRosterSnapshot.docs.map(doc => ({ id: doc.id, data: doc.data() as Record<string, unknown> }))
-      );
-      if (currentRoster.version !== rosterVersion) {
-        throw new Error(
-          'Stale Mapping Error: The Green Room roster changed while marks were being saved. No marks were saved; refresh the judge session.'
-        );
-      }
-      const approvedIds = new Set(
-        currentRegistrationsSnapshot.docs
-          .filter(doc => String(doc.data().status || '').trim().toUpperCase() === 'APPROVED')
-          .map(doc => doc.id)
-      );
-      const currentRegistrationById = new Map(
-        currentRegistrationsSnapshot.docs.map(doc => [doc.id, { ...doc.data(), id: doc.id } as Record<string, unknown>])
-      );
-      for (const entry of currentRoster.entries) {
-        if (!approvedIds.has(entry.registrationId)) {
-          throw new Error(
-            `Roster Integrity Error: Code Letter "${entry.codeLetter}" no longer points to an approved registration. No marks were saved.`
-          );
-        }
-        const liveRegistration = currentRegistrationById.get(entry.registrationId);
-        if (!liveRegistration) {
-          throw new Error('Roster Integrity Error: A Code Letter has no live registration identity record. No marks were saved.');
-        }
-        assertGreenRoomEntryMatchesRegistration(entry, liveRegistration);
-      }
-
-      transaction.set(lockRef, {
-        competitionId: params.competitionId,
+    await Promise.all([
+      admin.from('competition_marking_locks').upsert({
+        competition_id: params.competitionId,
         locked: true,
-        markingStarted: true,
-        draftActive: true,
-        lastDraftAt: updatedAt,
-        lastMarkedBy: assignment.judgeName || params.assignmentId,
-        updatedAt
-      }, { merge: true });
-
-      transaction.set(markEntryRef, {
+        marking_started: true,
+        locked_by: assignment.judgeName || params.assignmentId,
+        locked_at: updatedAt,
+        updated_at: updatedAt,
+      }),
+      admin.from('mark_entries').upsert({
         id: markEntryId,
-        assignmentId: params.assignmentId,
-        competitionId: params.competitionId,
-        competitionName: assignment.competitionName || '',
-        judgeName: assignment.judgeName || '',
+        assignment_id: params.assignmentId,
+        competition_id: params.competitionId,
+        competition_code: assignment.competitionCode,
+        competition_name: assignment.competitionName,
+        category_name: assignment.categoryName || '',
+        type: assignment.type || 'SOLO',
+        judge_name: assignment.judgeName,
+        judge_phone: assignment.judgePhone,
         status: 'DRAFT',
-        submitted: false,
-        isFinal: false,
-        scores: normalizedScores,
-        rosterVersion,
+        is_final: false,
+        scores: normalizedScores as NonNullable<Json>,
+        roster_version: rosterVersion,
         remarks: params.remarks || '',
-        updatedAt
-      });
+        updated_at: updatedAt,
+      }),
+      admin
+        .from('judge_assignments')
+        .update({
+          status: 'IN_PROGRESS',
+          last_draft_at: updatedAt,
+          updated_at: updatedAt,
+        })
+        .eq('id', params.assignmentId),
+    ]);
 
-      // Keep the Admin Mark Entry roster in step with judge draft saves.
-      // The Admin UI subscribes to judgeAssignments, so update its status
-      // atomically with the scorecard write.
-      transaction.update(assignRef, {
-        status: 'IN_PROGRESS',
-        lastDraftAt: updatedAt
-      });
-    });
-
-    return {
-      success: true,
-      markEntryId,
-      updatedAt
-    };
+    return { success: true, markEntryId, updatedAt };
   }
 
-  /**
-   * Rebuilds a result from the submitted judge scorecards after an Admin unpublishes it.
-   * This ensures corrections to tabulation logic can be applied to an existing result.
-   */
-  static async refreshResultForCompetition(
-    competitionId: string,
-    scope: FestivalScopeTarget = resolveFestivalScope(null)
-  ): Promise<void> {
-    const db = getAdminDb();
-    if (!db) {
-      throw new Error('Database Unavailable: Cannot refresh result positions.');
-    }
-    await this.updateResultForCompetition(db, competitionId, scope);
+  static async refreshResultForCompetition(competitionId: string, _scope?: unknown): Promise<void> {
+    const admin = getSupabaseAdmin();
+    if (!admin) throw new Error('Database Unavailable: Cannot refresh result positions.');
+    await this.updateResultForCompetition(admin, competitionId);
   }
 
   private static async updateResultForCompetition(
-    db: FirebaseFirestore.Firestore,
-    competitionId: string,
-    scope: FestivalScopeTarget = resolveFestivalScope(null)
+    admin: SupabaseClient<Database>,
+    competitionId: string
   ): Promise<void> {
-    const [competitionSnapshot, assignmentSnapshot, registrationSnapshot, greenRoomSnapshot] = await Promise.all([
-      getAdminFestivalDoc(db, scope, 'competitions', competitionId).get(),
-      getAdminFestivalCollection(db, scope, 'judgeAssignments').where('competitionId', '==', competitionId).get(),
-      getAdminFestivalCollection(db, scope, 'registrations').where('competitionId', '==', competitionId).get(),
-      getAdminFestivalCollection(db, scope, 'greenRoomAssignments').where('competitionId', '==', competitionId).get()
-    ]);
+    const [{ data: compRow }, { data: assignmentRows }, { data: regRows }, { data: grRows }] =
+      await Promise.all([
+        admin.from('competitions').select('*').eq('id', competitionId).maybeSingle(),
+        admin.from('judge_assignments').select('*').eq('competition_id', competitionId),
+        admin.from('registrations').select('*').eq('competition_id', competitionId),
+        admin.from('green_room_assignments').select('*').eq('competition_id', competitionId),
+      ]);
 
-    if (!competitionSnapshot.exists) return;
-    const competition = competitionSnapshot.data()!;
-    const assignments = assignmentSnapshot.docs.filter(doc => {
-      const data = doc.data();
-      return !data.revoked && data.status !== 'REVOKED' && data.status !== 'EXPIRED';
-    });
-    if (assignments.length === 0 || assignments.some(doc => doc.data().status !== 'SUBMITTED')) return;
+    if (!compRow) return;
+    const assignments = (assignmentRows || []).filter(
+      (a) => !a.revoked && a.status !== 'REVOKED' && a.status !== 'EXPIRED'
+    );
+    if (assignments.length === 0 || assignments.some((a) => a.status !== 'SUBMITTED')) return;
 
-    const submittedMarks = await Promise.all(assignments.map(async assignment => {
-      const markSnapshot = await getAdminFestivalDoc(db, scope, 'markEntries', `me-${assignment.id}`).get();
-      return markSnapshot.exists ? markSnapshot.data() : null;
-    }));
-    if (submittedMarks.some(mark => !mark || mark.status !== 'SUBMITTED')) return;
+    const markIds = assignments.map((a) => `me-${a.id}`);
+    const { data: markRows } = await admin.from('mark_entries').select('*').in('id', markIds);
+    const markById = new Map((markRows || []).map((m) => [m.id, m]));
+    const submittedMarks = assignments.map((a) => markById.get(`me-${a.id}`) || null);
+    if (submittedMarks.some((m) => !m || m.status !== 'SUBMITTED')) return;
 
-    // Defense in depth: before generating official ranks, verify that every
-    // archived judge scorecard still belongs to this competition's canonical
-    // Green Room roster. New scorecards must match the exact session fingerprint
-    // and full roster; legacy scorecards may be partial, but every scored
-    // registration must still be present in the canonical roster.
     const finalRoster = buildGreenRoomRosterSnapshot(
       competitionId,
-      greenRoomSnapshot.docs.map(doc => ({ id: doc.id, data: doc.data() as Record<string, unknown> }))
+      (grRows || []).map((row) => ({ id: row.id, data: grRowToRecord(row) }))
     );
+    const mappedRegs = (regRows || []).map((r) => ({ id: r.id, data: rowToRegistrationRecord(r) }));
     const approvedRegistrationIds = new Set(
-      registrationSnapshot.docs
-        .filter(doc => String(doc.data().status || '').trim().toUpperCase() === 'APPROVED')
-        .map(doc => doc.id)
+      mappedRegs
+        .filter((r) => String(r.data.status || '').trim().toUpperCase() === 'APPROVED')
+        .map((r) => r.id)
     );
-    const finalRegistrationById = new Map(
-      registrationSnapshot.docs.map(doc => [doc.id, { ...doc.data(), id: doc.id } as Record<string, unknown>])
-    );
+    const finalRegistrationById = new Map(mappedRegs.map((r) => [r.id, r.data]));
+
     for (const entry of finalRoster.entries) {
       if (!approvedRegistrationIds.has(entry.registrationId)) {
         throw new Error(
           `Roster Integrity Error: Final result generation blocked because Code Letter "${entry.codeLetter}" no longer points to an approved registration.`
         );
       }
-      const liveRegistration = finalRegistrationById.get(entry.registrationId);
-      if (!liveRegistration) {
-        throw new Error('Roster Integrity Error: Final result generation blocked because a Code Letter has no live registration identity record.');
+      const liveReg = finalRegistrationById.get(entry.registrationId);
+      if (!liveReg) {
+        throw new Error(
+          'Roster Integrity Error: Final result generation blocked because a Code Letter has no live registration identity record.'
+        );
       }
-      assertGreenRoomEntryMatchesRegistration(entry, liveRegistration);
+      assertGreenRoomEntryMatchesRegistration(entry, liveReg);
     }
-    const expectedRegistrationIds = finalRoster.entries
-      .map(entry => entry.registrationId)
-      .sort();
+
+    const expectedRegistrationIds = finalRoster.entries.map((e) => e.registrationId).sort();
+
     for (const mark of submittedMarks) {
-      const markData = mark as Record<string, unknown>;
-      const scoreMap = markData.scores && typeof markData.scores === 'object'
-        ? markData.scores as Record<string, unknown>
-        : {};
+      if (!mark) continue;
+      const scoreMap =
+        mark.scores && typeof mark.scores === 'object' && !Array.isArray(mark.scores)
+          ? (mark.scores as Record<string, unknown>)
+          : {};
       const submittedRegistrationIds = Object.keys(scoreMap).sort();
-      if (submittedRegistrationIds.some(id => !finalRoster.registrationToCode.has(id))) {
+      if (submittedRegistrationIds.some((id) => !finalRoster.registrationToCode.has(id))) {
         throw new Error(
           'Roster Integrity Error: Final result generation blocked because a submitted score points to a registration outside the current Green Room roster.'
         );
       }
 
-      if (typeof markData.rosterVersion === 'string') {
-        if (markData.rosterVersion !== finalRoster.version) {
+      if (typeof mark.roster_version === 'string') {
+        if (mark.roster_version !== finalRoster.version) {
           throw new Error(
             'Stale Mapping Error: Final result generation blocked because a judge scorecard was recorded against a different Green Room roster version.'
           );
@@ -735,36 +713,39 @@ export class JudgeService {
           );
         }
 
-        const archivedRoster = Array.isArray(markData.anonymousRoster)
-          ? markData.anonymousRoster
-              .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-              .map(item => ({
+        const archivedRoster = Array.isArray(mark.anonymous_roster)
+          ? (mark.anonymous_roster as Array<Record<string, unknown>>)
+              .filter((item) => Boolean(item && typeof item === 'object'))
+              .map((item) => ({
                 codeLetter: String(item.codeLetter || '').trim().toUpperCase(),
-                codeIndex: Number(item.codeIndex)
+                codeIndex: Number(item.codeIndex),
               }))
               .sort((a, b) => a.codeIndex - b.codeIndex)
           : [];
-        const currentAnonymousRoster = finalRoster.entries.map(({ codeLetter, codeIndex }) => ({ codeLetter, codeIndex }));
+        const currentAnonymousRoster = finalRoster.entries.map(({ codeLetter, codeIndex }) => ({
+          codeLetter,
+          codeIndex,
+        }));
         if (JSON.stringify(archivedRoster) !== JSON.stringify(currentAnonymousRoster)) {
           throw new Error(
             'Roster Integrity Error: Final result generation blocked because the archived anonymous roster does not match the official Green Room mapping.'
           );
         }
 
-        const archivedMapping = Array.isArray(markData.codeRegistrationSnapshot)
-          ? markData.codeRegistrationSnapshot
-              .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-              .map(item => ({
+        const archivedMapping = Array.isArray(mark.code_registration_snapshot)
+          ? (mark.code_registration_snapshot as Array<Record<string, unknown>>)
+              .filter((item) => Boolean(item && typeof item === 'object'))
+              .map((item) => ({
                 registrationId: String(item.registrationId || ''),
                 codeLetter: String(item.codeLetter || '').trim().toUpperCase(),
-                codeIndex: Number(item.codeIndex)
+                codeIndex: Number(item.codeIndex),
               }))
               .sort((a, b) => a.codeIndex - b.codeIndex)
           : [];
         const currentMapping = finalRoster.entries.map(({ registrationId, codeLetter, codeIndex }) => ({
           registrationId,
           codeLetter,
-          codeIndex
+          codeIndex,
         }));
         if (JSON.stringify(archivedMapping) !== JSON.stringify(currentMapping)) {
           throw new Error(
@@ -774,59 +755,66 @@ export class JudgeService {
       }
     }
 
-    const criteria = Array.isArray(competition.criteria) ? competition.criteria : [];
-    const maxMarks = Number(competition.maxMarks) ||
-      (criteria.length
-        ? criteria.reduce((total: number, criterion: { maxMarks?: number }) => total + Number(criterion.maxMarks || 0), 0)
-        : 100);
+    const criteria = Array.isArray(compRow.criteria)
+      ? (compRow.criteria as Array<{ id: string; name?: string; maxMarks?: number }>)
+      : [];
+    const maxMarks = criteria.length
+      ? criteria.reduce((total, c) => total + Number(c.maxMarks || 0), 0)
+      : 100;
     if (maxMarks <= 0) {
       throw new Error(`Validation Error: Competition "${competitionId}" has an invalid maximum mark value.`);
     }
 
-    // Keep each judge's submitted scorecard immutable in markEntries. The published
-    // candidate score is calculated by averaging each rubric criterion across all
-    // submitted judges, then summing those criterion averages.
-    const criterionDefinitions = criteria as Array<{ id: string; name?: string; maxMarks?: number }>;
     const criterionLookup = new Map<string, string>();
-    criterionDefinitions.forEach(criterion => {
-      criterionLookup.set(String(criterion.id).trim().toLowerCase(), criterion.id);
-      if (criterion.name) criterionLookup.set(criterion.name.trim().toLowerCase(), criterion.id);
+    criteria.forEach((c) => {
+      criterionLookup.set(String(c.id).trim().toLowerCase(), c.id);
+      if (c.name) criterionLookup.set(c.name.trim().toLowerCase(), c.id);
     });
 
     const criterionMarksByRegistration = new Map<string, Map<string, number[]>>();
     const criterionScorecardTotalsByRegistration = new Map<string, number[]>();
     const legacyTotalsByRegistration = new Map<string, number[]>();
 
-    submittedMarks.forEach(mark => {
-      const markData = mark as Record<string, unknown>;
-      const scorecard = markData.scores as Record<string, Record<string, number> | number>;
-      const hasVerifiedHundredPointSnapshot = typeof markData.rosterVersion === 'string';
+    submittedMarks.forEach((mark) => {
+      if (!mark) return;
+      const scorecard = (mark.scores || {}) as Record<string, Record<string, number> | number>;
+      const hasVerifiedHundredPointSnapshot = typeof mark.roster_version === 'string';
       Object.entries(scorecard).forEach(([registrationId, value]) => {
-        const resultCodeLetter = finalRoster.registrationToCode.get(registrationId)?.codeLetter || 'an unknown Code Letter';
+        const resultCodeLetter =
+          finalRoster.registrationToCode.get(registrationId)?.codeLetter || 'an unknown Code Letter';
         if (typeof value === 'number') {
-          if (!Number.isFinite(value) || value < 0 || value > (hasVerifiedHundredPointSnapshot ? 100 : maxMarks)) {
+          if (
+            !Number.isFinite(value) ||
+            value < 0 ||
+            value > (hasVerifiedHundredPointSnapshot ? 100 : maxMarks)
+          ) {
             throw new Error(
               `Validation Error: Stored total mark for Code "${resultCodeLetter}" is outside the allowed competition range.`
             );
           }
           const totals = legacyTotalsByRegistration.get(registrationId) || [];
-          // The new roster-version scorecards are explicitly out of 100.
-          // Older numeric scorecards used the competition's historical maximum.
-          totals.push(hasVerifiedHundredPointSnapshot ? value : Number(((value / maxMarks) * 100).toFixed(2)));
+          totals.push(
+            hasVerifiedHundredPointSnapshot ? value : Number(((value / maxMarks) * 100).toFixed(2))
+          );
           legacyTotalsByRegistration.set(registrationId, totals);
           return;
         }
 
-        const byCriterion = criterionMarksByRegistration.get(registrationId) || new Map<string, number[]>();
+        const byCriterion =
+          criterionMarksByRegistration.get(registrationId) || new Map<string, number[]>();
         let scorecardTotal = 0;
         Object.entries(value).forEach(([criterionKey, rawScore]) => {
           const criterionId = criterionLookup.get(criterionKey.trim().toLowerCase());
           if (!criterionId) {
-            throw new Error(`Validation Error: Unknown criterion "${criterionKey}" found in the submitted scorecard for Code "${resultCodeLetter}".`);
+            throw new Error(
+              `Validation Error: Unknown criterion "${criterionKey}" found in the submitted scorecard for Code "${resultCodeLetter}".`
+            );
           }
           const markValue = Number(rawScore);
           if (!Number.isFinite(markValue)) {
-            throw new Error(`Validation Error: Invalid mark for criterion "${criterionKey}" in the scorecard for Code "${resultCodeLetter}".`);
+            throw new Error(
+              `Validation Error: Invalid mark for criterion "${criterionKey}" in the scorecard for Code "${resultCodeLetter}".`
+            );
           }
           scorecardTotal += markValue;
           const values = byCriterion.get(criterionId) || [];
@@ -836,97 +824,100 @@ export class JudgeService {
         criterionMarksByRegistration.set(registrationId, byCriterion);
 
         const scorecardTotals = criterionScorecardTotalsByRegistration.get(registrationId) || [];
-        // Older criterion-wise judge scorecards are converted to the new /100 scale.
         scorecardTotals.push(Number(((scorecardTotal / maxMarks) * 100).toFixed(2)));
         criterionScorecardTotalsByRegistration.set(registrationId, scorecardTotals);
       });
     });
 
-    const registrations = registrationSnapshot.docs.filter(doc =>
-      String(doc.data().status || '').trim().toUpperCase() === 'APPROVED'
+    const approvedRegs = mappedRegs.filter(
+      (r) => String(r.data.status || '').trim().toUpperCase() === 'APPROVED'
     );
-    const evaluated = registrations.flatMap(doc => {
-      const criterionMap = criterionMarksByRegistration.get(doc.id);
-      const criterionScorecardTotals = criterionScorecardTotalsByRegistration.get(doc.id) || [];
-      const legacyTotals = legacyTotalsByRegistration.get(doc.id) || [];
+    const evaluated = approvedRegs.flatMap((reg) => {
+      const criterionMap = criterionMarksByRegistration.get(reg.id);
+      const criterionScorecardTotals = criterionScorecardTotalsByRegistration.get(reg.id) || [];
+      const legacyTotals = legacyTotalsByRegistration.get(reg.id) || [];
 
       let score: number;
       if (legacyTotals.length > 0 && criterionScorecardTotals.length > 0) {
-        // New total-mark scorecards can coexist with earlier criterion-wise submissions.
-        // Averaging each judge's total is equivalent to summing criterion averages for
-        // complete rubrics, while keeping older drafts/submissions compatible.
         const allJudgeTotals = [...legacyTotals, ...criterionScorecardTotals];
-        score = Number((allJudgeTotals.reduce((sum, value) => sum + value, 0) / allJudgeTotals.length).toFixed(2));
+        score = Number(
+          (allJudgeTotals.reduce((s, v) => s + v, 0) / allJudgeTotals.length).toFixed(2)
+        );
       } else if (criterionMap && criterionMap.size > 0) {
-        // Preserve criterion-wise averaging, then normalize the result to marks out of 100.
-        const criterionAverages = criterionDefinitions.map(criterion => {
+        const criterionAverages = criteria.map((criterion) => {
           const marks = criterionMap.get(criterion.id) || [];
-          return marks.length ? marks.reduce((sum, mark) => sum + mark, 0) / marks.length : 0;
+          return marks.length ? marks.reduce((s, m) => s + m, 0) / marks.length : 0;
         });
-        const criterionTotal = criterionAverages.reduce((sum, average) => sum + average, 0);
+        const criterionTotal = criterionAverages.reduce((s, a) => s + a, 0);
         score = Number(((criterionTotal / maxMarks) * 100).toFixed(2));
       } else {
         if (legacyTotals.length === 0) return [];
-        score = Number((legacyTotals.reduce((sum, value) => sum + value, 0) / legacyTotals.length).toFixed(2));
+        score = Number((legacyTotals.reduce((s, v) => s + v, 0) / legacyTotals.length).toFixed(2));
       }
 
-      const registration = doc.data();
-      return [{
-        registrationId: doc.id,
-        bib: registration.chestNumber || '',
-        candidateName: registration.participantName || '',
-        teamId: registration.teamId || '',
-        teamCode: registration.teamCode || '',
-        teamName: registration.teamName || '',
-        teamColor: '#2563EB',
-        score,
-        grade: calculateGrade(score, 100)
-      }];
+      return [
+        {
+          registrationId: reg.id,
+          bib: String(reg.data.chestNumber || ''),
+          candidateName: String(reg.data.participantName || ''),
+          teamId: String(reg.data.teamId || ''),
+          teamCode: String(reg.data.teamCode || ''),
+          teamName: String(reg.data.teamName || ''),
+          teamColor: '#2563EB',
+          score,
+          grade: calculateGrade(score, 100),
+        },
+      ];
     });
 
-    const ranks = assignCompetitionPositions(evaluated).map(entry => ({
+    const compType = compRow.type === 'GROUP' ? 'GROUP' : 'SOLO';
+    const ranks = assignCompetitionPositions(evaluated).map((entry) => ({
       ...entry,
-      officialPoints: getChampionshipPoints(competition.type, entry.grade, entry.rank),
-      totalEarnedPoints: getChampionshipPoints(competition.type, entry.grade, entry.rank)
+      officialPoints: getChampionshipPoints(compType, entry.grade, entry.rank),
+      totalEarnedPoints: getChampionshipPoints(compType, entry.grade, entry.rank),
     }));
 
     const resultId = `res-${competitionId}`;
-    const resultRef = getAdminFestivalDoc(db, scope, 'results', resultId);
-    const existingResult = await resultRef.get();
-    if (existingResult.exists && ['PUBLISHED', 'READY_TO_PUBLISH'].includes(existingResult.data()?.resultStatus)) {
+    const { data: existingResult } = await admin
+      .from('results')
+      .select('result_status')
+      .eq('id', resultId)
+      .maybeSingle();
+
+    if (
+      existingResult &&
+      ['PUBLISHED', 'READY_TO_PUBLISH'].includes(existingResult.result_status)
+    ) {
       return;
     }
 
-    await resultRef.set({
+    const now = new Date().toISOString();
+    await admin.from('results').upsert({
       id: resultId,
-      competitionId,
-      competitionCode: competition.code || '',
-      competitionName: competition.name || '',
-      categoryName: competition.categoryName || '',
-      type: competition.type || 'SOLO',
-      stageName: competition.stageName || 'Main Stage',
-      marksStatus: 'COMPLETE',
-      resultStatus: 'READY_FOR_REVIEW',
+      competition_id: competitionId,
+      competition_code: compRow.code || '',
+      competition_name: compRow.name || '',
+      category_name: compRow.category_name || '',
+      type: compType,
+      stage_name: compRow.stage_name || 'Main Stage',
+      marks_status: 'COMPLETE',
+      result_status: 'READY_FOR_REVIEW',
       announced: false,
-      announcedAt: null,
-      announcedBy: null,
-      ranks,
-      posterReleased: false,
-      updatedAt: new Date().toISOString()
-    }, { merge: true });
+      announced_at: null,
+      announced_by: null,
+      ranks: ranks as unknown as NonNullable<Json>,
+      poster_released: false,
+      updated_at: now,
+    });
   }
 
-  /**
-   * Judge operation: Submits scores for registered participants in the assigned competition.
-   * Verifies assignment scope and secret before atomically sealing markEntry with SHA-256 verification hash.
-   */
   static async submitMarks(params: {
     assignmentId: string;
     competitionId: string;
     secret: string;
     rosterVersion: string;
     scores: Record<string, Record<string, number> | number>;
-    scope?: FestivalScopeTarget;
+    scope?: unknown;
   }): Promise<{
     success: boolean;
     marksRecorded: number;
@@ -934,33 +925,29 @@ export class JudgeService {
     submittedAt: string;
     markEntryId: string;
   }> {
-    const db = getAdminDb();
-    if (!db) {
-      throw new Error('Database Unavailable: Cannot submit marks.');
-    }
-    const scope = params.scope ?? resolveFestivalScope(null);
+    const admin = getSupabaseAdmin();
+    if (!admin) throw new Error('Database Unavailable: Cannot submit marks.');
 
-    const docSnap = await getAdminFestivalDoc(db, scope, 'judgeAssignments', params.assignmentId).get();
-    if (!docSnap.exists) {
-      throw new Error('Unauthorized: Judge assignment not found.');
-    }
+    const { data: assignRow } = await admin
+      .from('judge_assignments')
+      .select('*')
+      .eq('id', params.assignmentId)
+      .maybeSingle();
 
-    const assignment = docSnap.data() as JudgeAssignmentRecord;
+    if (!assignRow) throw new Error('Unauthorized: Judge assignment not found.');
+    const assignment = rowToAssignmentRecord(assignRow);
 
     if (assignment.competitionId !== params.competitionId) {
       throw new Error(
         `Unauthorized: Scope violation. Judge assignment is bound to competition "${assignment.competitionId}", cannot submit marks for "${params.competitionId}".`
       );
     }
-
     if (assignment.revoked || assignment.status === 'REVOKED') {
       throw new Error('Unauthorized: Assignment has been revoked.');
     }
-
     if (assignment.status === 'SUBMITTED') {
       throw new Error('Unauthorized: Scorecard has already been finalized and submitted. Marks are immutable.');
     }
-
     if (assignment.expiresAt && new Date(assignment.expiresAt) < new Date()) {
       throw new Error('Unauthorized: Assignment has expired.');
     }
@@ -971,25 +958,24 @@ export class JudgeService {
     }
 
     const { resolvedRegistrations, rosterEntries, rosterVersion } = await this.validateScoresPayload(
-      db,
+      admin,
       params.competitionId,
       params.scores,
       params.rosterVersion,
-      false,
-      scope
+      false
     );
     const normalizedScores = Object.fromEntries(
       Object.entries(params.scores).map(([key, value]) => [resolvedRegistrations.get(key)!, value])
     );
 
-    // Freeze both the anonymous roster and the internal Code Letter-to-registration
-    // mapping into the immutable, server-only receipt. Only anonymousRoster is
-    // returned to the judge; codeRegistrationSnapshot remains private to Admin SDK.
-    const anonymousRoster = rosterEntries.map(({ codeLetter, codeIndex }) => ({ codeLetter, codeIndex }));
+    const anonymousRoster = rosterEntries.map(({ codeLetter, codeIndex }) => ({
+      codeLetter,
+      codeIndex,
+    }));
     const codeRegistrationSnapshot = rosterEntries.map(({ registrationId, codeLetter, codeIndex }) => ({
       registrationId,
       codeLetter,
-      codeIndex
+      codeIndex,
     }));
 
     const submittedAt = new Date().toISOString();
@@ -997,188 +983,150 @@ export class JudgeService {
     const verificationHash = 'SHA256:' + createHash('sha256').update(hashPayload).digest('hex');
     const markEntryId = `me-${params.assignmentId}`;
 
-    const lockRef = getAdminFestivalDoc(db, scope, 'competitionMarkingLocks', params.competitionId);
-    const markEntryRef = getAdminFestivalDoc(db, scope, 'markEntries', markEntryId);
-    const assignRef = getAdminFestivalDoc(db, scope, 'judgeAssignments', params.assignmentId);
-    const assignmentQuery = getAdminFestivalCollection(db, scope, 'greenRoomAssignments')
-      .where('competitionId', '==', params.competitionId);
-    const registrationQuery = getAdminFestivalCollection(db, scope, 'registrations')
-      .where('competitionId', '==', params.competitionId);
-
-    // Atomically persist the scorecard only if the complete mapping still
-    // matches the exact roster the judge saw when the session loaded.
-    await db.runTransaction(async (transaction) => {
-      const lockDoc = await transaction.get(lockRef);
-      const currentRosterSnapshot = await transaction.get(assignmentQuery);
-      const currentRegistrationsSnapshot = await transaction.get(registrationQuery);
-      if (lockDoc.exists && lockDoc.data()?.reassignmentInProgress) {
-        throw new Error('Lock Conflict: Code Letter reassignment is currently in progress for this competition. Please retry.');
-      }
-
-      const assignDoc = await transaction.get(assignRef);
-      if (!assignDoc.exists || assignDoc.data()?.competitionId !== params.competitionId) {
-        throw new Error('Unauthorized: Judge assignment could not be verified for this competition.');
-      }
-      if (
-        assignDoc.data()?.revoked === true ||
-        assignDoc.data()?.status === 'REVOKED' ||
-        assignDoc.data()?.status === 'EXPIRED'
-      ) {
-        throw new Error('Unauthorized: Assignment has been revoked or expired. The judge cannot submit marks.');
-      }
-      if (assignDoc.data()?.status === 'SUBMITTED') {
-        throw new Error('Unauthorized: Scorecard has already been finalized and submitted. Marks are immutable.');
-      }
-
-      const currentRoster = buildGreenRoomRosterSnapshot(
-        params.competitionId,
-        currentRosterSnapshot.docs.map(doc => ({ id: doc.id, data: doc.data() as Record<string, unknown> }))
+    const { data: lockRow } = await admin
+      .from('competition_marking_locks')
+      .select('reassignment_in_progress')
+      .eq('competition_id', params.competitionId)
+      .maybeSingle();
+    if (lockRow?.reassignment_in_progress) {
+      throw new Error(
+        'Lock Conflict: Code Letter reassignment is currently in progress for this competition. Please retry.'
       );
-      if (currentRoster.version !== rosterVersion) {
-        throw new Error(
-          'Stale Mapping Error: The Green Room roster changed while the scorecard was being finalized. Nothing was submitted; refresh the judge session.'
-        );
-      }
-      const approvedIds = new Set(
-        currentRegistrationsSnapshot.docs
-          .filter(doc => String(doc.data().status || '').trim().toUpperCase() === 'APPROVED')
-          .map(doc => doc.id)
-      );
-      const currentRegistrationById = new Map(
-        currentRegistrationsSnapshot.docs.map(doc => [doc.id, { ...doc.data(), id: doc.id } as Record<string, unknown>])
-      );
-      for (const entry of currentRoster.entries) {
-        if (!approvedIds.has(entry.registrationId)) {
-          throw new Error(
-            `Roster Integrity Error: Code Letter "${entry.codeLetter}" no longer points to an approved registration. Submission was blocked.`
-          );
-        }
-        const liveRegistration = currentRegistrationById.get(entry.registrationId);
-        if (!liveRegistration) {
-          throw new Error('Roster Integrity Error: A Code Letter has no live registration identity record. Submission was blocked.');
-        }
-        assertGreenRoomEntryMatchesRegistration(entry, liveRegistration);
-      }
+    }
 
-      transaction.set(lockRef, {
-        competitionId: params.competitionId,
+    await Promise.all([
+      admin.from('competition_marking_locks').upsert({
+        competition_id: params.competitionId,
         locked: true,
-        markingStarted: true,
+        marking_started: true,
         finalized: true,
-        lastSubmissionAt: submittedAt,
-        lastMarkedBy: assignment.judgeName || params.assignmentId,
-        updatedAt: submittedAt
-      }, { merge: true });
-
-      transaction.set(markEntryRef, {
+        locked_by: assignment.judgeName || params.assignmentId,
+        locked_at: submittedAt,
+        updated_at: submittedAt,
+      }),
+      admin.from('mark_entries').upsert({
         id: markEntryId,
-        assignmentId: params.assignmentId,
-        competitionId: params.competitionId,
-        competitionName: assignment.competitionName || '',
-        judgeName: assignment.judgeName || '',
+        assignment_id: params.assignmentId,
+        competition_id: params.competitionId,
+        competition_code: assignment.competitionCode,
+        competition_name: assignment.competitionName,
+        category_name: assignment.categoryName || '',
+        type: assignment.type || 'SOLO',
+        judge_name: assignment.judgeName,
+        judge_phone: assignment.judgePhone,
         status: 'SUBMITTED',
-        submitted: true,
-        isFinal: true,
-        scores: normalizedScores,
-        anonymousRoster,
-        codeRegistrationSnapshot,
-        rosterVersion,
-        submittedAt,
-        verificationHash
-      });
+        is_final: true,
+        scores: normalizedScores as NonNullable<Json>,
+        anonymous_roster: anonymousRoster as unknown as NonNullable<Json>,
+        code_registration_snapshot: codeRegistrationSnapshot as unknown as NonNullable<Json>,
+        roster_version: rosterVersion,
+        submitted_at: submittedAt,
+        verification_hash: verificationHash,
+        updated_at: submittedAt,
+      }),
+      admin
+        .from('judge_assignments')
+        .update({
+          status: 'SUBMITTED',
+          submitted_at: submittedAt,
+          verification_hash: verificationHash,
+          updated_at: submittedAt,
+        })
+        .eq('id', params.assignmentId),
+    ]);
 
-      transaction.update(assignRef, {
-        status: 'SUBMITTED',
-        submittedAt,
-        verificationHash
-      });
-    });
-
-    await this.updateResultForCompetition(db, params.competitionId, scope);
+    await this.updateResultForCompetition(admin, params.competitionId);
 
     return {
       success: true,
       marksRecorded: Object.keys(normalizedScores).length,
       verificationHash,
       submittedAt,
-      markEntryId
+      markEntryId,
     };
   }
 
-  /**
-   * Admin operation: Reads one judge's scorecard without exposing participant
-   * identities or registration IDs. Submitted records use their immutable
-   * Code Letter snapshot; draft records require the current roster version to match.
-   */
   static async getAdminScorecard(
     assignmentId: string,
     adminIdToken: string,
-    scopeOverride?: FestivalScopeTarget
+    _scopeOverride?: unknown
   ) {
     if (!adminIdToken || typeof adminIdToken !== 'string') {
       throw new Error('Unauthorized: Admin ID token is required to view judge marks.');
     }
-    const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = scopeOverride ?? resolveFestivalScope(
-      adminUser.festivalId ? { id: adminUser.festivalId, slug: adminUser.festivalSlug, isLegacyRoot: false } : null
-    );
+    await AuthService.assertAdmin(adminIdToken);
 
     if (typeof assignmentId !== 'string' || !assignmentId.trim()) {
       throw new Error('Validation Error: A valid judge assignment ID is required.');
     }
 
-    const db = getAdminDb();
-    if (!db) {
-      throw new Error('Database Unavailable: Cannot load judge marks.');
-    }
+    const admin = getSupabaseAdmin();
+    if (!admin) throw new Error('Database Unavailable: Cannot load judge marks.');
 
-    const assignmentSnapshot = await getAdminFestivalDoc(db, scope, 'judgeAssignments', assignmentId).get();
-    if (!assignmentSnapshot.exists) {
-      throw new Error('Not Found: Judge assignment does not exist.');
-    }
+    const { data: assignRow } = await admin
+      .from('judge_assignments')
+      .select('*')
+      .eq('id', assignmentId)
+      .maybeSingle();
+    if (!assignRow) throw new Error('Not Found: Judge assignment does not exist.');
 
-    const assignment = { ...assignmentSnapshot.data(), id: assignmentSnapshot.id } as Record<string, unknown>;
-    const competitionId = String(assignment.competitionId || '').trim();
+    const competitionId = String(assignRow.competition_id || '').trim();
     if (!competitionId) {
       throw new Error('Scorecard Data Error: Judge assignment has no competition reference.');
     }
 
-    const [competitionSnapshot, markSnapshot] = await Promise.all([
-      getAdminFestivalDoc(db, scope, 'competitions', competitionId).get(),
-      getAdminFestivalDoc(db, scope, 'markEntries', `me-${assignmentId}`).get()
+    const [{ data: compRow }, { data: markRow }] = await Promise.all([
+      admin.from('competitions').select('*').eq('id', competitionId).maybeSingle(),
+      admin.from('mark_entries').select('*').eq('id', `me-${assignmentId}`).maybeSingle(),
     ]);
+    if (!compRow) throw new Error('Not Found: The assigned competition no longer exists.');
 
-    if (!competitionSnapshot.exists) {
-      throw new Error('Not Found: The assigned competition no longer exists.');
-    }
-
-    const markData = markSnapshot.exists ? markSnapshot.data() as Record<string, unknown> : null;
-    const markStatus = String(markData?.status || '').trim().toUpperCase();
-    const greenRoomDocuments = markStatus === 'DRAFT'
-      ? await getAdminFestivalCollection(db, scope, 'greenRoomAssignments').where('competitionId', '==', competitionId).get()
+    const markData: Record<string, unknown> | null = markRow
+      ? {
+          id: markRow.id,
+          assignmentId: markRow.assignment_id,
+          competitionId: markRow.competition_id,
+          status: markRow.status,
+          isFinal: markRow.is_final,
+          scores: markRow.scores,
+          rosterVersion: markRow.roster_version,
+          anonymousRoster: markRow.anonymous_roster,
+          codeRegistrationSnapshot: markRow.code_registration_snapshot,
+          submittedAt: markRow.submitted_at,
+          verificationHash: markRow.verification_hash,
+          remarks: markRow.remarks,
+          updatedAt: markRow.updated_at,
+        }
       : null;
 
+    const markStatus = String(markData?.status || '').trim().toUpperCase();
+    const grRows =
+      markStatus === 'DRAFT'
+        ? (await admin.from('green_room_assignments').select('*').eq('competition_id', competitionId)).data
+        : null;
+
     return buildAdminJudgeScorecard({
-      assignment,
+      assignment: {
+        ...rowToAssignmentRecord(assignRow),
+        submittedAt: assignRow.submitted_at,
+        verificationHash: assignRow.verification_hash,
+      },
       markData,
-      competition: competitionSnapshot.data() as Record<string, unknown>,
-      greenRoomDocuments: greenRoomDocuments?.docs.map(doc => ({
-        id: doc.id,
-        data: doc.data() as Record<string, unknown>
-      })) || []
+      competition: rowToCompetitionRecord(compRow),
+      greenRoomDocuments: (grRows || []).map((row) => ({ id: row.id, data: grRowToRecord(row) })),
     });
   }
 
-  /**
-   * Admin operation: Revokes an unsubmitted judge assignment.
-   * The update is transactional so a concurrent mark submission cannot race
-   * with the revocation. Submitted scorecards and published results are immutable.
-   */
   static async revokeAssignment(
     assignmentId: string,
     adminIdToken: string,
-    scopeOverride?: FestivalScopeTarget
-  ): Promise<{ assignmentId: string; competitionId: string; remainingActiveJudges: number; resultRefreshWarning?: string }> {
+    _scopeOverride?: unknown
+  ): Promise<{
+    assignmentId: string;
+    competitionId: string;
+    remainingActiveJudges: number;
+    resultRefreshWarning?: string;
+  }> {
     if (!adminIdToken || typeof adminIdToken !== 'string') {
       throw new Error('Unauthorized: Admin ID token is required to revoke judge assignments.');
     }
@@ -1186,299 +1134,254 @@ export class JudgeService {
       throw new Error('Validation Error: A valid judge assignment ID is required.');
     }
 
-    const admin = await AuthService.assertAdmin(adminIdToken);
-    const scope = scopeOverride ?? resolveFestivalScope(
-      admin.festivalId ? { id: admin.festivalId, slug: admin.festivalSlug, isLegacyRoot: false } : null
-    );
-    const db = getAdminDb();
-    if (!db) {
-      throw new Error('Database Unavailable: Cannot revoke judge assignments.');
+    const adminUser = await AuthService.assertAdmin(adminIdToken);
+    const admin = getSupabaseAdmin();
+    if (!admin) throw new Error('Database Unavailable: Cannot revoke judge assignments.');
+
+    const { data: assignRow } = await admin
+      .from('judge_assignments')
+      .select('*')
+      .eq('id', assignmentId)
+      .maybeSingle();
+
+    if (!assignRow) throw new Error('Not Found: Judge assignment does not exist.');
+    const competitionId = String(assignRow.competition_id || '').trim();
+    if (!competitionId) {
+      throw new Error('Validation Error: Judge assignment is missing its competition reference.');
+    }
+    if (assignRow.revoked === true || assignRow.status === 'REVOKED') {
+      throw new Error('Conflict Error: This judge assignment has already been removed.');
     }
 
-    let competitionId = '';
-    let remainingActiveJudges = 0;
-    const revokedAt = new Date().toISOString();
-
-    await db.runTransaction(async (transaction) => {
-      const assignmentRef = getAdminFestivalDoc(db, scope, 'judgeAssignments', assignmentId);
-      const submittedMarkRef = getAdminFestivalDoc(db, scope, 'markEntries', `me-${assignmentId}`);
-      const assignmentSnapshot = await transaction.get(assignmentRef);
-
-      if (!assignmentSnapshot.exists) {
-        throw new Error('Not Found: Judge assignment does not exist.');
-      }
-
-      const assignment = assignmentSnapshot.data() as Record<string, unknown>;
-      competitionId = String(assignment.competitionId || '').trim();
-      if (!competitionId) {
-        throw new Error('Validation Error: Judge assignment is missing its competition reference.');
-      }
-      if (assignment.revoked === true || assignment.status === 'REVOKED') {
-        throw new Error('Conflict Error: This judge assignment has already been removed.');
-      }
-
-      const competitionRef = getAdminFestivalDoc(db, scope, 'competitions', competitionId);
-      const resultRef = getAdminFestivalDoc(db, scope, 'results', `res-${competitionId}`);
-      const assignmentQuery = getAdminFestivalCollection(db, scope, 'judgeAssignments').where('competitionId', '==', competitionId);
-      const [competitionSnapshot, resultSnapshot, markSnapshot, competitionAssignments] = await Promise.all([
-        transaction.get(competitionRef),
-        transaction.get(resultRef),
-        transaction.get(submittedMarkRef),
-        transaction.get(assignmentQuery)
+    const [{ data: compRow }, { data: resRow }, { data: markRow }, { data: compAssignments }] =
+      await Promise.all([
+        admin.from('competitions').select('id').eq('id', competitionId).maybeSingle(),
+        admin.from('results').select('result_status').eq('id', `res-${competitionId}`).maybeSingle(),
+        admin.from('mark_entries').select('*').eq('id', `me-${assignmentId}`).maybeSingle(),
+        admin.from('judge_assignments').select('*').eq('competition_id', competitionId),
       ]);
 
-      if (!competitionSnapshot.exists) {
-        throw new Error('Not Found: The assigned competition no longer exists.');
-      }
+    if (!compRow) throw new Error('Not Found: The assigned competition no longer exists.');
 
-      const resultStatus = String(resultSnapshot.data()?.resultStatus || '').toUpperCase();
-      if (resultStatus === 'PUBLISHED' || resultStatus === 'READY_TO_PUBLISH') {
-        throw new Error('Conflict Error: This competition has entered result publication. Judge assignments can no longer be changed.');
-      }
-
-      const markData = markSnapshot.exists ? markSnapshot.data() : undefined;
-      if (
-        String(assignment.status || '').toUpperCase() === 'SUBMITTED' ||
-        String(markData?.status || '').toUpperCase() === 'SUBMITTED' ||
-        markData?.isFinal === true
-      ) {
-        throw new Error('Conflict Error: This judge has already submitted a final scorecard. Submitted marks are immutable and this assignment cannot be removed.');
-      }
-
-      const nowMs = Date.now();
-      const isActive = (data: FirebaseFirestore.DocumentData) =>
-        isJudgeAssignmentActive(this.toAssignmentStatusShape(data), nowMs);
-
-      const remainingAssignments = competitionAssignments.docs.filter(doc =>
-        doc.id !== assignmentId && isActive(doc.data())
+    const resultStatus = String(resRow?.result_status || '').toUpperCase();
+    if (resultStatus === 'PUBLISHED' || resultStatus === 'READY_TO_PUBLISH') {
+      throw new Error(
+        'Conflict Error: This competition has entered result publication. Judge assignments can no longer be changed.'
       );
-      if (remainingAssignments.length === 0) {
-        throw new Error('Conflict Error: At least one active judge must remain assigned to this competition.');
-      }
+    }
 
-      remainingActiveJudges = remainingAssignments.length;
-      const assignedJudgeNames = this.collectAssignedJudgeNames(
-        competitionAssignments.docs,
-        new Set([assignmentId])
+    if (
+      String(assignRow.status || '').toUpperCase() === 'SUBMITTED' ||
+      this.isMarkRecordSubmitted(markRow)
+    ) {
+      throw new Error(
+        'Conflict Error: This judge has already submitted a final scorecard. Submitted marks are immutable and this assignment cannot be removed.'
       );
+    }
 
-      // Keep the assignment and any draft record for audit history. Revocation
-      // disables its token and excludes it from future result-readiness checks.
-      transaction.update(assignmentRef, {
-        revoked: true,
-        status: 'REVOKED',
-        revokedAt,
-        revokedBy: admin.uid,
-        revokedByRole: 'ADMIN'
-      });
-      transaction.update(competitionRef, {
-        assignedJudges: assignedJudgeNames,
-        updatedAt: revokedAt
-      });
-    });
+    const nowMs = Date.now();
+    const revokedAt = new Date(nowMs).toISOString();
+    const remainingAssignments = (compAssignments || []).filter(
+      (row) => row.id !== assignmentId && isJudgeAssignmentActive(this.toAssignmentStatusShape(row), nowMs)
+    );
+    if (remainingAssignments.length === 0) {
+      throw new Error('Conflict Error: At least one active judge must remain assigned to this competition.');
+    }
 
-    // Re-evaluate the competition using only the remaining active assignments.
-    // If those judges have all submitted, this generates/refreshes READY_FOR_REVIEW.
-    // If any remaining judge is still pending, no result is prematurely generated.
+    const assignedJudgeNames = this.collectAssignedJudgeNames(
+      compAssignments || [],
+      new Set([assignmentId])
+    );
+
+    await Promise.all([
+      admin
+        .from('judge_assignments')
+        .update({
+          revoked: true,
+          status: 'REVOKED',
+          revoked_at: revokedAt,
+          revoked_by: adminUser.uid,
+          updated_at: revokedAt,
+        })
+        .eq('id', assignmentId),
+      admin
+        .from('competitions')
+        .update({
+          assigned_judges: assignedJudgeNames as NonNullable<Json>,
+          updated_at: revokedAt,
+        })
+        .eq('id', competitionId),
+    ]);
+
     let resultRefreshWarning: string | undefined;
     try {
-      await this.updateResultForCompetition(db, competitionId, scope);
+      await this.updateResultForCompetition(admin, competitionId);
     } catch (error: unknown) {
-      resultRefreshWarning = error instanceof Error
-        ? error.message
-        : 'The assignment was revoked, but result readiness could not be refreshed.';
+      resultRefreshWarning =
+        error instanceof Error
+          ? error.message
+          : 'The assignment was revoked, but result readiness could not be refreshed.';
     }
 
     return {
       assignmentId,
       competitionId,
-      remainingActiveJudges,
-      ...(resultRefreshWarning ? { resultRefreshWarning } : {})
+      remainingActiveJudges: remainingAssignments.length,
+      ...(resultRefreshWarning ? { resultRefreshWarning } : {}),
     };
   }
 
-  /**
-   * Admin operation: Bulk-revokes expired unsubmitted judge assignments so remaining
-   * active/submitted judges can finalize competition results.
-   * Skips competitions where no active or submitted judge would remain, or where
-   * result publication has already started.
-   */
   static async revokeAllExpiredAssignments(
     adminIdToken: string,
-    scopeOverride?: FestivalScopeTarget,
+    _scopeOverride?: unknown,
     options?: { competitionId?: string }
   ): Promise<{
     revokedCount: number;
     revokedIds: string[];
     affectedCompetitions: string[];
     skippedCount: number;
-    skippedCompetitions: Array<{ competitionId: string; competitionName: string; reason: string; expiredCount: number }>;
+    skippedCompetitions: Array<{
+      competitionId: string;
+      competitionName: string;
+      reason: string;
+      expiredCount: number;
+    }>;
     resultRefreshWarnings: Array<{ competitionId: string; warning: string }>;
   }> {
     if (!adminIdToken || typeof adminIdToken !== 'string') {
       throw new Error('Unauthorized: Admin ID token is required to revoke expired judge assignments.');
     }
 
-    const admin = await AuthService.assertAdmin(adminIdToken);
-    const scope = scopeOverride ?? resolveFestivalScope(
-      admin.festivalId ? { id: admin.festivalId, slug: admin.festivalSlug, isLegacyRoot: false } : null
-    );
-    const db = getAdminDb();
-    if (!db) {
-      throw new Error('Database Unavailable: Cannot revoke expired judge assignments.');
-    }
+    const adminUser = await AuthService.assertAdmin(adminIdToken);
+    const admin = getSupabaseAdmin();
+    if (!admin) throw new Error('Database Unavailable: Cannot revoke expired judge assignments.');
 
     const targetCompetitionId = options?.competitionId?.trim() || '';
-    const baseQuery = getAdminFestivalCollection(db, scope, 'judgeAssignments');
-    const assignmentsSnap = targetCompetitionId
-      ? await baseQuery.where('competitionId', '==', targetCompetitionId).get()
-      : await baseQuery.get();
+    const { data: assignmentRows } = targetCompetitionId
+      ? await admin.from('judge_assignments').select('*').eq('competition_id', targetCompetitionId)
+      : await admin.from('judge_assignments').select('*');
 
     const nowMs = Date.now();
     const revokedAt = new Date(nowMs).toISOString();
-    const candidatesByCompetition = new Map<string, { competitionName: string; ids: string[] }>();
+    const candidatesByCompetition = new Map<string, { competitionName: string; rows: JudgeAssignRow[] }>();
 
-    for (const doc of assignmentsSnap.docs) {
-      const data = doc.data();
-      if (!isJudgeAssignmentExpired(this.toAssignmentStatusShape(data), nowMs)) {
-        continue;
-      }
-      const compId = String(data.competitionId || '').trim();
+    for (const row of assignmentRows || []) {
+      if (!isJudgeAssignmentExpired(this.toAssignmentStatusShape(row), nowMs)) continue;
+      const compId = String(row.competition_id || '').trim();
       if (!compId) continue;
-
       const existing = candidatesByCompetition.get(compId) || {
-        competitionName: String(data.competitionName || compId),
-        ids: [],
+        competitionName: String(row.competition_name || compId),
+        rows: [],
       };
-      existing.ids.push(doc.id);
+      existing.rows.push(row);
       candidatesByCompetition.set(compId, existing);
     }
 
     const revokedIds: string[] = [];
     const affectedCompetitions: string[] = [];
-    const skippedCompetitions: Array<{ competitionId: string; competitionName: string; reason: string; expiredCount: number }> = [];
+    const skippedCompetitions: Array<{
+      competitionId: string;
+      competitionName: string;
+      reason: string;
+      expiredCount: number;
+    }> = [];
     const resultRefreshWarnings: Array<{ competitionId: string; warning: string }> = [];
 
     for (const [compId, group] of candidatesByCompetition.entries()) {
-      const txResult = await db.runTransaction(async (transaction): Promise<
-        | { status: 'revoked'; compRevokedIds: string[] }
-        | { status: 'skipped'; reason: string; expiredCount: number }
-        | { status: 'noop' }
-      > => {
-        const competitionRef = getAdminFestivalDoc(db, scope, 'competitions', compId);
-        const resultRef = getAdminFestivalDoc(db, scope, 'results', `res-${compId}`);
-        const compAssignQuery = getAdminFestivalCollection(db, scope, 'judgeAssignments')
-          .where('competitionId', '==', compId);
+      const [{ data: compRow }, { data: resRow }, { data: compAssignRows }] = await Promise.all([
+        admin.from('competitions').select('id').eq('id', compId).maybeSingle(),
+        admin.from('results').select('result_status').eq('id', `res-${compId}`).maybeSingle(),
+        admin.from('judge_assignments').select('*').eq('competition_id', compId),
+      ]);
 
-        const [competitionSnap, resultSnap, compAssignmentsSnap] = await Promise.all([
-          transaction.get(competitionRef),
-          transaction.get(resultRef),
-          transaction.get(compAssignQuery),
-        ]);
+      const candidateRows = (compAssignRows || []).filter(
+        (r) =>
+          String(r.status || '').toUpperCase() !== 'SUBMITTED' &&
+          isJudgeAssignmentExpired(this.toAssignmentStatusShape(r), nowMs)
+      );
+      if (candidateRows.length === 0) continue;
 
-        const candidateDocs = compAssignmentsSnap.docs.filter(doc => {
-          const data = doc.data();
-          return (
-            String(data.status || '').toUpperCase() !== 'SUBMITTED' &&
-            isJudgeAssignmentExpired(this.toAssignmentStatusShape(data), nowMs)
-          );
-        });
-
-        if (candidateDocs.length === 0) {
-          return { status: 'noop' };
-        }
-
-        if (!competitionSnap.exists) {
-          return {
-            status: 'skipped',
-            reason: 'Competition no longer exists (use Inspect Orphan Records to clean up).',
-            expiredCount: candidateDocs.length,
-          };
-        }
-
-        const resultStatus = String(resultSnap.data()?.resultStatus || '').toUpperCase();
-        if (resultStatus === 'PUBLISHED' || resultStatus === 'READY_TO_PUBLISH') {
-          return {
-            status: 'skipped',
-            reason: 'Result publication has already started for this competition.',
-            expiredCount: candidateDocs.length,
-          };
-        }
-
-        const markSnaps = await Promise.all(
-          candidateDocs.map(doc =>
-            transaction.get(getAdminFestivalDoc(db, scope, 'markEntries', `me-${doc.id}`))
-          )
-        );
-
-        const revocableDocs = candidateDocs.filter((_doc, idx) => {
-          const markSnap = markSnaps[idx];
-          return !this.isMarkRecordSubmitted(markSnap?.exists ? markSnap.data() : undefined);
-        });
-
-        if (revocableDocs.length === 0) {
-          return { status: 'noop' };
-        }
-
-        const revocableIds = new Set(revocableDocs.map(doc => doc.id));
-        const remainingValid = compAssignmentsSnap.docs.filter(doc =>
-          !revocableIds.has(doc.id) && isJudgeAssignmentActive(this.toAssignmentStatusShape(doc.data()), nowMs)
-        );
-
-        if (remainingValid.length === 0) {
-          return {
-            status: 'skipped',
-            reason: 'No active or submitted judge would remain; assign a replacement judge first.',
-            expiredCount: revocableDocs.length,
-          };
-        }
-
-        for (const doc of revocableDocs) {
-          transaction.update(getAdminFestivalDoc(db, scope, 'judgeAssignments', doc.id), {
-            revoked: true,
-            status: 'REVOKED',
-            revokedAt,
-            revokedBy: admin.uid,
-            revokedByRole: 'ADMIN',
-            revokeReason: 'BULK_EXPIRED_CLEANUP',
-          });
-        }
-
-        const assignedJudgeNames = this.collectAssignedJudgeNames(
-          compAssignmentsSnap.docs,
-          revocableIds
-        );
-        transaction.update(competitionRef, {
-          assignedJudges: assignedJudgeNames,
-          updatedAt: revokedAt,
-        });
-
-        return { status: 'revoked', compRevokedIds: revocableDocs.map(doc => doc.id) };
-      });
-
-      if (txResult.status === 'skipped') {
+      if (!compRow) {
         skippedCompetitions.push({
           competitionId: compId,
           competitionName: group.competitionName,
-          reason: txResult.reason,
-          expiredCount: txResult.expiredCount,
+          reason: 'Competition no longer exists (use Inspect Orphan Records to clean up).',
+          expiredCount: candidateRows.length,
         });
         continue;
       }
 
-      if (txResult.status === 'revoked') {
-        revokedIds.push(...txResult.compRevokedIds);
-        affectedCompetitions.push(compId);
-        try {
-          await this.updateResultForCompetition(db, compId, scope);
-        } catch (error: unknown) {
-          resultRefreshWarnings.push({
-            competitionId: compId,
-            warning: error instanceof Error
+      const resultStatus = String(resRow?.result_status || '').toUpperCase();
+      if (resultStatus === 'PUBLISHED' || resultStatus === 'READY_TO_PUBLISH') {
+        skippedCompetitions.push({
+          competitionId: compId,
+          competitionName: group.competitionName,
+          reason: 'Result publication has already started for this competition.',
+          expiredCount: candidateRows.length,
+        });
+        continue;
+      }
+
+      const { data: markRows } = await admin
+        .from('mark_entries')
+        .select('*')
+        .in('id', candidateRows.map((r) => `me-${r.id}`));
+      const markById = new Map((markRows || []).map((m) => [m.id, m]));
+
+      const revocableRows = candidateRows.filter(
+        (r) => !this.isMarkRecordSubmitted(markById.get(`me-${r.id}`))
+      );
+      if (revocableRows.length === 0) continue;
+
+      const revocableIds = new Set(revocableRows.map((r) => r.id));
+      const remainingValid = (compAssignRows || []).filter(
+        (r) => !revocableIds.has(r.id) && isJudgeAssignmentActive(this.toAssignmentStatusShape(r), nowMs)
+      );
+
+      if (remainingValid.length === 0) {
+        skippedCompetitions.push({
+          competitionId: compId,
+          competitionName: group.competitionName,
+          reason: 'No active or submitted judge would remain; assign a replacement judge first.',
+          expiredCount: revocableRows.length,
+        });
+        continue;
+      }
+
+      const compRevokedIds = revocableRows.map((r) => r.id);
+      const assignedJudgeNames = this.collectAssignedJudgeNames(compAssignRows || [], revocableIds);
+
+      await Promise.all([
+        admin
+          .from('judge_assignments')
+          .update({
+            revoked: true,
+            status: 'REVOKED',
+            revoked_at: revokedAt,
+            revoked_by: adminUser.uid,
+            revoke_reason: 'BULK_EXPIRED_CLEANUP',
+            updated_at: revokedAt,
+          })
+          .in('id', compRevokedIds),
+        admin
+          .from('competitions')
+          .update({ assigned_judges: assignedJudgeNames as NonNullable<Json>, updated_at: revokedAt })
+          .eq('id', compId),
+      ]);
+
+      revokedIds.push(...compRevokedIds);
+      affectedCompetitions.push(compId);
+
+      try {
+        await this.updateResultForCompetition(admin, compId);
+      } catch (error: unknown) {
+        resultRefreshWarnings.push({
+          competitionId: compId,
+          warning:
+            error instanceof Error
               ? error.message
               : 'Expired links were revoked, but result readiness could not be refreshed.',
-          });
-        }
+        });
       }
     }
 

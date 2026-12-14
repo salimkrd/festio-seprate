@@ -1,15 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { JudgeService } from '@/services/judgeService';
-import { getAdminDb, syncWorkloadIdentityToken } from '@/lib/firebase/admin';
-import { getAdminFestivalDoc, resolveApiFestivalScope } from '@/lib/firebase/festivalApiScope';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { AuthService } from '@/services/authService';
-import { FestivalService } from '@/services/festivalService';
 import { getTrustedAppUrl } from '@/lib/trustedUrl';
 import { handleApiError } from '@/lib/apiErrorHelper';
+import type { CompetitionType } from '@/types/fest';
 
 export async function POST(req: NextRequest) {
   try {
-    await syncWorkloadIdentityToken();
     const authorization = req.headers.get('authorization') || '';
     const adminIdToken = authorization.startsWith('Bearer ')
       ? authorization.slice(7).trim()
@@ -38,72 +36,69 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = resolveApiFestivalScope(req, adminUser);
+    await AuthService.assertAdmin(adminIdToken);
 
-    const db = getAdminDb();
-    if (!db) {
+    const admin = getSupabaseAdmin();
+    if (!admin) {
       return NextResponse.json(
         { error: 'Database service unavailable. Please check system configuration.' },
         { status: 503 }
       );
     }
 
-    const competitionSnapshot = await getAdminFestivalDoc(db, scope, 'competitions', competitionId).get();
-    if (!competitionSnapshot.exists) {
+    const { data: compRow } = await admin
+      .from('competitions')
+      .select('*')
+      .eq('id', competitionId)
+      .maybeSingle();
+    if (!compRow) {
       return NextResponse.json(
         { error: 'Validation Error: The selected competition does not exist.' },
         { status: 400 }
       );
     }
 
-    let baseUrl = getTrustedAppUrl(req);
-    if (!scope.isLegacyRoot) {
-      const slug = scope.slug || (await FestivalService.getFestivalById(scope.festivalId))?.slug;
-      if (slug) {
-        baseUrl = `${baseUrl}/${encodeURIComponent(slug)}`;
-      }
-    }
-
-    const competition = competitionSnapshot.data()!;
+    const baseUrl = getTrustedAppUrl(req);
     const credentials = await JudgeService.issueAssignment({
       judgeName: judgeName.trim(),
       judgePhone: judgePhone.trim(),
       competitionId,
-      competitionCode: competition.code || '',
-      competitionName: competition.name || '',
-      categoryName: competition.categoryName || 'General',
-      type: competition.type || 'SOLO',
-      stageName: competition.stageName || 'Main Stage',
+      competitionCode: compRow.code || '',
+      competitionName: compRow.name || '',
+      categoryName: compRow.category_name || 'General',
+      type: (compRow.type as CompetitionType) || 'SOLO',
+      stageName: compRow.stage_name || 'Main Stage',
       baseUrl,
       autoRevokeExpired: autoRevokeExpired !== false,
       adminIdToken,
-      scope
     });
 
-    return NextResponse.json({
-      success: true,
-      assignment: {
-        id: credentials.assignment.id,
-        judgeName: credentials.assignment.judgeName,
-        judgePhone: credentials.assignment.judgePhone,
-        competitionId: credentials.assignment.competitionId,
-        competitionCode: credentials.assignment.competitionCode,
-        competitionName: credentials.assignment.competitionName,
-        stageName: credentials.assignment.stageName,
-        accessCode: credentials.assignment.accessCode,
-        issuedAt: credentials.assignment.issuedAt,
-        expiresAt: credentials.assignment.expiresAt,
-        revoked: false,
-        status: 'ACTIVE',
-        categoryName: credentials.assignment.categoryName,
-        type: credentials.assignment.type
+    return NextResponse.json(
+      {
+        success: true,
+        assignment: {
+          id: credentials.assignment.id,
+          judgeName: credentials.assignment.judgeName,
+          judgePhone: credentials.assignment.judgePhone,
+          competitionId: credentials.assignment.competitionId,
+          competitionCode: credentials.assignment.competitionCode,
+          competitionName: credentials.assignment.competitionName,
+          stageName: credentials.assignment.stageName,
+          accessCode: credentials.assignment.accessCode,
+          issuedAt: credentials.assignment.issuedAt,
+          expiresAt: credentials.assignment.expiresAt,
+          revoked: false,
+          status: 'ACTIVE',
+          categoryName: credentials.assignment.categoryName,
+          type: credentials.assignment.type,
+        },
+        oneTimeSecret: credentials.oneTimeSecret,
+        directUrl: credentials.directLoginUrl,
+        autoRevokedExpiredCount: credentials.autoRevokedExpiredCount,
+        autoRevokedExpiredIds: credentials.autoRevokedExpiredIds,
       },
-      oneTimeSecret: credentials.oneTimeSecret,
-      directUrl: credentials.directLoginUrl,
-      autoRevokedExpiredCount: credentials.autoRevokedExpiredCount,
-      autoRevokedExpiredIds: credentials.autoRevokedExpiredIds
-    }, { status: 201 });
+      { status: 201 }
+    );
   } catch (error) {
     return handleApiError(error);
   }

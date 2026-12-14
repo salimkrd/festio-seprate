@@ -1,115 +1,124 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const harness = vi.hoisted(() => {
-  type Data = Record<string, unknown>;
-  const documents = new Map<string, Data>();
-  let batchCommitCount = 0;
-  const clone = <T,>(value: T): T => structuredClone(value);
+  type Row = Record<string, unknown>;
+  const tables = new Map<string, Row[]>();
+  let updateCallCount = 0;
 
-  const snapshot = (path: string) => ({
-    id: path.split('/').at(-1) || '',
-    exists: documents.has(path),
-    ref: documentReference(path),
-    data: () => {
-      const value = documents.get(path);
-      return value ? clone(value) : undefined;
-    },
-  });
-
-  function documentReference(path: string) {
-    return {
-      __path: path,
-      id: path.split('/').at(-1) || '',
-      get: async () => snapshot(path),
-      set: async (value: Data, options?: { merge?: boolean }) => {
-        const next = options?.merge
-          ? { ...(documents.get(path) || {}), ...clone(value) }
-          : clone(value);
-        documents.set(path, next);
-      },
-      update: async (value: Data) => {
-        const previous = documents.get(path);
-        if (!previous) throw new Error('Document does not exist: ' + path);
-        documents.set(path, { ...previous, ...clone(value) });
-      },
-    };
-  }
-
-  const collection = (path: string) => ({
-    __queryPath: path,
-    doc: (id: string) => documentReference(path + '/' + id),
-    get: async () => {
-      const depth = path.split('/').length + 1;
-      const docs = [...documents.entries()]
-        .filter(([key]) => key.startsWith(path + '/') && key.split('/').length === depth)
-        .map(([key]) => snapshot(key));
-      return { docs, empty: docs.length === 0, size: docs.length };
-    },
-  });
-
-  const db = {
-    collection,
-    doc: (path: string) => documentReference(path),
-    batch: () => {
-      const ops: Array<() => Promise<void>> = [];
-      return {
-        update: (reference: { __path: string }, value: Data) => {
-          ops.push(() => documentReference(reference.__path).update(value));
-        },
-        set: (reference: { __path: string }, value: Data, options?: { merge?: boolean }) => {
-          ops.push(() => documentReference(reference.__path).set(value, options));
-        },
-        commit: async () => {
-          batchCommitCount += 1;
-          for (const op of ops) await op();
-        },
-      };
-    },
+  const getRows = (table: string): Row[] => {
+    if (!tables.has(table)) tables.set(table, []);
+    return tables.get(table)!;
   };
 
+  const makeBuilder = (table: string) => {
+    const filters: Array<{ op: 'eq' | 'in'; col: string; val: unknown }> = [];
+    let pendingOp: 'select' | 'update' | 'upsert' = 'select';
+    let payload: Row | Row[] | null = null;
+    let conflictCol = table === 'settings' ? 'key' : 'id';
+
+    const matches = (row: Row) =>
+      filters.every((f) => {
+        if (f.op === 'eq') return row[f.col] === f.val;
+        if (f.op === 'in') return Array.isArray(f.val) && f.val.includes(row[f.col]);
+        return true;
+      });
+
+    const execute = () => {
+      const rows = getRows(table);
+      if (pendingOp === 'update' && payload && !Array.isArray(payload)) {
+        updateCallCount += 1;
+        for (const r of rows) {
+          if (matches(r)) Object.assign(r, structuredClone(payload));
+        }
+        return { data: null, error: null };
+      }
+      if (pendingOp === 'upsert' && payload) {
+        const list = Array.isArray(payload) ? payload : [payload];
+        for (const item of list) {
+          const idx = rows.findIndex((r) => r[conflictCol] === item[conflictCol]);
+          if (idx >= 0) rows[idx] = { ...rows[idx], ...structuredClone(item) };
+          else rows.push(structuredClone(item));
+        }
+        return { data: null, error: null };
+      }
+      return { data: rows.filter(matches).map((r) => structuredClone(r)), error: null };
+    };
+
+    const builder = {
+      select: () => builder,
+      eq: (col: string, val: unknown) => {
+        filters.push({ op: 'eq', col, val });
+        return builder;
+      },
+      in: (col: string, val: unknown[]) => {
+        filters.push({ op: 'in', col, val });
+        return builder;
+      },
+      update: (p: Row) => {
+        pendingOp = 'update';
+        payload = p;
+        return builder;
+      },
+      upsert: (p: Row | Row[], opts?: { onConflict?: string }) => {
+        pendingOp = 'upsert';
+        payload = p;
+        if (opts?.onConflict) conflictCol = opts.onConflict;
+        return builder;
+      },
+      maybeSingle: async () => {
+        const res = execute();
+        return { data: res.data?.[0] ?? null, error: null };
+      },
+      then: (resolve: (v: ReturnType<typeof execute>) => void) =>
+        Promise.resolve(execute()).then(resolve),
+    };
+    return builder;
+  };
+
+  const admin = { from: (t: string) => makeBuilder(t) };
   const assertAdmin = vi.fn(async () => ({
-    uid: 'admin-fest-a',
+    uid: 'admin-1',
     role: 'ADMIN',
-    festivalId: 'fest-a',
-    festivalSlug: 'festa',
+    festivalId: 'primary',
+    festivalSlug: 'primary',
   }));
 
   return {
-    documents,
-    db,
+    tables,
+    getRows,
+    admin,
     assertAdmin,
-    resetBatchCount: () => {
-      batchCommitCount = 0;
+    resetUpdateCount: () => {
+      updateCallCount = 0;
     },
-    getBatchCount: () => batchCommitCount,
+    getUpdateCount: () => updateCallCount,
   };
 });
 
-vi.mock('@/lib/firebase/admin', () => ({ getAdminDb: () => harness.db }));
-vi.mock('@/services/authService', () => ({
-  AuthService: {
-    assertAdmin: harness.assertAdmin,
-  },
-}));
+vi.mock('@/lib/supabase/admin', () => ({ getSupabaseAdmin: () => harness.admin }));
+vi.mock('@/services/authService', () => ({ AuthService: { assertAdmin: harness.assertAdmin } }));
 
 import { CompetitionLimitService } from '@/services/competitionLimitService';
 
 describe('CompetitionLimitService.applyBulkPerTeamLimit', () => {
   beforeEach(() => {
-    harness.documents.clear();
-    harness.resetBatchCount();
+    harness.tables.clear();
+    harness.resetUpdateCount();
     harness.assertAdmin.mockClear();
 
-    harness.documents.set('festivals/fest-a/competitions/cmp-1', { id: 'cmp-1', type: 'SOLO', maxEntriesPerTeam: 1 });
-    harness.documents.set('festivals/fest-a/competitions/cmp-2', { id: 'cmp-2', type: 'SOLO', maxEntriesPerTeam: 4 });
-    harness.documents.set('festivals/fest-a/competitions/cmp-3', { id: 'cmp-3', type: 'GROUP', maxEntriesPerTeam: 1 });
-    harness.documents.set('festivals/fest-a/settings/publicTheme', { festivalName: 'Fest A' });
-
-    // Other festival should never be touched
-    harness.documents.set('festivals/fest-b/competitions/cmp-b1', { id: 'cmp-b1', type: 'SOLO', maxEntriesPerTeam: 5 });
+    harness.getRows('competitions').push(
+      { id: 'cmp-1', type: 'SOLO', max_entries_per_team: 1 },
+      { id: 'cmp-2', type: 'SOLO', max_entries_per_team: 4 },
+      { id: 'cmp-3', type: 'GROUP', max_entries_per_team: 1 }
+    );
+    harness.getRows('settings').push({
+      key: 'publicTheme',
+      is_public: true,
+      value: { festivalName: 'Fest Primary' },
+    });
   });
 
-  it('applies per-team limit to all competitions in the target festival and saves festival default', async () => {
+  it('applies per-team limit to all competitions and saves default', async () => {
     const result = await CompetitionLimitService.applyBulkPerTeamLimit('tok', {
       maxEntriesPerTeam: 3,
       targetType: 'ALL',
@@ -122,12 +131,11 @@ describe('CompetitionLimitService.applyBulkPerTeamLimit', () => {
       targetType: 'ALL',
       defaultUpdated: true,
     });
-    expect(harness.documents.get('festivals/fest-a/competitions/cmp-1')?.maxEntriesPerTeam).toBe(3);
-    expect(harness.documents.get('festivals/fest-a/competitions/cmp-2')?.maxEntriesPerTeam).toBe(3);
-    expect(harness.documents.get('festivals/fest-a/competitions/cmp-3')?.maxEntriesPerTeam).toBe(3);
-    expect(harness.documents.get('festivals/fest-a/settings/publicTheme')?.defaultMaxEntriesPerTeam).toBe(3);
-    // Isolation verified
-    expect(harness.documents.get('festivals/fest-b/competitions/cmp-b1')?.maxEntriesPerTeam).toBe(5);
+    expect(harness.getRows('competitions').find((c) => c.id === 'cmp-1')?.max_entries_per_team).toBe(3);
+    expect(harness.getRows('competitions').find((c) => c.id === 'cmp-2')?.max_entries_per_team).toBe(3);
+    expect(harness.getRows('competitions').find((c) => c.id === 'cmp-3')?.max_entries_per_team).toBe(3);
+    const themeVal = harness.getRows('settings').find((s) => s.key === 'publicTheme')?.value as Record<string, unknown>;
+    expect(themeVal?.defaultMaxEntriesPerTeam).toBe(3);
   });
 
   it('supports SOLO-only or GROUP-only updates without touching other formats or festival default', async () => {
@@ -143,18 +151,19 @@ describe('CompetitionLimitService.applyBulkPerTeamLimit', () => {
       targetType: 'SOLO',
       defaultUpdated: false,
     });
-    expect(harness.documents.get('festivals/fest-a/competitions/cmp-1')?.maxEntriesPerTeam).toBe(2);
-    expect(harness.documents.get('festivals/fest-a/competitions/cmp-2')?.maxEntriesPerTeam).toBe(2);
-    expect(harness.documents.get('festivals/fest-a/competitions/cmp-3')?.maxEntriesPerTeam).toBe(1);
-    expect(harness.documents.get('festivals/fest-a/settings/publicTheme')?.defaultMaxEntriesPerTeam).toBeUndefined();
+    expect(harness.getRows('competitions').find((c) => c.id === 'cmp-1')?.max_entries_per_team).toBe(2);
+    expect(harness.getRows('competitions').find((c) => c.id === 'cmp-2')?.max_entries_per_team).toBe(2);
+    expect(harness.getRows('competitions').find((c) => c.id === 'cmp-3')?.max_entries_per_team).toBe(1);
+    const themeVal = harness.getRows('settings').find((s) => s.key === 'publicTheme')?.value as Record<string, unknown>;
+    expect(themeVal?.defaultMaxEntriesPerTeam).toBeUndefined();
   });
 
-  it('chunks large competition lists (>450) into multiple Firestore batches cleanly', async () => {
+  it('updates large competition lists cleanly', async () => {
     for (let i = 4; i <= 460; i += 1) {
-      harness.documents.set(`festivals/fest-a/competitions/cmp-${i}`, {
+      harness.getRows('competitions').push({
         id: `cmp-${i}`,
         type: 'SOLO',
-        maxEntriesPerTeam: 1,
+        max_entries_per_team: 1,
       });
     }
 
@@ -164,8 +173,8 @@ describe('CompetitionLimitService.applyBulkPerTeamLimit', () => {
     });
 
     expect(result.updatedCount).toBe(460);
-    expect(harness.getBatchCount()).toBe(2);
-    expect(harness.documents.get('festivals/fest-a/competitions/cmp-460')?.maxEntriesPerTeam).toBe(2);
+    expect(harness.getUpdateCount()).toBe(1);
+    expect(harness.getRows('competitions').find((c) => c.id === 'cmp-460')?.max_entries_per_team).toBe(2);
   });
 
   it('rejects invalid limit numbers or unknown target scopes', async () => {

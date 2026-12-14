@@ -37,9 +37,9 @@ interface PublicLayoutProps {
 
 function PublicNavLinks() {
   const pathname = usePathname();
-  const { theme, portalUrls, activeLocale, festivalScope } = useFest();
+  const { theme, portalUrls, activeLocale } = useFest();
   const t = PUBLIC_I18N[activeLocale];
-  const publicHomeHref = festivalScope.isLegacyRoot ? '/public' : portalUrls.publicHome;
+  const publicHomeHref = portalUrls.publicHome || '/public';
 
   const showGallery = isPublicPageVisible(theme, 'gallery');
   const showResultsPage = isPublicPageVisible(theme, 'results');
@@ -117,10 +117,10 @@ function PublicNavLinks() {
 
 function MobileBottomNav() {
   const pathname = usePathname();
-  const { theme, portalUrls, activeLocale, festivalScope } = useFest();
+  const { theme, portalUrls, activeLocale } = useFest();
   const t = PUBLIC_I18N[activeLocale];
   const [moreOpen, setMoreOpen] = useState(false);
-  const publicHomeHref = festivalScope.isLegacyRoot ? '/public' : portalUrls.publicHome;
+  const publicHomeHref = portalUrls.publicHome || '/public';
 
   const showGallery = isPublicPageVisible(theme, 'gallery');
   const showResultsPage = isPublicPageVisible(theme, 'results');
@@ -317,12 +317,11 @@ export const PublicLayout: React.FC<PublicLayoutProps> = ({
     portalUrls,
     activeLocale,
     isRtl,
-    festivalScope,
     festival,
   } = useFest();
-  const isDraftFestival = Boolean(!allowDraftAccess && !festivalScope.isLegacyRoot && festival?.status === 'DRAFT');
-  const isArchivedFestival = Boolean(!festivalScope.isLegacyRoot && festival?.status === 'ARCHIVED');
-  const publicHomeHref = festivalScope.isLegacyRoot ? '/public' : portalUrls.publicHome;
+  const isDraftFestival = Boolean(!allowDraftAccess && festival?.status === 'DRAFT');
+  const isArchivedFestival = Boolean(festival?.status === 'ARCHIVED');
+  const publicHomeHref = portalUrls.publicHome || '/public';
 
   const t = PUBLIC_I18N[activeLocale];
   const enabledLocales = useMemo(() => resolveEffectiveEnabledLocales(theme), [theme]);
@@ -511,7 +510,6 @@ export const PublicLayout: React.FC<PublicLayoutProps> = ({
               <div className="pt-2">
                 <SmartStaffLoginLink
                   href={portalUrls.login || '/login'}
-                  expectedFestivalSlug={festivalScope.isLegacyRoot ? undefined : festivalScope.slug}
                   className="inline-flex items-center justify-center rounded-xl px-5 py-2.5 text-xs font-bold uppercase tracking-wider transition-opacity hover:opacity-90"
                   style={{
                     backgroundColor: 'var(--fest-accent, #E6B450)',

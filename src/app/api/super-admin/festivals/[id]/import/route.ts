@@ -11,9 +11,6 @@ export const runtime = 'nodejs';
 
 const MAX_IMPORT_BYTES = 10 * 1024 * 1024; // 10 MB
 
-/**
- * GET: Downloads a ready-to-fill 4-sheet sample .xlsx template for Super Admin bulk import.
- */
 export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
@@ -38,16 +35,13 @@ export async function GET(
   }
 }
 
-/**
- * POST: Parses and previews (mode="preview") or commits (mode="commit") a 4-sheet .xlsx setup file.
- */
 export async function POST(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
     const { id } = await params;
-    const { superAdmin, scope } = await requireSuperAdminFestivalContext(req, id);
+    const { superAdmin } = await requireSuperAdminFestivalContext(req, id);
 
     const formData = await req.formData().catch(() => {
       throw new RouteHttpError(400, 'Validation Error: Upload a multipart/form-data request with an .xlsx file.');
@@ -72,14 +66,13 @@ export async function POST(
 
     if (mode === 'commit') {
       const result = await FestivalBulkImportService.commitWorkbookImport({
-        scope,
         buffer,
         actor: { uid: superAdmin.uid, email: superAdmin.email },
       });
       return NextResponse.json(result, { status: 200 });
     }
 
-    const preview = await FestivalBulkImportService.previewWorkbookImport(scope, buffer);
+    const preview = await FestivalBulkImportService.previewWorkbookImport(buffer);
     return NextResponse.json(preview, { status: 200 });
   } catch (err) {
     return mapSuperAdminRouteError(err, 'Failed to process setup workbook import.');

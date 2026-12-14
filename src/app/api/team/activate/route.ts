@@ -1,18 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { TeamService } from '@/services/teamService';
-import { resolveApiFestivalScope } from '@/lib/firebase/festivalApiScope';
 
-/**
- * Public Team Manager Account Activation Endpoint
- * Allows a newly appointed Team Manager to verify their WhatsApp invitation code,
- * securely set their password, and activate their portal account.
- */
 export async function POST(req: NextRequest) {
   try {
-    const scope = resolveApiFestivalScope(req);
     const body = await req.json().catch(() => ({}));
 
-    // Mode 1: Code Verification / Preview
     if (body.action === 'VERIFY') {
       const { code, email, teamId } = body;
       if (!code) {
@@ -21,11 +13,10 @@ export async function POST(req: NextRequest) {
           { status: 400 }
         );
       }
-      const verified = await TeamService.verifyInvitationCode(code, email, teamId, scope);
+      const verified = await TeamService.verifyInvitationCode(code, email, teamId);
       return NextResponse.json({ success: true, ...verified }, { status: 200 });
     }
 
-    // Mode 2: Code Redemption & Password Setting
     const { code, email, newPassword, teamId } = body;
 
     if (!code || !newPassword) {
@@ -47,7 +38,6 @@ export async function POST(req: NextRequest) {
       email,
       newPassword,
       teamId,
-      scope
     });
 
     return NextResponse.json(result, { status: 200 });

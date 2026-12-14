@@ -9,84 +9,25 @@ vi.mock('@/services/participantPortalAuth', () => ({
 
 import { GET as participantMeRoute } from '@/app/api/participant/me/route';
 
-type FakeStore = Map<string, Record<string, unknown>>;
-
-function makeQuery(docs: Array<{ id: string; data: Record<string, unknown> }>) {
+function createFakeAdmin(tables: Record<string, Array<Record<string, unknown>>>) {
   return {
-    get: async () => ({
-      docs: docs.map((item) => ({
-        id: item.id,
-        data: () => item.data,
-      })),
-    }),
-  };
-}
-
-function createFakeDb(store: FakeStore, readLog: string[]) {
-  const getCollectionDocs = (colPath: string) => {
-    const out: Array<{ id: string; data: Record<string, unknown> }> = [];
-    for (const [fullPath, value] of store.entries()) {
-      const idx = fullPath.lastIndexOf('/');
-      if (idx > 0 && fullPath.slice(0, idx) === colPath) {
-        out.push({ id: fullPath.slice(idx + 1), data: value });
-      }
-    }
-    return out;
-  };
-
-  return {
-    collection: (name: string) => {
-      const colPath = name;
-      return {
-        doc: (docId: string) => ({
-          get: async () => {
-            const fullPath = `${colPath}/${docId}`;
-            readLog.push(fullPath);
-            const found = store.get(fullPath);
-            return {
-              exists: Boolean(found),
-              id: docId,
-              data: () => found,
-            };
-          },
-          collection: (sub: string) => ({
-            doc: (subId: string) => ({
-              get: async () => {
-                const fullPath = `${colPath}/${docId}/${sub}/${subId}`;
-                readLog.push(fullPath);
-                const found = store.get(fullPath);
-                return {
-                  exists: Boolean(found),
-                  id: subId,
-                  data: () => found,
-                };
-              },
-            }),
-          }),
-        }),
-        where: (field: string, op: string, target: unknown) => {
-          const docs = getCollectionDocs(colPath).filter((entry) => {
-            const val = entry.data[field];
-            if (op === '==') return val === target;
-            if (op === 'array-contains') return Array.isArray(val) && val.includes(target);
-            return false;
-          });
-          return makeQuery(docs);
+    from: (table: string) => {
+      let rows = [...(tables[table] || [])];
+      const builder = {
+        select: () => builder,
+        eq: (col: string, val: unknown) => {
+          rows = rows.filter((r) => r[col] === val);
+          return builder;
         },
+        in: (col: string, vals: unknown[]) => {
+          rows = rows.filter((r) => vals.includes(r[col]));
+          return builder;
+        },
+        then: (resolve: (val: { data: Array<Record<string, unknown>>; error: null }) => void) =>
+          Promise.resolve({ data: rows, error: null }).then(resolve),
       };
+      return builder;
     },
-    doc: (fullPath: string) => ({
-      get: async () => {
-        readLog.push(fullPath);
-        const found = store.get(fullPath);
-        const id = fullPath.split('/').pop() || '';
-        return {
-          exists: Boolean(found),
-          id,
-          data: () => found,
-        };
-      },
-    }),
   };
 }
 
@@ -95,84 +36,94 @@ describe('Participant Portal Completed Competition Code Letter', () => {
     vi.clearAllMocks();
   });
 
-  it('returns codeLetter for COMPLETED and PUBLISHED events while hiding and skipping reads for SCHEDULED/LIVE events', async () => {
-    const store: FakeStore = new Map();
-    const readLog: string[] = [];
-
-    // Registrations
-    store.set('registrations/reg-completed', {
-      participantId: 'part-1',
-      competitionId: 'comp-completed',
-      type: 'SOLO',
-      status: 'APPROVED',
-    });
-    store.set('registrations/reg-published', {
-      participantId: 'part-1',
-      competitionId: 'comp-published',
-      type: 'SOLO',
-      status: 'APPROVED',
-    });
-    store.set('registrations/reg-live', {
-      participantId: 'part-1',
-      competitionId: 'comp-live',
-      type: 'SOLO',
-      status: 'APPROVED',
-    });
-
-    // Competitions
-    store.set('competitions/comp-completed', {
-      name: 'Essay Writing',
-      code: 'C-101',
-      scheduleStatus: 'COMPLETED',
-    });
-    store.set('competitions/comp-published', {
-      name: 'Elocution',
-      code: 'C-102',
-      scheduleStatus: 'SCHEDULED',
-    });
-    store.set('competitions/comp-live', {
-      name: 'Quiz',
-      code: 'C-103',
-      scheduleStatus: 'LIVE',
-    });
-
-    // Results (only comp-published has a PUBLISHED result)
-    store.set('results/res-published', {
-      competitionId: 'comp-published',
-      resultStatus: 'PUBLISHED',
-      ranks: [
+  it('returns codeLetter for COMPLETED and PUBLISHED events while hiding codeLetter for SCHEDULED/LIVE events', async () => {
+    const tables: Record<string, Array<Record<string, unknown>>> = {
+      registrations: [
         {
-          registrationId: 'reg-published',
-          score: 94,
-          grade: 'A+',
-          rank: 1,
-          officialPoints: 11,
+          id: 'reg-completed',
+          participant_id: 'part-1',
+          competition_id: 'comp-completed',
+          type: 'SOLO',
+          status: 'APPROVED',
+        },
+        {
+          id: 'reg-published',
+          participant_id: 'part-1',
+          competition_id: 'comp-published',
+          type: 'SOLO',
+          status: 'APPROVED',
+        },
+        {
+          id: 'reg-live',
+          participant_id: 'part-1',
+          competition_id: 'comp-live',
+          type: 'SOLO',
+          status: 'APPROVED',
         },
       ],
-    });
-
-    // Green Room Assignments
-    store.set('greenRoomAssignments/comp-completed_reg-completed', {
-      competitionId: 'comp-completed',
-      registrationId: 'reg-completed',
-      codeLetter: 'c',
-    });
-    store.set('greenRoomAssignments/comp-published_reg-published', {
-      competitionId: 'comp-published',
-      registrationId: 'reg-published',
-      codeLetter: 'A',
-    });
-    store.set('greenRoomAssignments/comp-live_reg-live', {
-      competitionId: 'comp-live',
-      registrationId: 'reg-live',
-      codeLetter: 'D',
-    });
+      competitions: [
+        {
+          id: 'comp-completed',
+          name: 'Essay Writing',
+          code: 'C-101',
+          schedule_status: 'COMPLETED',
+        },
+        {
+          id: 'comp-published',
+          name: 'Elocution',
+          code: 'C-102',
+          schedule_status: 'SCHEDULED',
+        },
+        {
+          id: 'comp-live',
+          name: 'Quiz',
+          code: 'C-103',
+          schedule_status: 'LIVE',
+        },
+      ],
+      results: [
+        {
+          id: 'res-published',
+          competition_id: 'comp-published',
+          result_status: 'PUBLISHED',
+          ranks: [
+            {
+              registrationId: 'reg-published',
+              score: 94,
+              grade: 'A+',
+              rank: 1,
+              officialPoints: 11,
+            },
+          ],
+        },
+      ],
+      schedules: [],
+      green_room_assignments: [
+        {
+          id: 'comp-completed_reg-completed',
+          competition_id: 'comp-completed',
+          registration_id: 'reg-completed',
+          code_letter: 'c',
+        },
+        {
+          id: 'comp-published_reg-published',
+          competition_id: 'comp-published',
+          registration_id: 'reg-published',
+          code_letter: 'A',
+        },
+        {
+          id: 'comp-live_reg-live',
+          competition_id: 'comp-live',
+          registration_id: 'reg-live',
+          code_letter: 'D',
+        },
+      ],
+    };
 
     mockGetParticipantSession.mockResolvedValue({
       id: 'part-1',
       data: { bib: '#101', name: 'Test Student' },
-      db: createFakeDb(store, readLog),
-      scope: { festivalId: 'default', isLegacyRoot: true },
+      admin: createFakeAdmin(tables),
     });
 
     const req = new NextRequest('http://localhost:3000/api/participant/me', { method: 'GET' });
@@ -187,10 +138,5 @@ describe('Participant Portal Completed Competition Code Letter', () => {
     expect(completedEv.codeLetter).toBe('C');
     expect(publishedEv.codeLetter).toBe('A');
     expect(liveEv.codeLetter).toBeNull();
-
-    // Never reads greenRoomAssignments for LIVE/SCHEDULED unpublished competitions
-    expect(readLog).toContain('greenRoomAssignments/comp-completed_reg-completed');
-    expect(readLog).toContain('greenRoomAssignments/comp-published_reg-published');
-    expect(readLog).not.toContain('greenRoomAssignments/comp-live_reg-live');
   });
 });

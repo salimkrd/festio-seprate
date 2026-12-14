@@ -1,26 +1,26 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getAdminDb, syncWorkloadIdentityToken } from '@/lib/firebase/admin';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { AuthService } from '@/services/authService';
 
 export async function GET() {
   try {
-    await syncWorkloadIdentityToken().catch(() => {});
-    const db = getAdminDb();
-    if (!db) {
+    const admin = getSupabaseAdmin();
+    if (!admin) {
       return NextResponse.json({ error: 'Database unavailable.' }, { status: 503 });
     }
 
-    const existing = await db.collection('users').where('role', '==', 'SUPER_ADMIN').limit(1).get();
-    const lockDoc = await db.collection('settings').doc('superAdminLock').get();
-    const initialized = !existing.empty || (lockDoc.exists && lockDoc.data()?.status === 'COMMITTED');
+    const [{ data: existing }, { data: lockRow }] = await Promise.all([
+      admin.from('users').select('id').eq('role', 'SUPER_ADMIN').limit(1),
+      admin.from('settings').select('value').eq('key', 'superAdminLock').maybeSingle(),
+    ]);
+
+    const lockVal = (lockRow?.value || {}) as Record<string, unknown>;
+    const initialized =
+      Boolean(existing && existing.length > 0) || lockVal.status === 'COMMITTED';
 
     const isProduction = process.env.NODE_ENV === 'production' || process.env.VERCEL === '1';
-    const isEmulator = !isProduction && Boolean(
-      process.env.FIRESTORE_EMULATOR_HOST ||
-      process.env.FIREBASE_AUTH_EMULATOR_HOST ||
-      process.env.NEXT_PUBLIC_USE_FIREBASE_EMULATOR === 'true'
-    );
-    const requiresSecret = !isEmulator || Boolean(process.env.SUPER_ADMIN_BOOTSTRAP_SECRET?.trim());
+    const requiresSecret =
+      isProduction || Boolean(process.env.SUPER_ADMIN_BOOTSTRAP_SECRET?.trim());
 
     return NextResponse.json({ initialized, requiresSecret });
   } catch (err) {
@@ -33,7 +33,6 @@ export async function GET() {
 
 export async function POST(req: NextRequest) {
   try {
-    await syncWorkloadIdentityToken().catch(() => {});
     const body = await req.json().catch(() => ({}));
     const result = await AuthService.bootstrapSuperAdmin({
       email: String(body?.email || ''),
@@ -45,13 +44,14 @@ export async function POST(req: NextRequest) {
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Super Admin setup failed.';
     const lower = message.toLowerCase();
-    const status = lower.includes('unauthorized') || lower.includes('security lock')
-      ? 403
-      : lower.includes('conflict')
-        ? 409
-        : lower.includes('unavailable') || lower.includes('configuration')
-          ? 503
-          : 400;
+    const status =
+      lower.includes('unauthorized') || lower.includes('security lock')
+        ? 403
+        : lower.includes('conflict')
+          ? 409
+          : lower.includes('unavailable') || lower.includes('configuration')
+            ? 503
+            : 400;
     return NextResponse.json({ error: message }, { status });
   }
 }

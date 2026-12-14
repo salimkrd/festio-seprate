@@ -28,17 +28,9 @@ export async function GET(req: NextRequest) {
   }
 }
 
-export async function POST(req: NextRequest) {
-  try {
-    const idToken = extractBearerToken(req);
-    if (!idToken) {
-      return NextResponse.json({ error: 'Unauthorized: Missing authentication token.' }, { status: 401 });
-    }
-    const body = await req.json();
-    const result = await FestivalService.createFestival(idToken, body);
-    return NextResponse.json({ success: true, ...result }, { status: 201 });
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'Could not create festival.';
-    return NextResponse.json({ error: message }, { status: mapErrorStatus(message) });
-  }
+export async function POST() {
+  return NextResponse.json(
+    { error: 'Multi-festival creation is disabled in Single-Festival Edition.' },
+    { status: 400 }
+  );
 }

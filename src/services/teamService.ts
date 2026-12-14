@@ -1,28 +1,26 @@
 /**
  * Server-Side Dynamic Team Management & Secure Manual WhatsApp Onboarding Service
- * Single-Fest Architecture: "Sahithyolsav 2025" / Inspirath Fest Management
- * 
- * Enforces:
- * 1. Dynamic team creation without hardcoded team rosters or fixed team counts.
- * 2. Automatic provisioning of exactly one Team Manager Auth account per team.
- * 3. Secure manual WhatsApp invitation generation (cryptographic SHA-256 hash stored, plaintext code never persisted).
- * 4. Zero exposure of raw invitation codes, passwords, or Firebase action codes in public Firestore or wa.me URLs.
- * 5. Strict lifecycle: PENDING -> READY_TO_SEND -> MANUALLY_SENT -> ACTIVATED (with EXPIRED & REVOKED handling).
- * 6. Public teams collection contains ONLY safe public metadata (/teams/{teamId}).
- * 7. Private Admin-only subcollection (/teams/{teamId}/private/managerInfo) for manager identity and onboarding state.
- * 8. Stale-session lockout, token revocation, and account demotion upon manager replacement.
- * 9. Comprehensive audit logging for all administrative actions without logging secrets.
+ * Powered by Supabase Auth + Postgres (`teams`, `team_private`, `users`, `audit_logs`).
  */
 
 import { randomUUID } from 'crypto';
 import * as crypto from 'crypto';
-import { getAdminAuth, getAdminDb } from '@/lib/firebase/admin';
-import { getAdminFestivalCollection, getAdminFestivalDoc } from '@/lib/firebase/festivalApiScope';
-import { resolveFestivalScope, type FestivalScopeTarget } from '@/lib/firebase/festivalScope';
-import { FirestoreTeam, FirestoreTeamPrivate, CombinedTeam, FirestoreUser, InvitationStatus } from '@/types/firestore';
-import { AuthService, type VerifiedUserContext } from './authService';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
+import { findAuthUserByEmail } from '@/lib/supabase/authHelpers';
+import { writeAuditLog } from '@/lib/supabase/audit';
+import {
+  FirestoreTeam,
+  FirestoreTeamPrivate,
+  CombinedTeam,
+  InvitationStatus,
+  ProvisioningStatus,
+} from '@/types/firestore';
+import { AuthService } from './authService';
 import { InvitationService } from './invitationService';
-import { resolveFestivalLoginUrl } from '@/lib/authRoutes';
+import type { Database } from '@/types/supabase';
+
+type TeamRow = Database['public']['Tables']['teams']['Row'];
+type TeamPrivateRow = Database['public']['Tables']['team_private']['Row'];
 
 export interface CreateTeamParams {
   name: string;
@@ -31,17 +29,17 @@ export interface CreateTeamParams {
   zone?: string;
   managerEmail?: string;
   managerName?: string;
-  managerPhone?: string; // WhatsApp Number
+  managerPhone?: string;
   appUrl?: string;
-  scope?: FestivalScopeTarget;
+  scope?: unknown;
 }
 
 export interface ReplaceManagerParams {
   newManagerEmail: string;
   newManagerName?: string;
-  newManagerPhone?: string; // WhatsApp Number
+  newManagerPhone?: string;
   appUrl?: string;
-  scope?: FestivalScopeTarget;
+  scope?: unknown;
 }
 
 export interface CreateTeamResult {
@@ -66,10 +64,50 @@ export interface GenerateInvitationResponse {
   managerPhone: string;
 }
 
+function mapTeamRow(row: TeamRow): FirestoreTeam {
+  return {
+    id: row.id,
+    name: row.name,
+    code: row.code,
+    color: row.color,
+    zone: row.zone,
+    status: row.status as FirestoreTeam['status'],
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapPrivateRow(row: TeamPrivateRow): FirestoreTeamPrivate {
+  return {
+    teamId: row.team_id,
+    managerUid: row.manager_uid || undefined,
+    managerName: row.manager_name || undefined,
+    managerEmail: row.manager_email || undefined,
+    managerPhone: row.manager_phone || undefined,
+    portalAccess: row.portal_access,
+    provisioningStatus: row.provisioning_status as ProvisioningStatus,
+    invitationStatus: row.invitation_status as InvitationStatus,
+    invitationTokenHash: row.invitation_token_hash || undefined,
+    invitationExpiresAt: row.invitation_expires_at || undefined,
+    invitationCreatedAt: row.invitation_created_at || undefined,
+    invitationSentAt: row.invitation_sent_at || undefined,
+    invitationRedeemedAt: row.invitation_redeemed_at || undefined,
+    invitationRevokedAt: row.invitation_revoked_at || undefined,
+    invitationRedeemed: row.invitation_redeemed,
+    activationInProgress: row.activation_in_progress,
+    activationAttemptAt: row.activation_attempt_at || undefined,
+    failedActivationAttempts: row.failed_activation_attempts,
+    lockedUntil: row.locked_until,
+    lastActivationError: row.last_activation_error || undefined,
+    invitationProvider: row.invitation_provider || undefined,
+    invitationMessageId: row.invitation_message_id || undefined,
+    lastDeliveryError: row.last_delivery_error || undefined,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
 export class TeamService {
-  /**
-   * Helper to generate a clean, URL-safe 3-letter code from a team name if not provided.
-   */
   static generateTeamCode(name: string): string {
     const words = name.trim().split(/\s+/).filter(Boolean);
     if (words.length >= 3) {
@@ -82,9 +120,6 @@ export class TeamService {
     return (clean + 'TM').slice(0, 3);
   }
 
-  /**
-   * Generates a unique, URL-safe team ID.
-   */
   static generateTeamId(name: string): string {
     let slug = name
       .toLowerCase()
@@ -100,68 +135,14 @@ export class TeamService {
     return `team-${slug || 'contingent'}-${shortId}`;
   }
 
-  /**
-   * Creates a new team and automatically provisions its assigned Team Manager account.
-   * Can ONLY be executed by a verified ADMIN.
-   * 
-   * Strict Security Invariants:
-   * - Public teams collection stores ONLY safe public metadata (id, name, code, color, zone, status).
-   * - Private manager metadata and onboarding state are stored in /teams/{teamId}/private/managerInfo.
-   * - Manager is kept in PENDING activation status.
-   * - Temporary random passwords are never exposed, stored, or logged.
-   * - A one-time WhatsApp invitation code is generated, hashed with SHA-256 (only hash stored).
-   * - Plaintext invitation code and formatted WhatsApp message are returned once to the Admin.
-   */
-  private static resolveOperatorScope(
-    operator?: Pick<VerifiedUserContext, 'festivalId' | 'festivalSlug'> | null,
-    scopeOverride?: FestivalScopeTarget
-  ): FestivalScopeTarget {
-    if (scopeOverride) return scopeOverride;
-    if (operator?.festivalId) {
-      return resolveFestivalScope({
-        id: operator.festivalId,
-        slug: operator.festivalSlug,
-        isLegacyRoot: false
-      });
-    }
-    return resolveFestivalScope(null);
-  }
-
-  private static async resolveScopedAppUrl(
-    db: FirebaseFirestore.Firestore,
-    baseAppUrl: string | undefined,
-    scope: FestivalScopeTarget
-  ): Promise<{ appUrl: string | undefined; slug?: string }> {
-    if (scope.isLegacyRoot) {
-      return { appUrl: baseAppUrl, slug: scope.slug };
-    }
-    let slug = scope.slug;
-    if (!slug) {
-      const festDoc = await db.collection('festivals').doc(scope.festivalId).get();
-      slug = festDoc.exists ? String(festDoc.data()?.slug || '') : undefined;
-    }
-    if (!slug || !baseAppUrl) {
-      return { appUrl: baseAppUrl, slug };
-    }
-    return {
-      appUrl: `${baseAppUrl.trim().replace(/\/+$/, '')}/${encodeURIComponent(slug)}`,
-      slug
-    };
-  }
-
   static async createTeamWithManager(
     adminIdToken: string,
     params: CreateTeamParams
   ): Promise<CreateTeamResult> {
-    // 1. Authorize: Caller MUST possess verified ADMIN or SUPER_ADMIN role
     const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = this.resolveOperatorScope(adminUser, params.scope);
-
-    const auth = getAdminAuth();
-    const db = getAdminDb();
-
-    if (!auth || !db) {
-      throw new Error('Service Unavailable: Firebase Admin SDK not initialized.');
+    const admin = getSupabaseAdmin();
+    if (!admin) {
+      throw new Error('Service Unavailable: Supabase Admin client not initialized.');
     }
 
     if (!params.name || params.name.trim() === '') {
@@ -173,17 +154,18 @@ export class TeamService {
     const teamId = this.generateTeamId(teamName);
     const now = new Date().toISOString();
 
-    // 2. Validate Duplicate Team Name
-    const teamsCol = getAdminFestivalCollection(db, scope, 'teams');
-    const existingNameSnap = await teamsCol.where('name', '==', teamName).limit(1).get();
-    if (!existingNameSnap.empty) {
+    const { data: dupName } = await admin
+      .from('teams')
+      .select('id')
+      .eq('name', teamName)
+      .limit(1);
+    if (dupName && dupName.length > 0) {
       throw new Error(`Validation Error: A team named "${teamName}" already exists.`);
     }
 
     const rawEmail = params.managerEmail?.trim()?.toLowerCase();
     const rawPhone = params.managerPhone?.trim() || '';
 
-    // 3. If Manager Email is NOT provided, create team in AWAITING_MANAGER status
     if (!rawEmail) {
       const publicTeam: FirestoreTeam = {
         id: teamId,
@@ -193,9 +175,8 @@ export class TeamService {
         zone: params.zone?.trim() || 'Campus Center',
         status: 'ACTIVE',
         createdAt: now,
-        updatedAt: now
+        updatedAt: now,
       };
-
       const privateManager: FirestoreTeamPrivate = {
         teamId,
         managerName: params.managerName?.trim() || '',
@@ -205,159 +186,148 @@ export class TeamService {
         provisioningStatus: 'AWAITING_MANAGER',
         invitationStatus: 'PENDING',
         createdAt: now,
-        updatedAt: now
+        updatedAt: now,
       };
 
-      const teamDocRef = getAdminFestivalDoc(db, scope, 'teams', teamId);
-      await teamDocRef.set(publicTeam);
-      await teamDocRef.collection('private').doc('managerInfo').set(privateManager);
+      const { error: teamErr } = await admin.from('teams').insert({
+        id: publicTeam.id,
+        name: publicTeam.name,
+        code: publicTeam.code,
+        color: publicTeam.color,
+        zone: publicTeam.zone,
+        status: publicTeam.status,
+        created_at: now,
+        updated_at: now,
+      });
+      if (teamErr) {
+        throw new Error(`Database Error: Unable to create team (${teamErr.message}).`);
+      }
 
-      await getAdminFestivalCollection(db, scope, 'auditLogs').add({
-        action: 'TEAM_CREATED_WITHOUT_MANAGER',
-        teamId,
-        teamName,
-        performedBy: adminUser.email,
-        performedByUid: adminUser.uid,
-        timestamp: now
+      await admin.from('team_private').insert({
+        team_id: teamId,
+        manager_name: privateManager.managerName || '',
+        manager_email: '',
+        manager_phone: rawPhone,
+        portal_access: false,
+        provisioning_status: 'AWAITING_MANAGER',
+        invitation_status: 'PENDING',
+        created_at: now,
+        updated_at: now,
       });
 
-      return {
-        team: {
-          ...publicTeam,
-          ...privateManager
-        }
-      };
+      await writeAuditLog(admin, {
+        action: 'TEAM_CREATED_WITHOUT_MANAGER',
+        actorId: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorRole: adminUser.role,
+        targetCollection: 'teams',
+        targetDocId: teamId,
+        details: { teamId, teamName },
+        timestamp: now,
+      });
+
+      return { team: { ...publicTeam, ...privateManager } };
     }
 
-    // 4. Validate Manager Email uniqueness across all existing teams
-    // RULE: ONE TEAM = ONE ACTIVE TEAM MANAGER LOGIN
-    const duplicateUserSnap = await db
-      .collection('users')
-      .where('email', '==', rawEmail)
-      .limit(1)
-      .get();
+    // Validate manager email uniqueness
+    const { data: dupUsers } = await admin
+      .from('users')
+      .select('id, role, team_id')
+      .ilike('email', rawEmail)
+      .limit(1);
 
-    if (!duplicateUserSnap.empty) {
-      const existingUser = duplicateUserSnap.docs[0].data() as FirestoreUser;
-      if (existingUser.role === 'ADMIN') {
+    if (dupUsers && dupUsers.length > 0) {
+      const existingUser = dupUsers[0];
+      if (existingUser.role === 'ADMIN' || existingUser.role === 'SUPER_ADMIN') {
         throw new Error(
           `Security Violation: User "${rawEmail}" is an Administrator and cannot be assigned as a Team Manager.`
         );
       }
-      if (existingUser.role === 'TEAM_MANAGER' && existingUser.teamId && existingUser.teamId !== teamId) {
+      if (existingUser.role === 'TEAM_MANAGER' && existingUser.team_id && existingUser.team_id !== teamId) {
         throw new Error(
-          `Validation Error: Manager email "${rawEmail}" is already assigned to team "${existingUser.teamId}". A manager can only be assigned to one team.`
+          `Validation Error: Manager email "${rawEmail}" is already assigned to team "${existingUser.team_id}". A manager can only be assigned to one team.`
         );
       }
     }
 
-    // Double check private managerInfo records to guarantee strict uniqueness
-    const dupPrivateSnap = await db
-      .collectionGroup('private')
-      .where('managerEmail', '==', rawEmail)
-      .limit(1)
-      .get()
-      .catch(() => ({ empty: true, docs: [] as Array<FirebaseFirestore.QueryDocumentSnapshot<FirebaseFirestore.DocumentData>> }));
+    const { data: dupPriv } = await admin
+      .from('team_private')
+      .select('team_id')
+      .ilike('manager_email', rawEmail)
+      .limit(1);
 
-    if (!dupPrivateSnap.empty && dupPrivateSnap.docs[0].data().teamId !== teamId) {
-      const existingPrivate = dupPrivateSnap.docs[0].data() as FirestoreTeamPrivate;
+    if (dupPriv && dupPriv.length > 0 && dupPriv[0].team_id !== teamId) {
       throw new Error(
-        `Validation Error: Manager email "${rawEmail}" is already assigned to team "${existingPrivate.teamId}". A manager can only be assigned to one team.`
+        `Validation Error: Manager email "${rawEmail}" is already assigned to team "${dupPriv[0].team_id}". A manager can only be assigned to one team.`
       );
     }
 
-    // 5. Provision Firebase Authentication Identity
     let managerUid = '';
     let isNewlyCreatedAuth = false;
 
     try {
-      try {
-        const existingAuth = await auth.getUserByEmail(rawEmail);
-        managerUid = existingAuth.uid;
-
-        // Prevent hijacking or demoting an Administrator
-        if (existingAuth.customClaims?.role === 'ADMIN' || existingAuth.customClaims?.role === 'SUPER_ADMIN') {
+      const existingAuth = await findAuthUserByEmail(admin, rawEmail);
+      if (existingAuth) {
+        managerUid = existingAuth.id;
+        const appRole = (existingAuth.app_metadata as Record<string, unknown> | undefined)?.role;
+        if (appRole === 'ADMIN' || appRole === 'SUPER_ADMIN') {
           throw new Error(
             `Security Violation: User "${rawEmail}" is an Administrator and cannot be assigned as a Team Manager.`
           );
         }
-
-        // Prevent assigning a user who is already managing another active team
-        const existingUserDoc = await db.collection('users').doc(managerUid).get();
-        if (existingUserDoc.exists) {
-          const userData = existingUserDoc.data() as FirestoreUser;
-          if (userData.role === 'TEAM_MANAGER' && userData.teamId && userData.teamId !== teamId) {
-            throw new Error(
-              `Validation Error: User "${rawEmail}" is already assigned to another team in Firestore.`
-            );
-          }
+        const { data: existingUserRow } = await admin
+          .from('users')
+          .select('role, team_id')
+          .eq('id', managerUid)
+          .maybeSingle();
+        if (
+          existingUserRow?.role === 'TEAM_MANAGER' &&
+          existingUserRow.team_id &&
+          existingUserRow.team_id !== teamId
+        ) {
+          throw new Error(
+            `Validation Error: User "${rawEmail}" is already assigned to another team.`
+          );
         }
-      } catch (checkErr: unknown) {
-        const code = typeof checkErr === 'object' && checkErr !== null && 'code' in checkErr ? (checkErr as { code: unknown }).code : '';
-        if (code === 'auth/user-not-found') {
-          // Cryptographically unguessable temporary password (NEVER exposed, stored, or logged)
-          const randomSecret = crypto.randomBytes(24).toString('base64url');
-          const newAuth = await auth.createUser({
-            email: rawEmail,
-            password: randomSecret,
-            displayName: params.managerName?.trim() || `${teamName} Manager`,
-            disabled: false
-          });
-          managerUid = newAuth.uid;
-          isNewlyCreatedAuth = true;
-        } else {
-          throw checkErr;
+        await admin.auth.admin.updateUserById(managerUid, {
+          app_metadata: { role: 'TEAM_MANAGER', teamId },
+        });
+      } else {
+        const randomSecret = crypto.randomBytes(24).toString('base64url');
+        const { data: created, error: createErr } = await admin.auth.admin.createUser({
+          email: rawEmail,
+          password: randomSecret,
+          email_confirm: true,
+          user_metadata: { display_name: params.managerName?.trim() || `${teamName} Manager` },
+          app_metadata: { role: 'TEAM_MANAGER', teamId },
+        });
+        if (createErr || !created.user) {
+          throw new Error(createErr?.message || 'Unable to provision manager auth identity.');
         }
+        managerUid = created.user.id;
+        isNewlyCreatedAuth = true;
       }
 
-      const { appUrl: scopedAppUrl, slug: resolvedSlug } = await this.resolveScopedAppUrl(
-        db,
-        params.appUrl,
-        scope
-      );
-
-      // 6. Assign Custom Claims: Strictly bind role to TEAM_MANAGER and teamId (plus festival scope)
-      const managerClaims: Record<string, string> = {
-        role: 'TEAM_MANAGER',
-        teamId: teamId
-      };
-      if (!scope.isLegacyRoot) {
-        managerClaims.festivalId = scope.festivalId;
-        if (resolvedSlug) managerClaims.festivalSlug = resolvedSlug;
-      }
-      await auth.setCustomUserClaims(managerUid, managerClaims);
-
-      // 7. Write authoritative Firestore users/{uid} document with status: 'PENDING'
-      // PENDING managers are strictly prohibited by Firestore rules from accessing team data
-      const userDoc: FirestoreUser = {
+      await admin.from('users').upsert({
         id: managerUid,
         email: rawEmail,
-        displayName: params.managerName?.trim() || `${teamName} Manager`,
+        display_name: params.managerName?.trim() || `${teamName} Manager`,
         role: 'TEAM_MANAGER',
-        teamId: teamId,
-        ...(!scope.isLegacyRoot
-          ? {
-              festivalId: scope.festivalId,
-              ...(resolvedSlug ? { festivalSlug: resolvedSlug } : {})
-            }
-          : {}),
+        team_id: teamId,
         status: 'PENDING',
         disabled: false,
-        createdAt: now,
-        updatedAt: now
-      };
-      await db.collection('users').doc(managerUid).set(userDoc);
+        created_at: now,
+        updated_at: now,
+      });
 
-      // 8. Generate One-Time Manual WhatsApp Invitation Package
       const invitationPackage = InvitationService.createInvitationPackage({
         teamName,
         managerEmail: rawEmail,
         managerPhone: rawPhone,
-        appUrl: scopedAppUrl,
-        teamId
+        appUrl: params.appUrl,
+        teamId,
       });
 
-      // 9. Write Public Firestore teams/{teamId} document (SAFE PUBLIC METADATA ONLY)
       const publicTeam: FirestoreTeam = {
         id: teamId,
         name: teamName,
@@ -366,13 +336,23 @@ export class TeamService {
         zone: params.zone?.trim() || 'Campus Center',
         status: 'ACTIVE',
         createdAt: now,
-        updatedAt: now
+        updatedAt: now,
       };
-      const scopedTeamRef = getAdminFestivalDoc(db, scope, 'teams', teamId);
-      await scopedTeamRef.set(publicTeam);
 
-      // 10. Write Private Admin-Only Firestore document (/teams/{teamId}/private/managerInfo)
-      // RAW INVITATION CODE IS NEVER STORED IN FIRESTORE — ONLY SHA-256 HASH
+      const { error: teamInsErr } = await admin.from('teams').insert({
+        id: publicTeam.id,
+        name: publicTeam.name,
+        code: publicTeam.code,
+        color: publicTeam.color,
+        zone: publicTeam.zone,
+        status: publicTeam.status,
+        created_at: now,
+        updated_at: now,
+      });
+      if (teamInsErr) {
+        throw new Error(`Unable to insert team: ${teamInsErr.message}`);
+      }
+
       const privateManager: FirestoreTeamPrivate = {
         teamId,
         managerUid,
@@ -387,118 +367,118 @@ export class TeamService {
         invitationCreatedAt: now,
         invitationRedeemed: false,
         createdAt: now,
-        updatedAt: now
+        updatedAt: now,
       };
-      await scopedTeamRef.collection('private').doc('managerInfo').set(privateManager);
 
-      // 11. Write Audit Log (NEVER logs raw invitation code)
-      await getAdminFestivalCollection(db, scope, 'auditLogs').add({
-        action: 'TEAM_MANAGER_PROVISIONED',
-        teamId,
-        teamName,
-        managerUid,
-        managerEmail: rawEmail,
-        invitationStatus: 'READY_TO_SEND',
-        performedBy: adminUser.email,
-        performedByUid: adminUser.uid,
-        timestamp: now
+      await admin.from('team_private').insert({
+        team_id: teamId,
+        manager_uid: managerUid,
+        manager_name: privateManager.managerName,
+        manager_email: rawEmail,
+        manager_phone: rawPhone,
+        portal_access: false,
+        provisioning_status: 'PROVISIONED',
+        invitation_status: 'READY_TO_SEND',
+        invitation_token_hash: invitationPackage.tokenHash,
+        invitation_expires_at: invitationPackage.expiresAt,
+        invitation_created_at: now,
+        invitation_redeemed: false,
+        created_at: now,
+        updated_at: now,
       });
 
-      const combinedTeam: CombinedTeam = {
-        ...publicTeam,
-        ...privateManager
-      };
+      await writeAuditLog(admin, {
+        action: 'TEAM_MANAGER_PROVISIONED',
+        actorId: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorRole: adminUser.role,
+        targetCollection: 'teams',
+        targetDocId: teamId,
+        details: {
+          teamId,
+          teamName,
+          managerUid,
+          managerEmail: rawEmail,
+          invitationStatus: 'READY_TO_SEND',
+        },
+        timestamp: now,
+      });
 
       return {
-        team: combinedTeam,
+        team: { ...publicTeam, ...privateManager },
         managerUid,
         invitation: {
-          code: invitationPackage.code, // Returned once to the Admin
+          code: invitationPackage.code,
           message: invitationPackage.message,
           whatsappUrl: invitationPackage.whatsappUrl,
-          expiresAt: invitationPackage.expiresAt
-        }
+          expiresAt: invitationPackage.expiresAt,
+        },
       };
     } catch (err) {
-      // Partial failure rollback: remove newly provisioned Auth identity if Firestore write failed
       if (isNewlyCreatedAuth && managerUid) {
-        try {
-          await auth.deleteUser(managerUid);
-          await db.collection('users').doc(managerUid).delete().catch(() => {});
-        } catch (cleanupErr) {
-          console.error(`[TeamService] Failed to rollback orphaned auth user ${managerUid}:`, cleanupErr);
-        }
+        await admin.auth.admin.deleteUser(managerUid).catch(() => {});
+        await admin.from('users').delete().eq('id', managerUid).then(() => undefined, () => undefined);
       }
       throw err;
     }
   }
 
-  /**
-   * Generates or regenerates a fresh, one-time manual WhatsApp invitation code for a team.
-   * Can ONLY be called by a verified Admin.
-   * Invalidates any previously active invitation token hash.
-   */
   static async generateInvitation(
     adminIdToken: string,
     teamId: string,
     appUrl?: string,
-    scopeOverride?: FestivalScopeTarget
+    _scopeOverride?: unknown
   ): Promise<GenerateInvitationResponse> {
     const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = this.resolveOperatorScope(adminUser, scopeOverride);
+    const admin = getSupabaseAdmin();
+    if (!admin) throw new Error('Service Unavailable: Supabase Admin client not initialized.');
 
-    const db = getAdminDb();
-    if (!db) {
-      throw new Error('Service Unavailable: Firebase Admin SDK not initialized.');
+    const [{ data: teamRow }, { data: privRow }] = await Promise.all([
+      admin.from('teams').select('*').eq('id', teamId).maybeSingle(),
+      admin.from('team_private').select('*').eq('team_id', teamId).maybeSingle(),
+    ]);
+
+    if (!teamRow) throw new Error(`Validation Error: Team "${teamId}" does not exist.`);
+    if (!privRow) throw new Error(`Validation Error: Team "${teamRow.name}" has no manager record configured.`);
+    if (!privRow.manager_email) {
+      throw new Error(`Validation Error: Team "${teamRow.name}" has no manager email configured.`);
     }
 
-    const teamRef = getAdminFestivalDoc(db, scope, 'teams', teamId);
-    const snap = await teamRef.get();
-    if (!snap.exists) {
-      throw new Error(`Validation Error: Team "${teamId}" does not exist.`);
-    }
-
-    const publicTeam = snap.data() as FirestoreTeam;
-    const privateRef = teamRef.collection('private').doc('managerInfo');
-    const privateSnap = await privateRef.get();
-
-    if (!privateSnap.exists) {
-      throw new Error(`Validation Error: Team "${publicTeam.name}" has no manager record configured.`);
-    }
-
-    const privateData = privateSnap.data() as FirestoreTeamPrivate;
-    if (!privateData.managerEmail) {
-      throw new Error(`Validation Error: Team "${publicTeam.name}" has no manager email configured.`);
-    }
-
-    const { appUrl: scopedAppUrl } = await this.resolveScopedAppUrl(db, appUrl, scope);
     const now = new Date().toISOString();
     const invitationPackage = InvitationService.createInvitationPackage({
-      teamName: publicTeam.name,
-      managerEmail: privateData.managerEmail,
-      managerPhone: privateData.managerPhone || '',
-      appUrl: scopedAppUrl,
-      teamId
-    });
-
-    await privateRef.update({
-      invitationStatus: 'READY_TO_SEND',
-      invitationTokenHash: invitationPackage.tokenHash,
-      invitationExpiresAt: invitationPackage.expiresAt,
-      invitationCreatedAt: now,
-      invitationRedeemed: false,
-      updatedAt: now
-    });
-
-    await getAdminFestivalCollection(db, scope, 'auditLogs').add({
-      action: 'TEAM_MANAGER_INVITATION_GENERATED',
+      teamName: teamRow.name,
+      managerEmail: privRow.manager_email,
+      managerPhone: privRow.manager_phone || '',
+      appUrl,
       teamId,
-      teamName: publicTeam.name,
-      managerEmail: privateData.managerEmail,
-      invitationStatus: 'READY_TO_SEND',
-      performedBy: adminUser.email,
-      performedByUid: adminUser.uid,
-      timestamp: now
+    });
+
+    await admin
+      .from('team_private')
+      .update({
+        invitation_status: 'READY_TO_SEND',
+        invitation_token_hash: invitationPackage.tokenHash,
+        invitation_expires_at: invitationPackage.expiresAt,
+        invitation_created_at: now,
+        invitation_redeemed: false,
+        updated_at: now,
+      })
+      .eq('team_id', teamId);
+
+    await writeAuditLog(admin, {
+      action: 'TEAM_MANAGER_INVITATION_GENERATED',
+      actorId: adminUser.uid,
+      actorEmail: adminUser.email,
+      actorRole: adminUser.role,
+      targetCollection: 'teams',
+      targetDocId: teamId,
+      details: {
+        teamId,
+        teamName: teamRow.name,
+        managerEmail: privRow.manager_email,
+        invitationStatus: 'READY_TO_SEND',
+      },
+      timestamp: now,
     });
 
     return {
@@ -507,139 +487,108 @@ export class TeamService {
       message: invitationPackage.message,
       whatsappUrl: invitationPackage.whatsappUrl,
       expiresAt: invitationPackage.expiresAt,
-      teamName: publicTeam.name,
-      managerEmail: privateData.managerEmail,
-      managerPhone: privateData.managerPhone || ''
+      teamName: teamRow.name,
+      managerEmail: privRow.manager_email,
+      managerPhone: privRow.manager_phone || '',
     };
   }
 
-  /**
-   * Confirms manual dispatch of the WhatsApp invitation by the Chief Administrator.
-   * Transitions status from READY_TO_SEND to MANUALLY_SENT.
-   * Does NOT represent automated delivery confirmation.
-   */
   static async markInvitationSent(
     adminIdToken: string,
     teamId: string,
-    scopeOverride?: FestivalScopeTarget
+    _scopeOverride?: unknown
   ): Promise<{ success: boolean; invitationStatus: InvitationStatus }> {
     const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = this.resolveOperatorScope(adminUser, scopeOverride);
+    const admin = getSupabaseAdmin();
+    if (!admin) throw new Error('Service Unavailable: Supabase Admin client not initialized.');
 
-    const db = getAdminDb();
-    if (!db) {
-      throw new Error('Service Unavailable: Firebase Admin SDK not initialized.');
-    }
+    const [{ data: teamRow }, { data: privRow }] = await Promise.all([
+      admin.from('teams').select('id, name').eq('id', teamId).maybeSingle(),
+      admin.from('team_private').select('team_id').eq('team_id', teamId).maybeSingle(),
+    ]);
 
-    const teamRef = getAdminFestivalDoc(db, scope, 'teams', teamId);
-    const snap = await teamRef.get();
-    if (!snap.exists) {
-      throw new Error(`Validation Error: Team "${teamId}" does not exist.`);
-    }
-
-    const publicTeam = snap.data() as FirestoreTeam;
-    const privateRef = teamRef.collection('private').doc('managerInfo');
-    const privateSnap = await privateRef.get();
-
-    if (!privateSnap.exists) {
-      throw new Error(`Validation Error: Team "${publicTeam.name}" has no manager record configured.`);
-    }
+    if (!teamRow) throw new Error(`Validation Error: Team "${teamId}" does not exist.`);
+    if (!privRow) throw new Error(`Validation Error: Team "${teamRow.name}" has no manager record configured.`);
 
     const now = new Date().toISOString();
-    await privateRef.update({
-      invitationStatus: 'MANUALLY_SENT',
-      invitationSentAt: now,
-      updatedAt: now
-    });
+    await admin
+      .from('team_private')
+      .update({
+        invitation_status: 'MANUALLY_SENT',
+        invitation_sent_at: now,
+        updated_at: now,
+      })
+      .eq('team_id', teamId);
 
-    await getAdminFestivalCollection(db, scope, 'auditLogs').add({
+    await writeAuditLog(admin, {
       action: 'TEAM_MANAGER_INVITATION_MARKED_SENT',
-      teamId,
-      teamName: publicTeam.name,
-      performedBy: adminUser.email,
-      performedByUid: adminUser.uid,
-      timestamp: now
+      actorId: adminUser.uid,
+      actorEmail: adminUser.email,
+      actorRole: adminUser.role,
+      targetCollection: 'teams',
+      targetDocId: teamId,
+      details: { teamId, teamName: teamRow.name },
+      timestamp: now,
     });
 
-    return {
-      success: true,
-      invitationStatus: 'MANUALLY_SENT'
-    };
+    return { success: true, invitationStatus: 'MANUALLY_SENT' };
   }
 
-  /**
-   * Revokes an active invitation code, preventing any redemption attempts.
-   */
   static async revokeInvitation(
     adminIdToken: string,
     teamId: string,
-    scopeOverride?: FestivalScopeTarget
+    _scopeOverride?: unknown
   ): Promise<{ success: boolean; invitationStatus: InvitationStatus }> {
     const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = this.resolveOperatorScope(adminUser, scopeOverride);
+    const admin = getSupabaseAdmin();
+    if (!admin) throw new Error('Service Unavailable: Supabase Admin client not initialized.');
 
-    const db = getAdminDb();
-    if (!db) {
-      throw new Error('Service Unavailable: Firebase Admin SDK not initialized.');
-    }
+    const [{ data: teamRow }, { data: privRow }] = await Promise.all([
+      admin.from('teams').select('id, name').eq('id', teamId).maybeSingle(),
+      admin.from('team_private').select('team_id').eq('team_id', teamId).maybeSingle(),
+    ]);
 
-    const teamRef = getAdminFestivalDoc(db, scope, 'teams', teamId);
-    const snap = await teamRef.get();
-    if (!snap.exists) {
-      throw new Error(`Validation Error: Team "${teamId}" does not exist.`);
-    }
-
-    const publicTeam = snap.data() as FirestoreTeam;
-    const privateRef = teamRef.collection('private').doc('managerInfo');
-    const privateSnap = await privateRef.get();
-
-    if (!privateSnap.exists) {
-      throw new Error(`Validation Error: Team "${publicTeam.name}" has no manager record configured.`);
-    }
+    if (!teamRow) throw new Error(`Validation Error: Team "${teamId}" does not exist.`);
+    if (!privRow) throw new Error(`Validation Error: Team "${teamRow.name}" has no manager record configured.`);
 
     const now = new Date().toISOString();
-    await privateRef.update({
-      invitationStatus: 'REVOKED',
-      invitationRevokedAt: now,
-      updatedAt: now
-    });
+    await admin
+      .from('team_private')
+      .update({
+        invitation_status: 'REVOKED',
+        invitation_revoked_at: now,
+        updated_at: now,
+      })
+      .eq('team_id', teamId);
 
-    await getAdminFestivalCollection(db, scope, 'auditLogs').add({
+    await writeAuditLog(admin, {
       action: 'TEAM_MANAGER_INVITATION_REVOKED',
-      teamId,
-      teamName: publicTeam.name,
-      performedBy: adminUser.email,
-      performedByUid: adminUser.uid,
-      timestamp: now
+      actorId: adminUser.uid,
+      actorEmail: adminUser.email,
+      actorRole: adminUser.role,
+      targetCollection: 'teams',
+      targetDocId: teamId,
+      details: { teamId, teamName: teamRow.name },
+      timestamp: now,
     });
 
-    return {
-      success: true,
-      invitationStatus: 'REVOKED'
-    };
+    return { success: true, invitationStatus: 'REVOKED' };
   }
 
-  /**
-   * Resend / regenerate alias.
-   */
   static async resendInvitation(
     adminIdToken: string,
     teamId: string,
     appUrl?: string,
-    scope?: FestivalScopeTarget
+    scope?: unknown
   ): Promise<GenerateInvitationResponse> {
     return this.generateInvitation(adminIdToken, teamId, appUrl, scope);
   }
 
-  /**
-   * Previews and verifies an invitation code without consuming or redeeming it.
-   * Used by public /team/activate page for real-time validation.
-   */
   static async verifyInvitationCode(
     code: string,
     email?: string,
     teamId?: string,
-    scope: FestivalScopeTarget = resolveFestivalScope(null)
+    _scope?: unknown
   ): Promise<{
     valid: boolean;
     teamName: string;
@@ -651,126 +600,76 @@ export class TeamService {
       throw new Error('Validation Error: Invitation code is required.');
     }
 
-    const db = getAdminDb();
-    if (!db) {
-      throw new Error('Service Unavailable: Firebase Admin SDK not initialized.');
-    }
+    const admin = getSupabaseAdmin();
+    if (!admin) throw new Error('Service Unavailable: Supabase Admin client not initialized.');
 
     const normalizedCode = InvitationService.normalizeInvitationCode(code);
     const tokenHash = InvitationService.hashInvitationCode(normalizedCode);
 
-    let privateDoc: FirebaseFirestore.DocumentSnapshot | null = null;
-
-    // Fast path: direct team lookup if teamId provided
+    let privQuery = admin
+      .from('team_private')
+      .select('*')
+      .eq('invitation_token_hash', tokenHash);
     if (teamId) {
-      const ref = getAdminFestivalDoc(db, scope, 'teams', teamId).collection('private').doc('managerInfo');
-      const snap = await ref.get();
-      if (snap.exists && (snap.data() as FirestoreTeamPrivate).invitationTokenHash === tokenHash) {
-        privateDoc = snap;
-      }
+      privQuery = privQuery.eq('team_id', teamId);
     }
 
-    // Secondary path: attempt collectionGroup query with resilient catch (restricted to scope)
-    if (!privateDoc) {
-      try {
-        const querySnap = await db
-          .collectionGroup('private')
-          .where('invitationTokenHash', '==', tokenHash)
-          .get();
-
-        const matched = querySnap.docs.find((d) =>
-          scope.isLegacyRoot
-            ? !d.ref.path.startsWith('festivals/')
-            : d.ref.path.startsWith(`festivals/${scope.festivalId}/`)
-        );
-        if (matched) {
-          privateDoc = matched;
-        }
-      } catch (cgErr: unknown) {
-        const message = cgErr instanceof Error ? cgErr.message : String(cgErr);
-        console.warn('[TeamService] collectionGroup query unindexed or failed, falling back to direct team scan:', message);
-      }
-    }
-
-    // Direct team subcollection scan fallback (guarantees success even without collection group index)
-    if (!privateDoc) {
-      const teamsSnap = await getAdminFestivalCollection(db, scope, 'teams').get();
-      for (const tDoc of teamsSnap.docs) {
-        const pRef = tDoc.ref.collection('private').doc('managerInfo');
-        const pSnap = await pRef.get();
-        if (pSnap.exists) {
-          const pData = pSnap.data() as FirestoreTeamPrivate;
-          if (pData.invitationTokenHash === tokenHash) {
-            privateDoc = pSnap;
-            break;
-          }
-        }
-      }
-    }
-
-    if (!privateDoc || !privateDoc.exists) {
+    const { data: privateData } = await privQuery.maybeSingle();
+    if (!privateData) {
       throw new Error('Validation Error: Invalid or unrecognized invitation code.');
     }
 
-    const privateData = privateDoc.data() as FirestoreTeamPrivate;
-
-    // Check account-specific lockout
-    if (privateData.lockedUntil && new Date() < new Date(privateData.lockedUntil)) {
-      throw new Error('Security Violation: Account activation is temporarily locked due to repeated failed attempts. Please try again later.');
+    if (privateData.locked_until && new Date() < new Date(privateData.locked_until)) {
+      throw new Error(
+        'Security Violation: Account activation is temporarily locked due to repeated failed attempts. Please try again later.'
+      );
     }
 
     if (email && email.trim() !== '') {
-      if (privateData.managerEmail?.toLowerCase() !== email.trim().toLowerCase()) {
-        throw new Error('Validation Error: The provided email does not match the registered team manager for this invitation.');
+      if ((privateData.manager_email || '').toLowerCase() !== email.trim().toLowerCase()) {
+        throw new Error(
+          'Validation Error: The provided email does not match the registered team manager for this invitation.'
+        );
       }
     }
 
-    if (privateData.invitationStatus === 'REVOKED') {
+    if (privateData.invitation_status === 'REVOKED') {
       throw new Error('Validation Error: This invitation code has been revoked by an administrator.');
     }
-
-    if (privateData.invitationRedeemed || privateData.invitationStatus === 'ACTIVATED') {
+    if (privateData.invitation_redeemed || privateData.invitation_status === 'ACTIVATED') {
       throw new Error('Validation Error: This invitation code has already been redeemed.');
     }
-
-    if (privateData.invitationExpiresAt && new Date() > new Date(privateData.invitationExpiresAt)) {
-      throw new Error('Validation Error: This invitation code has expired. Please contact your Chief Administrator.');
+    if (privateData.invitation_expires_at && new Date() > new Date(privateData.invitation_expires_at)) {
+      throw new Error(
+        'Validation Error: This invitation code has expired. Please contact your Chief Administrator.'
+      );
     }
 
-    const teamSnap = await getAdminFestivalDoc(db, scope, 'teams', privateData.teamId).get();
-    const publicTeam = teamSnap.data() as FirestoreTeam;
+    const { data: publicTeam } = await admin
+      .from('teams')
+      .select('*')
+      .eq('id', privateData.team_id)
+      .maybeSingle();
 
-    if (publicTeam.status === 'DISABLED') {
+    if (!publicTeam || publicTeam.status === 'DISABLED') {
       throw new Error('Security Violation: The delegation contingent for this invitation is currently disabled.');
     }
 
     return {
       valid: true,
-      teamName: publicTeam?.name || 'Delegation Team',
-      managerEmail: privateData.managerEmail || '',
-      teamId: privateData.teamId,
-      expiresAt: privateData.invitationExpiresAt || ''
+      teamName: publicTeam.name || 'Delegation Team',
+      managerEmail: privateData.manager_email || '',
+      teamId: privateData.team_id,
+      expiresAt: privateData.invitation_expires_at || '',
     };
   }
 
-  /**
-   * Redeems an invitation code, sets the manager's password, and activates their portal account.
-   * 
-   * Strict Security Invariants:
-   * 1. Concurrency protection & atomic single-use redemption via Firestore transaction.
-   * 2. Expiration and revocation strictly verified server-side.
-   * 3. Account-specific rate limiting & lockout after repeated failed attempts.
-   * 4. Safe recovery from partial activation failures (releasing lock on auth failure).
-   * 5. Firebase password set securely via Firebase Admin SDK without modifying claims or verified state.
-   * 6. Promotes user doc in /users/{uid} to status: 'ACTIVE' only after successful activation.
-   * 7. Audit log recorded without exposing secrets.
-   */
   static async activateManager(params: {
     code: string;
     email?: string;
     newPassword: string;
     teamId?: string;
-    scope?: FestivalScopeTarget;
+    scope?: unknown;
   }): Promise<{
     success: boolean;
     message: string;
@@ -780,267 +679,174 @@ export class TeamService {
     if (!params.code || params.code.trim() === '') {
       throw new Error('Validation Error: Invitation code is required.');
     }
-
     if (!params.newPassword || params.newPassword.length < 6) {
       throw new Error('Validation Error: Password must be at least 6 characters in length.');
     }
 
-    const db = getAdminDb();
-    const auth = getAdminAuth();
+    const admin = getSupabaseAdmin();
+    if (!admin) throw new Error('Service Unavailable: Supabase Admin client not initialized.');
 
-    if (!db || !auth) {
-      throw new Error('Service Unavailable: Firebase Admin SDK not initialized.');
-    }
-
-    const scope = params.scope ?? resolveFestivalScope(null);
     const normalizedCode = InvitationService.normalizeInvitationCode(params.code);
     const tokenHash = InvitationService.hashInvitationCode(normalizedCode);
 
-    let privateDocRef: FirebaseFirestore.DocumentReference | null = null;
-    let targetTeamId: string | null = params.teamId || null;
-
-    if (targetTeamId) {
-      const ref = getAdminFestivalDoc(db, scope, 'teams', targetTeamId).collection('private').doc('managerInfo');
-      const snap = await ref.get();
-      if (snap.exists) {
-        const data = snap.data() as FirestoreTeamPrivate;
-        if (data.invitationTokenHash === tokenHash) {
-          privateDocRef = ref;
-        }
-      }
+    let privQuery = admin
+      .from('team_private')
+      .select('*')
+      .eq('invitation_token_hash', tokenHash);
+    if (params.teamId) {
+      privQuery = privQuery.eq('team_id', params.teamId);
     }
 
-    if (!privateDocRef) {
-      try {
-        const querySnap = await db
-          .collectionGroup('private')
-          .where('invitationTokenHash', '==', tokenHash)
-          .get();
-
-        const matched = querySnap.docs.find((d) =>
-          scope.isLegacyRoot
-            ? !d.ref.path.startsWith('festivals/')
-            : d.ref.path.startsWith(`festivals/${scope.festivalId}/`)
-        );
-        if (matched) {
-          privateDocRef = matched.ref;
-          targetTeamId = (matched.data() as FirestoreTeamPrivate).teamId;
-        }
-      } catch (cgErr: unknown) {
-        const message = cgErr instanceof Error ? cgErr.message : String(cgErr);
-        console.warn('[TeamService] collectionGroup query unindexed or failed, falling back to direct team scan:', message);
-      }
-    }
-
-    // Direct team subcollection scan fallback (guarantees success even without collection group index)
-    if (!privateDocRef) {
-      const teamsSnap = await getAdminFestivalCollection(db, scope, 'teams').get();
-      for (const tDoc of teamsSnap.docs) {
-        const pRef = tDoc.ref.collection('private').doc('managerInfo');
-        const pSnap = await pRef.get();
-        if (pSnap.exists) {
-          const pData = pSnap.data() as FirestoreTeamPrivate;
-          if (pData.invitationTokenHash === tokenHash) {
-            privateDocRef = pRef;
-            targetTeamId = pData.teamId || tDoc.id;
-            break;
-          }
-        }
-      }
-    }
-
-    if (!privateDocRef) {
+    const { data: privateData } = await privQuery.maybeSingle();
+    if (!privateData) {
       throw new Error('Validation Error: Invalid or unrecognized invitation code.');
     }
 
     const now = new Date().toISOString();
 
-    // PHASE 1: Atomic Concurrency Lock, Expiration, Single-Use, and Account-Specific Rate Limiting
-    let reservation: {
-      managerUid: string;
-      managerEmail: string;
-      teamId: string;
-    };
-
-    try {
-      reservation = await db.runTransaction(async (transaction) => {
-        const snap = await transaction.get(privateDocRef!);
-        if (!snap.exists) {
-          throw new Error('Validation Error: Invitation record not found.');
-        }
-
-        const data = snap.data() as FirestoreTeamPrivate;
-
-        // Rate limiting: check if account is locked out
-        if (data.lockedUntil && new Date() < new Date(data.lockedUntil)) {
-          throw new Error('Security Violation: Account activation is temporarily locked due to repeated failed attempts. Please try again later.');
-        }
-
-        // Check Revocation
-        if (data.invitationStatus === 'REVOKED') {
-          throw new Error('Validation Error: This invitation code has been revoked by an administrator.');
-        }
-
-        // Check Single-Use Redemption
-        if (data.invitationRedeemed || data.invitationStatus === 'ACTIVATED') {
-          throw new Error('Validation Error: This invitation code has already been redeemed and cannot be reused.');
-        }
-
-        // Concurrency protection: check if another worker is currently processing this token
-        if (data.activationInProgress) {
-          const lastAttempt = data.activationAttemptAt ? new Date(data.activationAttemptAt).getTime() : 0;
-          // Protect for 30s window against concurrent requests
-          if (Date.now() - lastAttempt < 30000) {
-            throw new Error('Validation Error: This invitation code is currently being processed. Please wait a moment.');
-          }
-        }
-
-        // Check Expiration
-        if (data.invitationExpiresAt && new Date() > new Date(data.invitationExpiresAt)) {
-          transaction.update(privateDocRef!, {
-            invitationStatus: 'EXPIRED',
-            updatedAt: now
-          });
-          throw new Error('Validation Error: This invitation code has expired. Please contact your Chief Administrator for a new invitation.');
-        }
-
-        // Check Email match (if provided)
-        if (params.email && params.email.trim() !== '') {
-          if (data.managerEmail?.toLowerCase() !== params.email.trim().toLowerCase()) {
-            throw new Error('Validation Error: The provided email does not match the registered team manager for this invitation.');
-          }
-        }
-
-        // Check TeamId match (if provided)
-        if (params.teamId && data.teamId !== params.teamId) {
-          throw new Error('Security Violation: Invitation token is not valid for the requested team.');
-        }
-
-        if (!data.managerUid) {
-          throw new Error('Internal Server Error: No manager identity is associated with this team.');
-        }
-
-        // Atomically claim activation in-progress lock
-        transaction.update(privateDocRef!, {
-          activationInProgress: true,
-          activationAttemptAt: now,
-          updatedAt: now
-        });
-
-        return {
-          managerUid: data.managerUid,
-          managerEmail: data.managerEmail!,
-          teamId: data.teamId
-        };
-      });
-    } catch (phase1Err: unknown) {
-      const message = phase1Err instanceof Error ? phase1Err.message : '';
-      if (message.includes('does not match the registered team manager')) {
-        try {
-          const freshSnap = await privateDocRef.get();
-          if (freshSnap.exists) {
-            const freshData = freshSnap.data() as FirestoreTeamPrivate;
-            const attempts = (freshData.failedActivationAttempts || 0) + 1;
-            const updatePayload: Record<string, unknown> = {
-              failedActivationAttempts: attempts,
-              updatedAt: new Date().toISOString()
-            };
-            if (attempts >= 5) {
-              updatePayload.lockedUntil = new Date(Date.now() + 15 * 60 * 1000).toISOString();
-            }
-            await privateDocRef.update(updatePayload);
-          }
-        } catch (updateErr) {
-          console.error('[DEBUG RATELIMIT UPDATE ERR]:', updateErr);
-        }
+    if (privateData.locked_until && new Date() < new Date(privateData.locked_until)) {
+      throw new Error(
+        'Security Violation: Account activation is temporarily locked due to repeated failed attempts. Please try again later.'
+      );
+    }
+    if (privateData.invitation_status === 'REVOKED') {
+      throw new Error('Validation Error: This invitation code has been revoked by an administrator.');
+    }
+    if (privateData.invitation_redeemed || privateData.invitation_status === 'ACTIVATED') {
+      throw new Error(
+        'Validation Error: This invitation code has already been redeemed and cannot be reused.'
+      );
+    }
+    if (privateData.activation_in_progress && privateData.activation_attempt_at) {
+      const lastAttempt = new Date(privateData.activation_attempt_at).getTime();
+      if (Date.now() - lastAttempt < 30000) {
+        throw new Error(
+          'Validation Error: This invitation code is currently being processed. Please wait a moment.'
+        );
       }
-      throw phase1Err;
+    }
+    if (privateData.invitation_expires_at && new Date() > new Date(privateData.invitation_expires_at)) {
+      await admin
+        .from('team_private')
+        .update({ invitation_status: 'EXPIRED', updated_at: now })
+        .eq('team_id', privateData.team_id);
+      throw new Error(
+        'Validation Error: This invitation code has expired. Please contact your Chief Administrator for a new invitation.'
+      );
     }
 
-    // Verify team is active and exists
-    const teamSnap = await getAdminFestivalDoc(db, scope, 'teams', reservation.teamId).get();
-    if (!teamSnap.exists) {
-      await privateDocRef.update({ activationInProgress: false, updatedAt: new Date().toISOString() });
+    if (params.email && params.email.trim() !== '') {
+      if ((privateData.manager_email || '').toLowerCase() !== params.email.trim().toLowerCase()) {
+        const attempts = (privateData.failed_activation_attempts || 0) + 1;
+        await admin
+          .from('team_private')
+          .update({
+            failed_activation_attempts: attempts,
+            ...(attempts >= 5
+              ? { locked_until: new Date(Date.now() + 15 * 60 * 1000).toISOString() }
+              : {}),
+            updated_at: now,
+          })
+          .eq('team_id', privateData.team_id);
+        throw new Error(
+          'Validation Error: The provided email does not match the registered team manager for this invitation.'
+        );
+      }
+    }
+
+    if (!privateData.manager_uid) {
+      throw new Error('Internal Server Error: No manager identity is associated with this team.');
+    }
+
+    const { data: publicTeam } = await admin
+      .from('teams')
+      .select('*')
+      .eq('id', privateData.team_id)
+      .maybeSingle();
+
+    if (!publicTeam) {
       throw new Error('Validation Error: The delegation team no longer exists.');
     }
-    const publicTeam = teamSnap.data() as FirestoreTeam;
     if (publicTeam.status === 'DISABLED') {
-      await privateDocRef.update({ activationInProgress: false, updatedAt: new Date().toISOString() });
       throw new Error('Security Violation: The delegation contingent for this invitation is currently disabled.');
     }
 
-    // PHASE 2: Firebase Auth Password Setting with Safe Failure Recovery
-    try {
-      await auth.updateUser(reservation.managerUid, {
-        password: params.newPassword,
-        disabled: false
-      });
-    } catch (authErr: unknown) {
-      const message = authErr instanceof Error ? authErr.message : '';
-      // Safe recovery from partial failure: release concurrency lock so the manager can safely retry
-      await privateDocRef.update({
-        activationInProgress: false,
-        lastActivationError: message || 'Auth update failed',
-        updatedAt: new Date().toISOString()
-      });
-      throw new Error(`Authentication Error: Failed to set password. ${message || 'Please choose a stronger password and retry.'}`);
-    }
+    await admin
+      .from('team_private')
+      .update({
+        activation_in_progress: true,
+        activation_attempt_at: now,
+        updated_at: now,
+      })
+      .eq('team_id', privateData.team_id);
 
-    // Optional: Generate Firebase password reset link satisfying requirement
-    try {
-      const appUrl = process.env.NEXT_PUBLIC_APP_URL || process.env.APP_URL || 'http://localhost:3000';
-      await auth.generatePasswordResetLink(reservation.managerEmail, {
-        url: `${appUrl}${resolveFestivalLoginUrl(scope, { onboarding: 'complete' })}`,
-        handleCodeInApp: false
-      });
-    } catch {
-      // In emulator or offline, continue
-    }
-
-    // PHASE 3: Atomic Finalization & Promotion to ACTIVE
-    await db.runTransaction(async (transaction) => {
-      transaction.update(privateDocRef!, {
-        invitationStatus: 'ACTIVATED',
-        invitationRedeemed: true,
-        invitationRedeemedAt: now,
-        activationInProgress: false,
-        failedActivationAttempts: 0,
-        lockedUntil: null,
-        portalAccess: true,
-        updatedAt: now
-      });
-
-      const userRef = db.collection('users').doc(reservation.managerUid);
-      transaction.update(userRef, {
-        status: 'ACTIVE',
-        disabled: false,
-        updatedAt: now
-      });
+    const { error: pwErr } = await admin.auth.admin.updateUserById(privateData.manager_uid, {
+      password: params.newPassword,
+      ban_duration: 'none',
+      app_metadata: { role: 'TEAM_MANAGER', teamId: privateData.team_id },
     });
 
-    // Record audit log
-    await getAdminFestivalCollection(db, scope, 'auditLogs').add({
-      action: 'TEAM_MANAGER_ACTIVATED_VIA_WHATSAPP_CODE',
-      teamId: reservation.teamId,
-      teamName: publicTeam.name,
-      managerUid: reservation.managerUid,
-      managerEmail: reservation.managerEmail,
-      timestamp: now
-    });
+    if (pwErr) {
+      await admin
+        .from('team_private')
+        .update({
+          activation_in_progress: false,
+          last_activation_error: pwErr.message || 'Auth update failed',
+          updated_at: new Date().toISOString(),
+        })
+        .eq('team_id', privateData.team_id);
+      throw new Error(
+        `Authentication Error: Failed to set password. ${pwErr.message || 'Please choose a stronger password and retry.'}`
+      );
+    }
+
+    await Promise.all([
+      admin
+        .from('team_private')
+        .update({
+          invitation_status: 'ACTIVATED',
+          invitation_redeemed: true,
+          invitation_redeemed_at: now,
+          activation_in_progress: false,
+          failed_activation_attempts: 0,
+          locked_until: null,
+          portal_access: true,
+          updated_at: now,
+        })
+        .eq('team_id', privateData.team_id),
+      admin
+        .from('users')
+        .update({
+          status: 'ACTIVE',
+          disabled: false,
+          updated_at: now,
+        })
+        .eq('id', privateData.manager_uid),
+      writeAuditLog(admin, {
+        action: 'TEAM_MANAGER_ACTIVATED_VIA_WHATSAPP_CODE',
+        actorId: privateData.manager_uid,
+        actorEmail: privateData.manager_email || '',
+        actorRole: 'TEAM_MANAGER',
+        targetCollection: 'teams',
+        targetDocId: privateData.team_id,
+        details: {
+          teamId: privateData.team_id,
+          teamName: publicTeam.name,
+          managerUid: privateData.manager_uid,
+          managerEmail: privateData.manager_email,
+        },
+        timestamp: now,
+      }),
+    ]);
 
     return {
       success: true,
       message: 'Account activated successfully! You may now sign in with your email and password.',
-      teamId: reservation.teamId,
-      managerEmail: reservation.managerEmail
+      teamId: privateData.team_id,
+      managerEmail: privateData.manager_email || '',
     };
   }
 
-  /**
-   * Replaces an existing Team Manager with a new identity.
-   * Revokes refresh tokens for the outgoing manager, demotes their account,
-   * provisions the new manager in PENDING state, and generates a fresh manual WhatsApp invitation.
-   */
   static async replaceTeamManager(
     adminIdToken: string,
     teamId: string,
@@ -1056,465 +862,410 @@ export class TeamService {
     };
   }> {
     const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = this.resolveOperatorScope(adminUser, params.scope);
-
-    const auth = getAdminAuth();
-    const db = getAdminDb();
-
-    if (!auth || !db) {
-      throw new Error('Service Unavailable: Firebase Admin SDK not initialized.');
-    }
+    const admin = getSupabaseAdmin();
+    if (!admin) throw new Error('Service Unavailable: Supabase Admin client not initialized.');
 
     if (!params.newManagerEmail || params.newManagerEmail.trim() === '') {
       throw new Error('Validation Error: newManagerEmail is required.');
     }
 
-    const teamRef = getAdminFestivalDoc(db, scope, 'teams', teamId);
-    const teamSnap = await teamRef.get();
-    if (!teamSnap.exists) {
-      throw new Error(`Validation Error: Team "${teamId}" does not exist.`);
-    }
+    const [{ data: teamRow }, { data: currentPrivate }] = await Promise.all([
+      admin.from('teams').select('*').eq('id', teamId).maybeSingle(),
+      admin.from('team_private').select('*').eq('team_id', teamId).maybeSingle(),
+    ]);
 
-    const publicTeam = teamSnap.data() as FirestoreTeam;
-    const privateRef = teamRef.collection('private').doc('managerInfo');
-    const privateSnap = await privateRef.get();
-    const currentPrivate = privateSnap.exists ? (privateSnap.data() as FirestoreTeamPrivate) : null;
+    if (!teamRow) throw new Error(`Validation Error: Team "${teamId}" does not exist.`);
 
     const newEmail = params.newManagerEmail.trim().toLowerCase();
-    const newPhone = params.newManagerPhone?.trim() || currentPrivate?.managerPhone || '';
+    const newPhone = params.newManagerPhone?.trim() || currentPrivate?.manager_phone || '';
 
-    // Validate email uniqueness across other teams
-    const dupUserSnap = await db.collection('users').where('email', '==', newEmail).limit(1).get();
-    if (!dupUserSnap.empty) {
-      const existingUser = dupUserSnap.docs[0].data() as FirestoreUser;
+    const { data: dupUsers } = await admin
+      .from('users')
+      .select('id, role, team_id')
+      .ilike('email', newEmail)
+      .limit(1);
+
+    if (dupUsers && dupUsers.length > 0) {
+      const existingUser = dupUsers[0];
       if (existingUser.role === 'ADMIN' || existingUser.role === 'SUPER_ADMIN') {
         throw new Error(`Security Violation: User "${newEmail}" is an Administrator.`);
       }
-      if (existingUser.role === 'TEAM_MANAGER' && existingUser.teamId && existingUser.teamId !== teamId) {
-        throw new Error(`Validation Error: User "${newEmail}" is already assigned to team "${existingUser.teamId}".`);
+      if (existingUser.role === 'TEAM_MANAGER' && existingUser.team_id && existingUser.team_id !== teamId) {
+        throw new Error(
+          `Validation Error: User "${newEmail}" is already assigned to team "${existingUser.team_id}".`
+        );
       }
     }
 
     const now = new Date().toISOString();
 
-    // 1. Revoke tokens and demote current manager (if exists)
-    if (currentPrivate?.managerUid) {
-      try {
-        await auth.revokeRefreshTokens(currentPrivate.managerUid);
-        await auth.setCustomUserClaims(currentPrivate.managerUid, {
+    if (currentPrivate?.manager_uid) {
+      await admin.auth.admin
+        .updateUserById(currentPrivate.manager_uid, {
+          ban_duration: '876000h',
+          app_metadata: { role: 'PUBLIC', teamId: null },
+        })
+        .catch(() => {});
+      await admin
+        .from('users')
+        .update({
           role: 'PUBLIC',
-          teamId: null
-        });
-        await db.collection('users').doc(currentPrivate.managerUid).update({
-          role: 'PUBLIC',
-          teamId: null,
+          team_id: null,
           disabled: true,
           status: 'DISABLED',
-          updatedAt: now
-        });
-      } catch (revokeErr) {
-        console.warn(`[TeamService] Warning revoking previous manager ${currentPrivate.managerUid}:`, revokeErr);
-      }
+          updated_at: now,
+        })
+        .eq('id', currentPrivate.manager_uid);
     }
 
-    // 2. Provision new Auth user
     let newManagerUid = '';
     let isNewlyCreatedAuth = false;
 
     try {
-      try {
-        const existingAuth = await auth.getUserByEmail(newEmail);
-        newManagerUid = existingAuth.uid;
-
-        if (existingAuth.customClaims?.role === 'ADMIN' || existingAuth.customClaims?.role === 'SUPER_ADMIN') {
+      const existingAuth = await findAuthUserByEmail(admin, newEmail);
+      if (existingAuth) {
+        newManagerUid = existingAuth.id;
+        const appRole = (existingAuth.app_metadata as Record<string, unknown> | undefined)?.role;
+        if (appRole === 'ADMIN' || appRole === 'SUPER_ADMIN') {
           throw new Error(`Security Violation: User "${newEmail}" is an Administrator.`);
         }
-      } catch (authLookupErr: unknown) {
-        const code = typeof authLookupErr === 'object' && authLookupErr !== null && 'code' in authLookupErr ? (authLookupErr as { code: unknown }).code : '';
-        if (code === 'auth/user-not-found') {
-          const randomSecret = crypto.randomBytes(24).toString('base64url');
-          const created = await auth.createUser({
-            email: newEmail,
-            password: randomSecret,
-            displayName: params.newManagerName?.trim() || `${publicTeam.name} Manager`,
-            disabled: false
-          });
-          newManagerUid = created.uid;
-          isNewlyCreatedAuth = true;
-        } else {
-          throw authLookupErr;
+        await admin.auth.admin.updateUserById(newManagerUid, {
+          ban_duration: 'none',
+          app_metadata: { role: 'TEAM_MANAGER', teamId },
+        });
+      } else {
+        const randomSecret = crypto.randomBytes(24).toString('base64url');
+        const { data: created, error: createErr } = await admin.auth.admin.createUser({
+          email: newEmail,
+          password: randomSecret,
+          email_confirm: true,
+          user_metadata: { display_name: params.newManagerName?.trim() || `${teamRow.name} Manager` },
+          app_metadata: { role: 'TEAM_MANAGER', teamId },
+        });
+        if (createErr || !created.user) {
+          throw new Error(createErr?.message || 'Unable to provision new Team Manager.');
         }
+        newManagerUid = created.user.id;
+        isNewlyCreatedAuth = true;
       }
 
-      const { appUrl: scopedAppUrl, slug: resolvedSlug } = await this.resolveScopedAppUrl(
-        db,
-        params.appUrl,
-        scope
-      );
-
-      // 3. Assign Custom Claims
-      const claims: Record<string, string> = {
-        role: 'TEAM_MANAGER',
-        teamId
-      };
-      if (!scope.isLegacyRoot) {
-        claims.festivalId = scope.festivalId;
-        if (resolvedSlug) claims.festivalSlug = resolvedSlug;
-      }
-      await auth.setCustomUserClaims(newManagerUid, claims);
-
-      // 4. Write authoritative user document with status: 'PENDING'
-      const userDoc: FirestoreUser = {
+      await admin.from('users').upsert({
         id: newManagerUid,
         email: newEmail,
-        displayName: params.newManagerName?.trim() || `${publicTeam.name} Manager`,
+        display_name: params.newManagerName?.trim() || `${teamRow.name} Manager`,
         role: 'TEAM_MANAGER',
-        teamId,
-        ...(!scope.isLegacyRoot
-          ? {
-              festivalId: scope.festivalId,
-              ...(resolvedSlug ? { festivalSlug: resolvedSlug } : {})
-            }
-          : {}),
+        team_id: teamId,
         status: 'PENDING',
         disabled: false,
-        createdAt: now,
-        updatedAt: now
-      };
-      await db.collection('users').doc(newManagerUid).set(userDoc);
+        created_at: now,
+        updated_at: now,
+      });
 
-      // 5. Generate fresh WhatsApp invitation package
       const invitationPackage = InvitationService.createInvitationPackage({
-        teamName: publicTeam.name,
+        teamName: teamRow.name,
         managerEmail: newEmail,
         managerPhone: newPhone,
-        appUrl: scopedAppUrl,
-        teamId
+        appUrl: params.appUrl,
+        teamId,
       });
 
-      // 6. Update private managerInfo
-      const updatedPrivate: FirestoreTeamPrivate = {
-        teamId,
-        managerUid: newManagerUid,
-        managerName: params.newManagerName?.trim() || `${publicTeam.name} Manager`,
-        managerEmail: newEmail,
-        managerPhone: newPhone,
-        portalAccess: false,
-        provisioningStatus: 'PROVISIONED',
-        invitationStatus: 'READY_TO_SEND',
-        invitationTokenHash: invitationPackage.tokenHash,
-        invitationExpiresAt: invitationPackage.expiresAt,
-        invitationCreatedAt: now,
-        invitationRedeemed: false,
-        createdAt: currentPrivate?.createdAt || now,
-        updatedAt: now
+      const updatedPrivateRow: Database['public']['Tables']['team_private']['Insert'] = {
+        team_id: teamId,
+        manager_uid: newManagerUid,
+        manager_name: params.newManagerName?.trim() || `${teamRow.name} Manager`,
+        manager_email: newEmail,
+        manager_phone: newPhone,
+        portal_access: false,
+        provisioning_status: 'PROVISIONED',
+        invitation_status: 'READY_TO_SEND',
+        invitation_token_hash: invitationPackage.tokenHash,
+        invitation_expires_at: invitationPackage.expiresAt,
+        invitation_created_at: now,
+        invitation_redeemed: false,
+        created_at: currentPrivate?.created_at || now,
+        updated_at: now,
       };
-      await privateRef.set(updatedPrivate);
 
-      // Touch public team updatedAt
-      await teamRef.update({ updatedAt: now });
-
-      await getAdminFestivalCollection(db, scope, 'auditLogs').add({
-        action: 'TEAM_MANAGER_REPLACED',
-        teamId,
-        teamName: publicTeam.name,
-        previousManagerUid: currentPrivate?.managerUid || null,
-        previousManagerEmail: currentPrivate?.managerEmail || null,
-        newManagerUid,
-        newManagerEmail: newEmail,
-        invitationStatus: 'READY_TO_SEND',
-        performedBy: adminUser.email,
-        performedByUid: adminUser.uid,
-        timestamp: now
-      });
+      await Promise.all([
+        admin.from('team_private').upsert(updatedPrivateRow),
+        admin.from('teams').update({ updated_at: now }).eq('id', teamId),
+        writeAuditLog(admin, {
+          action: 'TEAM_MANAGER_REPLACED',
+          actorId: adminUser.uid,
+          actorEmail: adminUser.email,
+          actorRole: adminUser.role,
+          targetCollection: 'teams',
+          targetDocId: teamId,
+          details: {
+            teamId,
+            teamName: teamRow.name,
+            previousManagerUid: currentPrivate?.manager_uid || null,
+            previousManagerEmail: currentPrivate?.manager_email || null,
+            newManagerUid,
+            newManagerEmail: newEmail,
+            invitationStatus: 'READY_TO_SEND',
+          },
+          timestamp: now,
+        }),
+      ]);
 
       return {
         team: {
-          ...publicTeam,
-          ...updatedPrivate,
-          updatedAt: now
+          ...mapTeamRow(teamRow),
+          managerUid: newManagerUid,
+          managerName: updatedPrivateRow.manager_name || '',
+          managerEmail: newEmail,
+          managerPhone: newPhone,
+          portalAccess: false,
+          provisioningStatus: 'PROVISIONED',
+          invitationStatus: 'READY_TO_SEND',
+          invitationExpiresAt: invitationPackage.expiresAt,
+          updatedAt: now,
         },
         newManagerUid,
         invitation: {
           code: invitationPackage.code,
           message: invitationPackage.message,
           whatsappUrl: invitationPackage.whatsappUrl,
-          expiresAt: invitationPackage.expiresAt
-        }
+          expiresAt: invitationPackage.expiresAt,
+        },
       };
     } catch (err) {
       if (isNewlyCreatedAuth && newManagerUid) {
-        await auth.deleteUser(newManagerUid).catch(() => {});
+        await admin.auth.admin.deleteUser(newManagerUid).catch(() => {});
       }
       throw err;
     }
   }
 
-  /**
-   * Enables or disables a team contingent and updates the associated manager account accordingly.
-   */
   static async setTeamStatus(
     adminIdToken: string,
     teamId: string,
     enabled: boolean,
-    scopeOverride?: FestivalScopeTarget
+    _scopeOverride?: unknown
   ): Promise<CombinedTeam> {
     const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = this.resolveOperatorScope(adminUser, scopeOverride);
+    const admin = getSupabaseAdmin();
+    if (!admin) throw new Error('Service Unavailable: Supabase Admin client not initialized.');
 
-    const auth = getAdminAuth();
-    const db = getAdminDb();
+    const [{ data: teamRow }, { data: privateData }] = await Promise.all([
+      admin.from('teams').select('*').eq('id', teamId).maybeSingle(),
+      admin.from('team_private').select('*').eq('team_id', teamId).maybeSingle(),
+    ]);
 
-    if (!auth || !db) {
-      throw new Error('Service Unavailable: Firebase Admin SDK not initialized.');
-    }
-
-    const teamRef = getAdminFestivalDoc(db, scope, 'teams', teamId);
-    const snap = await teamRef.get();
-    if (!snap.exists) {
-      throw new Error(`Validation Error: Team "${teamId}" does not exist.`);
-    }
-
-    const publicTeam = snap.data() as FirestoreTeam;
-    const privateRef = teamRef.collection('private').doc('managerInfo');
-    const privateSnap = await privateRef.get();
-    const privateData = privateSnap.exists ? (privateSnap.data() as FirestoreTeamPrivate) : null;
+    if (!teamRow) throw new Error(`Validation Error: Team "${teamId}" does not exist.`);
 
     const now = new Date().toISOString();
     const newStatus = enabled ? 'ACTIVE' : 'DISABLED';
 
-    // 1. Update public team status
-    await teamRef.update({
-      status: newStatus,
-      updatedAt: now
-    });
+    await admin
+      .from('teams')
+      .update({ status: newStatus, updated_at: now })
+      .eq('id', teamId);
 
-    // 2. Update private manager info
     if (privateData) {
-      await privateRef.update({
-        portalAccess: enabled,
-        updatedAt: now
-      });
+      await admin
+        .from('team_private')
+        .update({ portal_access: enabled, updated_at: now })
+        .eq('team_id', teamId);
 
-      // If manager exists, toggle Auth user status and revoke tokens
-      if (privateData.managerUid) {
-        try {
-          await auth.updateUser(privateData.managerUid, { disabled: !enabled });
-          if (!enabled) {
-            await auth.revokeRefreshTokens(privateData.managerUid);
-          }
-          // Synchronize user status correctly:
-          // If disabled: 'DISABLED'
-          // If enabled: promote to 'ACTIVE' ONLY if invitation has been ACTIVATED; otherwise keep 'PENDING'
-          const targetUserStatus = enabled
-            ? (privateData.invitationStatus === 'ACTIVATED' ? 'ACTIVE' : 'PENDING')
-            : 'DISABLED';
+      if (privateData.manager_uid) {
+        await admin.auth.admin
+          .updateUserById(privateData.manager_uid, {
+            ban_duration: enabled ? 'none' : '876000h',
+          })
+          .catch(() => {});
 
-          await db.collection('users').doc(privateData.managerUid).update({
+        const targetUserStatus = enabled
+          ? privateData.invitation_status === 'ACTIVATED'
+            ? 'ACTIVE'
+            : 'PENDING'
+          : 'DISABLED';
+
+        await admin
+          .from('users')
+          .update({
             status: targetUserStatus,
             disabled: !enabled,
-            updatedAt: now
-          });
-        } catch (managerErr) {
-          console.warn(`[TeamService] Warning updating manager status for ${privateData.managerUid}:`, managerErr);
-        }
+            updated_at: now,
+          })
+          .eq('id', privateData.manager_uid);
       }
     }
 
-    await getAdminFestivalCollection(db, scope, 'auditLogs').add({
+    await writeAuditLog(admin, {
       action: enabled ? 'TEAM_ENABLED' : 'TEAM_DISABLED',
-      teamId,
-      teamName: publicTeam.name,
-      performedBy: adminUser.email,
-      performedByUid: adminUser.uid,
-      timestamp: now
+      actorId: adminUser.uid,
+      actorEmail: adminUser.email,
+      actorRole: adminUser.role,
+      targetCollection: 'teams',
+      targetDocId: teamId,
+      details: { teamId, teamName: teamRow.name },
+      timestamp: now,
     });
 
     return {
-      ...publicTeam,
+      ...mapTeamRow(teamRow),
       status: newStatus,
       portalAccess: enabled,
-      managerUid: privateData?.managerUid,
-      managerName: privateData?.managerName,
-      managerEmail: privateData?.managerEmail,
-      managerPhone: privateData?.managerPhone,
-      invitationStatus: privateData?.invitationStatus,
-      updatedAt: now
+      managerUid: privateData?.manager_uid || undefined,
+      managerName: privateData?.manager_name || undefined,
+      managerEmail: privateData?.manager_email || undefined,
+      managerPhone: privateData?.manager_phone || undefined,
+      invitationStatus: (privateData?.invitation_status as InvitationStatus) || undefined,
+      updatedAt: now,
     };
   }
 
-  /**
-   * Updates basic team metadata (name, code, color, zone, managerName, managerPhone).
-   */
   static async updateTeamInfo(
     adminIdToken: string,
     teamId: string,
     updates: Partial<Pick<CombinedTeam, 'name' | 'code' | 'color' | 'zone' | 'managerName' | 'managerPhone'>>,
-    scopeOverride?: FestivalScopeTarget
+    _scopeOverride?: unknown
   ): Promise<CombinedTeam> {
     const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = this.resolveOperatorScope(adminUser, scopeOverride);
+    const admin = getSupabaseAdmin();
+    if (!admin) throw new Error('Service Unavailable: Supabase Admin client not initialized.');
 
-    const db = getAdminDb();
-    if (!db) {
-      throw new Error('Service Unavailable: Firebase Admin SDK not initialized.');
-    }
+    const [{ data: teamRow }, { data: privateRow }] = await Promise.all([
+      admin.from('teams').select('*').eq('id', teamId).maybeSingle(),
+      admin.from('team_private').select('*').eq('team_id', teamId).maybeSingle(),
+    ]);
 
-    const teamRef = getAdminFestivalDoc(db, scope, 'teams', teamId);
-    const snap = await teamRef.get();
-    if (!snap.exists) {
-      throw new Error(`Validation Error: Team "${teamId}" does not exist.`);
-    }
-
-    const currentPublic = snap.data() as FirestoreTeam;
-    const privateRef = teamRef.collection('private').doc('managerInfo');
-    const privateSnap = await privateRef.get();
-    const currentPrivate = privateSnap.exists ? (privateSnap.data() as FirestoreTeamPrivate) : null;
+    if (!teamRow) throw new Error(`Validation Error: Team "${teamId}" does not exist.`);
 
     const now = new Date().toISOString();
+    const { data: updatedTeam, error: updErr } = await admin
+      .from('teams')
+      .update({
+        ...(updates.name ? { name: updates.name.trim() } : {}),
+        ...(updates.code ? { code: updates.code.trim().toUpperCase() } : {}),
+        ...(updates.color ? { color: updates.color } : {}),
+        ...(updates.zone ? { zone: updates.zone.trim() } : {}),
+        updated_at: now,
+      })
+      .eq('id', teamId)
+      .select('*')
+      .single();
 
-    const updatedPublic: FirestoreTeam = {
-      ...currentPublic,
-      ...(updates.name ? { name: updates.name.trim() } : {}),
-      ...(updates.code ? { code: updates.code.trim().toUpperCase() } : {}),
-      ...(updates.color ? { color: updates.color } : {}),
-      ...(updates.zone ? { zone: updates.zone.trim() } : {}),
-      updatedAt: now
-    };
-
-    await teamRef.set(updatedPublic);
-
-    if (currentPrivate && (updates.managerName || updates.managerPhone)) {
-      const updatedPrivate: FirestoreTeamPrivate = {
-        ...currentPrivate,
-        ...(updates.managerName ? { managerName: updates.managerName.trim() } : {}),
-        ...(updates.managerPhone ? { managerPhone: updates.managerPhone.trim() } : {}),
-        updatedAt: now
-      };
-      await privateRef.set(updatedPrivate);
+    if (updErr || !updatedTeam) {
+      throw new Error(`Unable to update team: ${updErr?.message || 'unknown error'}`);
     }
 
-    await getAdminFestivalCollection(db, scope, 'auditLogs').add({
+    let latestPrivate = privateRow ? mapPrivateRow(privateRow) : null;
+    if (privateRow && (updates.managerName || updates.managerPhone)) {
+      const { data: updatedPriv } = await admin
+        .from('team_private')
+        .update({
+          ...(updates.managerName ? { manager_name: updates.managerName.trim() } : {}),
+          ...(updates.managerPhone ? { manager_phone: updates.managerPhone.trim() } : {}),
+          updated_at: now,
+        })
+        .eq('team_id', teamId)
+        .select('*')
+        .single();
+      if (updatedPriv) latestPrivate = mapPrivateRow(updatedPriv);
+    }
+
+    await writeAuditLog(admin, {
       action: 'TEAM_UPDATED',
-      teamId,
-      teamName: updatedPublic.name,
-      performedBy: adminUser.email,
-      performedByUid: adminUser.uid,
-      timestamp: now
+      actorId: adminUser.uid,
+      actorEmail: adminUser.email,
+      actorRole: adminUser.role,
+      targetCollection: 'teams',
+      targetDocId: teamId,
+      details: { teamId, teamName: updatedTeam.name },
+      timestamp: now,
     });
 
     return {
-      ...updatedPublic,
-      ...(currentPrivate || {}),
-      updatedAt: now
+      ...mapTeamRow(updatedTeam),
+      ...(latestPrivate || {}),
+      updatedAt: now,
     };
   }
 
-  /**
-   * Retrieves all teams from Firestore.
-   * If adminIdToken is provided, merges private manager & onboarding details.
-   */
-  static async listTeams(
-    adminIdToken?: string,
-    scopeOverride?: FestivalScopeTarget
-  ): Promise<CombinedTeam[]> {
-    const db = getAdminDb();
-    if (!db) return [];
+  static async listTeams(adminIdToken?: string, _scopeOverride?: unknown): Promise<CombinedTeam[]> {
+    const admin = getSupabaseAdmin();
+    if (!admin) return [];
 
     let isAdminCaller = false;
-    let adminUser: VerifiedUserContext | null = null;
     if (adminIdToken) {
       try {
-        adminUser = await AuthService.assertAdmin(adminIdToken);
+        await AuthService.assertAdmin(adminIdToken);
         isAdminCaller = true;
       } catch {
         isAdminCaller = false;
       }
     }
-    const scope = this.resolveOperatorScope(adminUser, scopeOverride);
 
-    const snap = await getAdminFestivalCollection(db, scope, 'teams').get();
-    const teams: CombinedTeam[] = [];
+    const [{ data: teamRows }, privRes] = await Promise.all([
+      admin.from('teams').select('*'),
+      isAdminCaller ? admin.from('team_private').select('*') : Promise.resolve({ data: [] as TeamPrivateRow[] }),
+    ]);
 
-    for (const doc of snap.docs) {
-      const publicData = doc.data() as FirestoreTeam;
-      let privateData: Partial<FirestoreTeamPrivate> = {};
+    const privByTeamId = new Map((privRes.data || []).map((p) => [p.team_id, mapPrivateRow(p)]));
 
-      if (isAdminCaller) {
-        try {
-          const privSnap = await doc.ref.collection('private').doc('managerInfo').get();
-          if (privSnap.exists) {
-            privateData = privSnap.data() as FirestoreTeamPrivate;
-          }
-        } catch {}
-      }
-
-      teams.push({
+    return (teamRows || []).map((row) => {
+      const publicData = mapTeamRow(row);
+      const priv = privByTeamId.get(row.id);
+      return {
         ...publicData,
-        managerName: privateData.managerName || '',
-        managerEmail: privateData.managerEmail || '',
-        managerPhone: privateData.managerPhone || '',
-        managerUid: privateData.managerUid,
-        portalAccess: privateData.portalAccess !== false,
-        provisioningStatus: privateData.provisioningStatus || (privateData.managerEmail ? 'PROVISIONED' : 'AWAITING_MANAGER'),
-        invitationStatus: privateData.invitationStatus || 'PENDING',
-        invitationExpiresAt: privateData.invitationExpiresAt,
-        invitationSentAt: privateData.invitationSentAt
-      });
-    }
-
-    return teams;
+        managerName: priv?.managerName || '',
+        managerEmail: priv?.managerEmail || '',
+        managerPhone: priv?.managerPhone || '',
+        managerUid: priv?.managerUid,
+        portalAccess: priv ? priv.portalAccess !== false : true,
+        provisioningStatus:
+          priv?.provisioningStatus || (priv?.managerEmail ? 'PROVISIONED' : 'AWAITING_MANAGER'),
+        invitationStatus: priv?.invitationStatus || 'PENDING',
+        invitationExpiresAt: priv?.invitationExpiresAt,
+        invitationSentAt: priv?.invitationSentAt,
+      };
+    });
   }
 
-  /**
-   * Retrieves a single team by ID.
-   */
   static async getTeam(
     teamId: string,
     adminIdToken?: string,
-    scopeOverride?: FestivalScopeTarget
+    _scopeOverride?: unknown
   ): Promise<CombinedTeam | null> {
-    const db = getAdminDb();
-    if (!db) return null;
+    const admin = getSupabaseAdmin();
+    if (!admin) return null;
 
     let isAdminCaller = false;
-    let adminUser: VerifiedUserContext | null = null;
     if (adminIdToken) {
       try {
-        adminUser = await AuthService.assertAdmin(adminIdToken);
+        await AuthService.assertAdmin(adminIdToken);
         isAdminCaller = true;
       } catch {
         isAdminCaller = false;
       }
     }
-    const scope = this.resolveOperatorScope(adminUser, scopeOverride);
 
-    const doc = await getAdminFestivalDoc(db, scope, 'teams', teamId).get();
-    if (!doc.exists) return null;
+    const [{ data: teamRow }, privRes] = await Promise.all([
+      admin.from('teams').select('*').eq('id', teamId).maybeSingle(),
+      isAdminCaller
+        ? admin.from('team_private').select('*').eq('team_id', teamId).maybeSingle()
+        : Promise.resolve({ data: null as TeamPrivateRow | null }),
+    ]);
 
-    const publicData = doc.data() as FirestoreTeam;
-    let privateData: Partial<FirestoreTeamPrivate> = {};
-
-    if (isAdminCaller) {
-      try {
-        const privSnap = await doc.ref.collection('private').doc('managerInfo').get();
-        if (privSnap.exists) {
-          privateData = privSnap.data() as FirestoreTeamPrivate;
-        }
-      } catch {}
-    }
+    if (!teamRow) return null;
+    const publicData = mapTeamRow(teamRow);
+    const priv = privRes.data ? mapPrivateRow(privRes.data) : undefined;
 
     return {
       ...publicData,
-      managerName: privateData.managerName || '',
-      managerEmail: privateData.managerEmail || '',
-      managerPhone: privateData.managerPhone || '',
-      managerUid: privateData.managerUid,
-      portalAccess: privateData.portalAccess !== false,
-      provisioningStatus: privateData.provisioningStatus || (privateData.managerEmail ? 'PROVISIONED' : 'AWAITING_MANAGER'),
-      invitationStatus: privateData.invitationStatus || 'PENDING',
-      invitationExpiresAt: privateData.invitationExpiresAt,
-      invitationSentAt: privateData.invitationSentAt
+      managerName: priv?.managerName || '',
+      managerEmail: priv?.managerEmail || '',
+      managerPhone: priv?.managerPhone || '',
+      managerUid: priv?.managerUid,
+      portalAccess: priv ? priv.portalAccess !== false : true,
+      provisioningStatus:
+        priv?.provisioningStatus || (priv?.managerEmail ? 'PROVISIONED' : 'AWAITING_MANAGER'),
+      invitationStatus: priv?.invitationStatus || 'PENDING',
+      invitationExpiresAt: priv?.invitationExpiresAt,
+      invitationSentAt: priv?.invitationSentAt,
     };
   }
 }

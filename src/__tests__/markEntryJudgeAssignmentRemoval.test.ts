@@ -28,34 +28,33 @@ describe('Admin Mark Entry judge assignment removal', () => {
   it('does not offer removal for a submitted judge scorecard', () => {
     expect(pageSrc).toContain("disabled={entry.status === 'SUBMITTED'}");
     expect(serviceSrc).toContain('Submitted marks are immutable and this assignment cannot be removed.');
-    expect(serviceSrc).toContain("String(markData?.status || '').toUpperCase() === 'SUBMITTED'");
+    expect(serviceSrc).toContain("String(assignRow.status || '').toUpperCase() === 'SUBMITTED'");
   });
 
-  it('requires an Admin-authenticated server endpoint rather than a client-only Firestore update', () => {
+  it('requires an Admin-authenticated server endpoint rather than a client-only mutation', () => {
     expect(contextSrc).toContain("fetch('/api/admin/judge-assignments/revoke'");
-    expect(contextSrc).toContain('Authorization: `Bearer ${await auth.currentUser.getIdToken()}`');
+    expect(contextSrc).toContain('await getSupabaseAccessToken()');
+    expect(contextSrc).toContain('Authorization: `Bearer ${token}`');
     expect(routeSrc).toContain('JudgeService.revokeAssignment(assignmentId, adminIdToken)');
     expect(serviceSrc).toContain('AuthService.assertAdmin(adminIdToken)');
   });
 
-  it('revokes the token transactionally, preserves assignment history, and keeps at least one active judge', () => {
-    expect(serviceSrc).toContain('await db.runTransaction(async (transaction) =>');
+  it('revokes the assignment in Postgres, preserves history, and keeps at least one active judge', () => {
     expect(serviceSrc).toContain("status: 'REVOKED'");
-    expect(serviceSrc).toContain('revokedAt');
-    expect(serviceSrc).toContain('revokedByRole: \'ADMIN\'');
+    expect(serviceSrc).toContain('revoked_at: revokedAt');
+    expect(serviceSrc).toContain('revoked_by: adminUser.uid');
     expect(serviceSrc).toContain('At least one active judge must remain assigned to this competition.');
-    expect(serviceSrc).toContain('assignedJudges: assignedJudgeNames');
-    expect(serviceSrc).toContain('Keep the assignment and any draft record for audit history');
+    expect(serviceSrc).toContain('assigned_judges: assignedJudgeNames');
   });
 
   it('re-evaluates result readiness using only remaining active assignments', () => {
-    expect(serviceSrc).toContain('await this.updateResultForCompetition(db, competitionId)');
-    expect(serviceSrc).toContain("return !data.revoked && data.status !== 'REVOKED' && data.status !== 'EXPIRED'");
-    expect(serviceSrc).toContain('assignments.some(doc => doc.data().status !== \'SUBMITTED\')');
+    expect(serviceSrc).toContain('await this.updateResultForCompetition(admin, competitionId)');
+    expect(serviceSrc).toContain("!a.revoked && a.status !== 'REVOKED' && a.status !== 'EXPIRED'");
+    expect(serviceSrc).toContain("assignments.some((a) => a.status !== 'SUBMITTED')");
   });
 
   it('blocks a racing judge submission after an assignment has been revoked', () => {
-    expect(serviceSrc).toContain('Assignment has been revoked or expired. The judge cannot submit marks.');
-    expect(serviceSrc).toContain('assignDoc.data()?.revoked === true');
+    expect(serviceSrc).toContain('Unauthorized: Assignment has been revoked.');
+    expect(serviceSrc).toContain("assignment.revoked || assignment.status === 'REVOKED'");
   });
 });

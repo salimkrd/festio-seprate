@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { TeamService } from '@/services/teamService';
 import { AuthService } from '@/services/authService';
-import { resolveApiFestivalScope } from '@/lib/firebase/festivalApiScope';
 import { handleApiError } from '@/lib/apiErrorHelper';
+import { getTrustedAppUrl } from '@/lib/trustedUrl';
 
 function extractToken(req: NextRequest, body?: unknown): string {
   const authHeader = req.headers.get('authorization');
@@ -17,8 +17,6 @@ function extractToken(req: NextRequest, body?: unknown): string {
   }
   return '';
 }
-
-import { getTrustedAppUrl } from '@/lib/trustedUrl';
 
 export async function POST(
   req: NextRequest,
@@ -36,9 +34,8 @@ export async function POST(
       );
     }
 
-    const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = resolveApiFestivalScope(req, adminUser);
-    const result = await TeamService.generateInvitation(adminIdToken, id, getTrustedAppUrl(req), scope);
+    await AuthService.assertAdmin(adminIdToken);
+    const result = await TeamService.generateInvitation(adminIdToken, id, getTrustedAppUrl(req));
     return NextResponse.json(result, { status: 200 });
   } catch (err: unknown) {
     return handleApiError(err);

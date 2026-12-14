@@ -1,9 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { AuthService } from '@/services/authService';
 import { RegistrationService } from '@/services/registrationService';
-import { resolveApiFestivalScope } from '@/lib/firebase/festivalApiScope';
 import { handleApiError } from '@/lib/apiErrorHelper';
-import { syncWorkloadIdentityToken } from '@/lib/firebase/admin';
 
 function extractBearerToken(req: NextRequest): string {
   const authorization = req.headers.get('authorization') || '';
@@ -15,17 +13,15 @@ export async function DELETE(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    await syncWorkloadIdentityToken();
     const idToken = extractBearerToken(req);
     if (!idToken) {
       return NextResponse.json({ error: 'Unauthorized: Missing authentication token.' }, { status: 401 });
     }
 
-    const caller = await AuthService.verifySession(idToken);
-    const scope = resolveApiFestivalScope(req, caller);
+    await AuthService.verifySession(idToken);
     const { id } = await params;
 
-    const result = await RegistrationService.deleteRegistration(idToken, id, scope);
+    const result = await RegistrationService.deleteRegistration(idToken, id);
     return NextResponse.json({ success: true, ...result }, { status: 200 });
   } catch (error) {
     return handleApiError(error);
@@ -37,14 +33,12 @@ export async function PATCH(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    await syncWorkloadIdentityToken();
     const idToken = extractBearerToken(req);
     if (!idToken) {
       return NextResponse.json({ error: 'Unauthorized: Missing authentication token.' }, { status: 401 });
     }
 
-    const caller = await AuthService.assertAdmin(idToken);
-    const scope = resolveApiFestivalScope(req, caller);
+    await AuthService.assertAdmin(idToken);
     const { id } = await params;
     const body = (await req.json().catch(() => ({}))) as { status?: unknown };
     const status = typeof body.status === 'string' ? body.status.trim().toUpperCase() : '';
@@ -55,8 +49,7 @@ export async function PATCH(
     const result = await RegistrationService.updateRegistrationStatus(
       idToken,
       id,
-      status as 'APPROVED' | 'PENDING' | 'REJECTED' | 'CANCELLED',
-      scope
+      status as 'APPROVED' | 'PENDING' | 'REJECTED' | 'CANCELLED'
     );
     return NextResponse.json({ success: true, ...result }, { status: 200 });
   } catch (error) {

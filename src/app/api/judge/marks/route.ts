@@ -1,15 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { JudgeService } from '@/services/judgeService';
-import { resolveApiFestivalScope } from '@/lib/firebase/festivalApiScope';
 
-/**
- * Server API Endpoint for Judge Mark Recording
- * Authenticates judge PIN / secret, verifies live assignment, scope, expiration,
- * and executes strictly through JudgeService with full registration and rubric validation.
- */
 export async function POST(req: NextRequest) {
   try {
-    const scope = resolveApiFestivalScope(req);
     const body = await req.json();
     const { action, assignmentId, competitionId, secret, rosterVersion, scores, remarks } = body;
 
@@ -28,7 +21,6 @@ export async function POST(req: NextRequest) {
         rosterVersion,
         scores,
         remarks,
-        scope
       });
       return NextResponse.json(result, { status: 200 });
     }
@@ -40,7 +32,6 @@ export async function POST(req: NextRequest) {
         secret,
         rosterVersion,
         scores,
-        scope
       });
       return NextResponse.json(result, { status: 200 });
     }
@@ -52,7 +43,8 @@ export async function POST(req: NextRequest) {
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : 'Internal Server Error';
     const isAuthError = message.toLowerCase().includes('unauthorized');
-    const isConflictError = message.toLowerCase().includes('lock conflict') ||
+    const isConflictError =
+      message.toLowerCase().includes('lock conflict') ||
       message.toLowerCase().includes('stale mapping') ||
       message.toLowerCase().includes('roster integrity');
     const isValidationError = message.toLowerCase().includes('validation error');

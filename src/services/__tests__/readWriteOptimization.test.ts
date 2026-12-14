@@ -1,122 +1,144 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const harness = vi.hoisted(() => {
-  type DocData = Record<string, unknown>;
-  const docs = new Map<string, DocData>();
-  let transactionCount = 0;
+  type RowData = Record<string, unknown>;
+  const tables = new Map<string, RowData[]>();
+  let updateCount = 0;
   let fullParticipantsScanCount = 0;
 
-  const makeSnap = (path: string) => ({
-    id: path.split('/').at(-1) || '',
-    exists: docs.has(path),
-    ref: makeDocRef(path),
-    data: () => {
-      const value = docs.get(path);
-      return value ? structuredClone(value) : undefined;
-    },
-  });
+  const getRows = (table: string): RowData[] => {
+    if (!tables.has(table)) tables.set(table, []);
+    return tables.get(table)!;
+  };
 
-  function makeDocRef(path: string) {
-    return {
-      __kind: 'doc' as const,
-      __path: path,
-      id: path.split('/').at(-1) || '',
-      get: async () => makeSnap(path),
+  const makeBuilder = (table: string) => {
+    const filters: Array<{ op: 'eq' | 'in'; col: string; val: unknown }> = [];
+    let selectedCols = '*';
+    let maxLimit: number | undefined;
+    let pendingOp: 'select' | 'update' | 'insert' | 'upsert' = 'select';
+    let mutationPayload: RowData | RowData[] | null = null;
+    let upsertConflictCol = 'id';
+
+    const matches = (row: RowData) =>
+      filters.every((f) => {
+        if (f.op === 'eq') return row[f.col] === f.val;
+        if (f.op === 'in') return Array.isArray(f.val) && f.val.includes(row[f.col]);
+        return true;
+      });
+
+    const execute = () => {
+      const tableRows = getRows(table);
+      if (pendingOp === 'insert' && mutationPayload && !Array.isArray(mutationPayload)) {
+        tableRows.push(structuredClone(mutationPayload));
+        return { data: null, error: null };
+      }
+      if (pendingOp === 'upsert' && mutationPayload) {
+        const items = Array.isArray(mutationPayload) ? mutationPayload : [mutationPayload];
+        for (const item of items) {
+          const idx = tableRows.findIndex((r) => r[upsertConflictCol] === item[upsertConflictCol]);
+          if (idx >= 0) tableRows[idx] = { ...tableRows[idx], ...structuredClone(item) };
+          else tableRows.push(structuredClone(item));
+        }
+        return { data: null, error: null };
+      }
+      if (pendingOp === 'update' && mutationPayload && !Array.isArray(mutationPayload)) {
+        updateCount += 1;
+        for (const row of tableRows) {
+          if (matches(row)) Object.assign(row, structuredClone(mutationPayload));
+        }
+        return { data: null, error: null };
+      }
+
+      if (table === 'participants' && filters.length === 0 && selectedCols === 'category_id, bib') {
+        fullParticipantsScanCount += 1;
+      }
+
+      let matched = tableRows.filter(matches).map((r) => structuredClone(r));
+      if (typeof maxLimit === 'number') {
+        matched = matched.slice(0, maxLimit);
+      }
+      return { data: matched, error: null };
     };
-  }
 
-  function makeQuery(
-    path: string,
-    filters: Array<{ field: string; value: unknown }> = [],
-    maxLimit?: number
-  ) {
-    return {
-      __kind: 'query' as const,
-      __path: path,
-      doc: (id: string) => makeDocRef(`${path}/${id}`),
-      where: (field: string, _op: string, value: unknown) =>
-        makeQuery(path, [...filters, { field, value }], maxLimit),
-      limit: (n: number) => makeQuery(path, filters, n),
-      get: async () => {
-        if (path.endsWith('/participants') && filters.length === 0) {
-          fullParticipantsScanCount += 1;
-        }
-        const expectedSegments = path.split('/').length + 1;
-        let matched = [...docs.entries()]
-          .filter(([key]) => key.startsWith(`${path}/`) && key.split('/').length === expectedSegments)
-          .filter(([, data]) => filters.every((f) => data[f.field] === f.value))
-          .map(([key]) => makeSnap(key));
-        if (typeof maxLimit === 'number') {
-          matched = matched.slice(0, maxLimit);
-        }
-        return {
-          docs: matched,
-          empty: matched.length === 0,
-          size: matched.length,
-        };
+    const builder = {
+      select: (cols = '*') => {
+        selectedCols = cols;
+        return builder;
       },
+      eq: (col: string, val: unknown) => {
+        filters.push({ op: 'eq', col, val });
+        return builder;
+      },
+      in: (col: string, val: unknown[]) => {
+        filters.push({ op: 'in', col, val });
+        return builder;
+      },
+      limit: (n: number) => {
+        maxLimit = n;
+        return builder;
+      },
+      order: () => builder,
+      insert: (payload: RowData) => {
+        pendingOp = 'insert';
+        mutationPayload = payload;
+        return builder;
+      },
+      upsert: (payload: RowData | RowData[], opts?: { onConflict?: string }) => {
+        pendingOp = 'upsert';
+        mutationPayload = payload;
+        upsertConflictCol = opts?.onConflict || 'id';
+        return builder;
+      },
+      update: (payload: RowData) => {
+        pendingOp = 'update';
+        mutationPayload = payload;
+        return builder;
+      },
+      maybeSingle: async () => {
+        const res = execute();
+        return { data: Array.isArray(res.data) ? res.data[0] ?? null : null, error: null };
+      },
+      then: (resolve: (val: ReturnType<typeof execute>) => void) =>
+        Promise.resolve(execute()).then(resolve),
     };
-  }
+    return builder;
+  };
 
-  const db = {
-    collection: (path: string) => makeQuery(path),
-    doc: (path: string) => makeDocRef(path),
-    getAll: async (...refs: Array<{ __path: string }>) => refs.map((ref) => makeSnap(ref.__path)),
-    runTransaction: async <T,>(fn: (tx: unknown) => Promise<T>): Promise<T> => {
-      transactionCount += 1;
-      const tx = {
-        get: async (target: { __kind?: string; get?: () => Promise<unknown> }) => {
-          if (typeof target?.get === 'function') {
-            return target.get();
-          }
-          throw new Error('Unsupported target in test transaction');
-        },
-        set: (ref: { __path: string }, data: DocData, options?: { merge?: boolean }) => {
-          const prev = options?.merge ? docs.get(ref.__path) || {} : {};
-          docs.set(ref.__path, { ...prev, ...structuredClone(data) });
-        },
-        create: (ref: { __path: string }, data: DocData) => {
-          docs.set(ref.__path, structuredClone(data));
-        },
-        update: (ref: { __path: string }, data: DocData) => {
-          const prev = docs.get(ref.__path) || {};
-          docs.set(ref.__path, { ...prev, ...structuredClone(data) });
-        },
-      };
-      return fn(tx);
-    },
+  const admin = {
+    from: (table: string) => makeBuilder(table),
   };
 
   return {
-    docs,
-    db,
+    tables,
+    admin,
+    getRows,
     resetCounters: () => {
-      transactionCount = 0;
+      updateCount = 0;
       fullParticipantsScanCount = 0;
     },
-    getTransactionCount: () => transactionCount,
+    getUpdateCount: () => updateCount,
     getFullParticipantsScanCount: () => fullParticipantsScanCount,
   };
 });
 
-vi.mock('@/lib/firebase/admin', () => ({
-  getAdminDb: () => harness.db,
-  syncWorkloadIdentityToken: async () => null,
+vi.mock('@/lib/supabase/admin', () => ({
+  getSupabaseAdmin: () => harness.admin,
 }));
+
 vi.mock('@/services/authService', () => ({
   AuthService: {
     assertTeamManager: vi.fn(async () => ({
       uid: 'mgr-1',
       role: 'TEAM_MANAGER',
       teamId: 'team-1',
-      festivalId: 'fest-1',
-      festivalSlug: 'fest1',
+      festivalId: 'primary',
+      festivalSlug: 'primary',
     })),
     assertAdmin: vi.fn(async () => ({
       uid: 'admin-1',
       role: 'ADMIN',
-      festivalId: 'fest-1',
-      festivalSlug: 'fest1',
+      festivalId: 'primary',
+      festivalSlug: 'primary',
     })),
   },
 }));
@@ -124,142 +146,137 @@ vi.mock('@/services/authService', () => ({
 import { CompetitionScheduleService } from '@/services/competitionScheduleService';
 import { ParticipantService } from '@/services/participantService';
 import { PublicSnapshotService } from '@/services/publicSnapshotService';
+import { ThemeService } from '@/services/themeService';
 import { GET as getPublicSnapshotRoute } from '@/app/api/public/snapshot/route';
 import { getKolkataDateInput } from '@/domain/scheduleStatus';
-import { NextRequest } from 'next/server';
 
-describe('Firestore Read & Write Cost Optimizations', () => {
+describe('Supabase Read & Write Cost Optimizations', () => {
   beforeEach(() => {
-    harness.docs.clear();
+    harness.tables.clear();
     harness.resetCounters();
+    ThemeService.invalidatePublishedThemeCache();
   });
 
-  it('skips transactions in activateDueSlots when today LIVE slots already match LIVE competition status', async () => {
+  it('skips updates in activateDueSlots when today LIVE slots already match LIVE competition schedule_status', async () => {
     const now = new Date();
     const today = getKolkataDateInput(now);
-    const scope = { festivalId: 'fest-1', slug: 'fest1', isLegacyRoot: false };
 
-    harness.docs.set('festivals/fest-1/competitions/comp-live', {
+    harness.getRows('competitions').push({
       id: 'comp-live',
       code: 'CMP-01',
       name: 'Elocution',
-      scheduleStatus: 'LIVE',
+      schedule_status: 'LIVE',
     });
-    harness.docs.set('festivals/fest-1/schedules/sched-live', {
+    harness.getRows('schedules').push({
       id: 'sched-live',
-      competitionId: 'comp-live',
+      competition_id: 'comp-live',
       date: today,
-      startTime: '08:00',
+      start_time: '08:00',
       status: 'LIVE',
     });
 
-    const res = await CompetitionScheduleService.activateDueSlots(now, scope);
+    const res = await CompetitionScheduleService.activateDueSlots(now);
     expect(res.activatedSlots).toBe(0);
     expect(res.competitionsMarkedLive).toBe(0);
-    expect(harness.getTransactionCount()).toBe(0);
+    expect(harness.getUpdateCount()).toBe(0);
   });
 
-  it('still reconciles LIVE slot if parent competition scheduleStatus drifted back to SCHEDULED', async () => {
+  it('still reconciles LIVE slot if parent competition schedule_status drifted back to SCHEDULED', async () => {
     const now = new Date();
     const today = getKolkataDateInput(now);
-    const scope = { festivalId: 'fest-1', slug: 'fest1', isLegacyRoot: false };
 
-    harness.docs.set('festivals/fest-1/competitions/comp-drift', {
+    harness.getRows('competitions').push({
       id: 'comp-drift',
       code: 'CMP-02',
       name: 'Essay',
-      scheduleStatus: 'SCHEDULED',
+      schedule_status: 'SCHEDULED',
     });
-    harness.docs.set('festivals/fest-1/schedules/sched-drift', {
+    harness.getRows('schedules').push({
       id: 'sched-drift',
-      competitionId: 'comp-drift',
+      competition_id: 'comp-drift',
       date: today,
-      startTime: '08:00',
+      start_time: '08:00',
       status: 'LIVE',
     });
 
-    const res = await CompetitionScheduleService.activateDueSlots(now, scope);
+    const res = await CompetitionScheduleService.activateDueSlots(now);
     expect(res.competitionsMarkedLive).toBe(1);
-    expect(harness.getTransactionCount()).toBe(1);
-    expect(harness.docs.get('festivals/fest-1/competitions/comp-drift')?.scheduleStatus).toBe('LIVE');
+    expect(harness.getUpdateCount()).toBeGreaterThan(0);
+    expect(harness.getRows('competitions').find((c) => c.id === 'comp-drift')?.schedule_status).toBe('LIVE');
   });
 
-  it('avoids full participants collection scan when chest counter exists and checks bib collision cleanly', async () => {
-    const scope = { festivalId: 'fest-1', slug: 'fest1', isLegacyRoot: false };
-    harness.docs.set('festivals/fest-1/teams/team-1', {
+  it('avoids full participants scan when chest counter exists and checks bib collision cleanly', async () => {
+    harness.getRows('teams').push({
       id: 'team-1',
       name: 'Aurora',
       code: 'AUR',
       status: 'ACTIVE',
-      contestantsCount: 5,
+      contestants_count: 5,
     });
-    harness.docs.set('festivals/fest-1/categories/cat-sr', {
+    harness.getRows('categories').push({
       id: 'cat-sr',
       name: 'Senior',
       code: 'SR',
       status: 'ACTIVE',
-      chestNumberStart: 4001,
+      chest_number_start: 4001,
     });
-    harness.docs.set('festivals/fest-1/systemCounters/participantChest_cat-sr', {
+    harness.getRows('system_counters').push({
+      id: 'participantChest_cat-sr',
       value: 4005,
-      categoryId: 'cat-sr',
+      category_id: 'cat-sr',
     });
 
-    const created = await ParticipantService.createForTeam(
-      'token-1',
-      'team-1',
-      {
-        name: 'Amina',
-        place: 'Kozhikode',
-        email: '',
-        phone: '',
-        categoryId: 'cat-sr',
-        categoryName: 'Senior',
-        classGrade: '10',
-        division: 'A',
-        dob: '2008-05-10',
-        photoUrl: '',
-        registeredEventIds: [],
-      },
-      scope
-    );
+    const created = await ParticipantService.createForTeam('token-1', 'team-1', {
+      name: 'Amina',
+      place: 'Kozhikode',
+      email: '',
+      phone: '',
+      categoryId: 'cat-sr',
+      categoryName: 'Senior',
+      classGrade: '10',
+      division: 'A',
+      dob: '2008-05-10',
+      photoUrl: '',
+      registeredEventIds: [],
+    });
 
     expect(created.bib).toBe('#4006');
     expect(harness.getFullParticipantsScanCount()).toBe(0);
-    expect(harness.docs.get('festivals/fest-1/systemCounters/participantChest_cat-sr')?.value).toBe(4006);
+    expect(harness.getRows('system_counters').find((c) => c.id === 'participantChest_cat-sr')?.value).toBe(4006);
   });
 
   it('builds sanitized public snapshot with CDN Cache-Control headers and zero manager PII', async () => {
-    const scope = { festivalId: 'fest-1', slug: 'fest1', isLegacyRoot: false };
-    harness.docs.set('festivals/fest-1/settings/publicTheme', {
-      festivalName: 'Fest One',
-      primaryColor: '#112233',
+    harness.getRows('settings').push({
+      key: 'publicTheme',
+      is_public: true,
+      value: {
+        festivalName: 'Fest One',
+        primaryColor: '#112233',
+      },
     });
-    harness.docs.set('festivals/fest-1/teams/team-1', {
+    harness.getRows('teams').push({
       id: 'team-1',
       name: 'Aurora',
       code: 'AUR',
-      managerEmail: 'secret-manager@example.com',
-      managerPhone: '+919999999999',
-      totalPoints: 45,
+      manager_email: 'secret-manager@example.com',
+      manager_phone: '+919999999999',
       status: 'ACTIVE',
     });
-    harness.docs.set('festivals/fest-1/results/res-cmp-1', {
+    harness.getRows('results').push({
       id: 'res-cmp-1',
-      competitionId: 'cmp-1',
-      competitionName: 'Solo Song',
-      resultStatus: 'PUBLISHED',
+      competition_id: 'cmp-1',
+      competition_name: 'Solo Song',
+      result_status: 'PUBLISHED',
       ranks: [],
     });
 
-    const snapshot = await PublicSnapshotService.getSnapshot(scope);
+    const snapshot = await PublicSnapshotService.getSnapshot();
     expect(snapshot.teams).toHaveLength(1);
     expect(snapshot.teams[0].managerEmail).toBe('');
     expect(snapshot.teams[0].managerPhone).toBe('');
     expect(snapshot.results).toHaveLength(1);
 
-    const req = new NextRequest('http://localhost:3000/api/public/snapshot?festivalId=fest-1');
-    const res = await getPublicSnapshotRoute(req);
+    const res = await getPublicSnapshotRoute();
     expect(res.status).toBe(200);
     expect(res.headers.get('cache-control')).toContain('s-maxage=30');
   });

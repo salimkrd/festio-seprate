@@ -1,96 +1,92 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getAdminAuth, getAdminDb, syncWorkloadIdentityToken } from '@/lib/firebase/admin';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
 
 /**
- * Reconciles Firebase Auth Custom Claims with the authoritative Firestore /users/{uid} document.
- * Safely resolves role mismatch for existing Chief Administrator or Team Managers
- * without creating any new admin or modifying accounts arbitrarily.
+ * Reconciles Supabase Auth `app_metadata` with the authoritative `public.users` row.
  */
 export async function POST(req: NextRequest) {
   try {
-    await syncWorkloadIdentityToken();
     const authHeader = req.headers.get('authorization') || '';
-    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const accessToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
 
-    if (!idToken) {
+    if (!accessToken) {
       return NextResponse.json({ error: 'Unauthorized: Missing authentication token.' }, { status: 401 });
     }
 
-    const adminAuth = getAdminAuth();
-    const adminDb = getAdminDb();
-
-    if (!adminAuth || !adminDb) {
+    const admin = getSupabaseAdmin();
+    if (!admin) {
       return NextResponse.json({ error: 'Authentication service unavailable.' }, { status: 503 });
     }
 
-    // Verify cryptographic token from authenticated user
-    const decoded = await adminAuth.verifyIdToken(idToken, true);
-    const uid = decoded.uid;
+    const { data: authData, error: authErr } = await admin.auth.getUser(accessToken);
+    if (authErr || !authData.user) {
+      return NextResponse.json({ error: 'Unauthorized: Invalid authentication token.' }, { status: 401 });
+    }
 
-    // Retrieve authoritative profile from Firestore
-    const userDocSnap = await adminDb.collection('users').doc(uid).get();
-    if (!userDocSnap.exists) {
+    const authUser = authData.user;
+    const uid = authUser.id;
+
+    const { data: userData, error: userErr } = await admin
+      .from('users')
+      .select('*')
+      .eq('id', uid)
+      .maybeSingle();
+
+    if (userErr || !userData) {
       return NextResponse.json({ error: 'Authoritative user profile does not exist.' }, { status: 404 });
     }
 
-    const userData = userDocSnap.data();
-    if (userData?.disabled === true || userData?.status !== 'ACTIVE') {
+    if (userData.disabled === true || userData.status !== 'ACTIVE') {
       return NextResponse.json({ error: 'Account is inactive or disabled by fest administration.' }, { status: 403 });
     }
 
     const targetRole = userData.role;
-    const targetTeamId = userData.teamId;
-    const targetFestivalId = userData.festivalId;
-    const targetFestivalSlug = userData.festivalSlug;
+    const targetTeamId = userData.team_id || undefined;
 
-    if (!targetRole || !['SUPER_ADMIN', 'ADMIN', 'TEAM_MANAGER', 'GREEN_ROOM_STAFF', 'JUDGE', 'PUBLIC'].includes(targetRole)) {
+    if (!['SUPER_ADMIN', 'ADMIN', 'TEAM_MANAGER', 'GREEN_ROOM_STAFF', 'JUDGE', 'PUBLIC'].includes(targetRole)) {
       return NextResponse.json({ error: 'Invalid authoritative role specification.' }, { status: 400 });
     }
 
-    // Check if claims already match exactly
-    const currentRole = decoded.role;
-    const currentTeamId = decoded.teamId;
-    const currentFestivalId = decoded.festivalId;
+    const appMeta = (authUser.app_metadata || {}) as Record<string, unknown>;
+    const currentRole = typeof appMeta.role === 'string' ? appMeta.role : undefined;
+    const currentTeamId = typeof appMeta.teamId === 'string' ? appMeta.teamId : undefined;
 
     if (
       currentRole === targetRole &&
-      (!targetFestivalId || currentFestivalId === targetFestivalId) &&
       (targetRole !== 'TEAM_MANAGER' || currentTeamId === targetTeamId)
     ) {
       return NextResponse.json({
         synchronized: false,
         message: 'Custom claims already match authoritative profile.',
         role: targetRole,
-        festivalId: targetFestivalId,
-        teamId: targetTeamId
+        teamId: targetTeamId,
       }, { status: 200 });
     }
 
-    // Synchronize custom user claims to match authoritative profile
-    const updatedClaims: Record<string, unknown> = {
-      role: targetRole
+    const updatedMeta: Record<string, unknown> = {
+      role: targetRole,
+      isChiefAdmin: userData.is_chief_admin === true || targetRole === 'SUPER_ADMIN',
+      teamId: targetRole === 'TEAM_MANAGER' && targetTeamId ? targetTeamId : null,
     };
-    if (targetFestivalId) {
-      updatedClaims.festivalId = targetFestivalId;
-    }
-    if (targetFestivalSlug) {
-      updatedClaims.festivalSlug = targetFestivalSlug;
-    }
-    if (targetRole === 'TEAM_MANAGER' && targetTeamId) {
-      updatedClaims.teamId = targetTeamId;
-    }
 
-    await adminAuth.setCustomUserClaims(uid, updatedClaims);
+    const { error: updateErr } = await admin.auth.admin.updateUserById(uid, {
+      app_metadata: updatedMeta,
+    });
+    if (updateErr) {
+      throw new Error(updateErr.message);
+    }
 
     return NextResponse.json({
       synchronized: true,
       message: `Successfully synchronized claims with authoritative role "${targetRole}".`,
       role: targetRole,
-      festivalId: targetFestivalId,
-      teamId: targetTeamId
+      teamId: targetTeamId,
     }, { status: 200 });
   } catch (err: unknown) {
     console.error('[API sync-claims] Error reconciling claims:', err);
-    return NextResponse.json({ error: err instanceof Error ? err.message : 'Claims reconciliation failed.' }, { status: 500 });
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : 'Claims reconciliation failed.' },
+      { status: 500 }
+    );
   }
 }

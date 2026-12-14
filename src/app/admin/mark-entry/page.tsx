@@ -11,7 +11,7 @@ import { Modal } from '@/components/ui/Modal';
 import { Input } from '@/components/ui/Input';
 import { CompetitionSearchSelect } from './CompetitionSearchSelect';
 import { WhatsAppDispatchModal } from '@/components/domain/WhatsAppDispatchModal';
-import { auth } from '@/lib/firebase/client';
+import { getSupabaseAccessToken } from '@/lib/supabase/clientAuth';
 import {
   MessageSquare,
   Search,
@@ -253,15 +253,15 @@ export default function MarkEntryPage() {
     setScorecardLoading(true);
 
     try {
-      const user = auth?.currentUser;
-      if (!user) {
+      const token = await getSupabaseAccessToken();
+      if (!token) {
         throw new Error('Sign in as an administrator to view judge marks.');
       }
       const response = await fetch(
         `/api/admin/judge-assignments/${encodeURIComponent(entry.id)}/scorecard`,
         {
           method: 'GET',
-          headers: { Authorization: `Bearer ${await user.getIdToken()}` },
+          headers: { Authorization: `Bearer ${token}` },
           cache: 'no-store',
           credentials: 'same-origin'
         }

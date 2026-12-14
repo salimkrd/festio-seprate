@@ -1,11 +1,11 @@
 'use client';
 
 import React, { useState } from 'react';
-import type { User } from 'firebase/auth';
+import type { User } from '@supabase/supabase-js';
+import { getSupabaseAccessToken } from '@/lib/supabase/clientAuth';
 import {
   AlertCircle,
   CheckCircle2,
-  CopyPlus,
   Download,
   FileSpreadsheet,
   Loader2,
@@ -149,23 +149,13 @@ export function FestSetupDataPanel({
   const [committingImport, setCommittingImport] = useState(false);
   const [importPreview, setImportPreview] = useState<BulkImportPreviewResult | null>(null);
 
-  // Cross-Fest Clone state
-  const otherFestivals = allFestivals.filter((f) => f.id !== festival.id);
-  const [sourceFestId, setSourceFestId] = useState(otherFestivals[0]?.id || '');
-  const [cloneCategories, setCloneCategories] = useState(true);
-  const [cloneTeams, setCloneTeams] = useState(true);
-  const [cloneCompetitions, setCloneCompetitions] = useState(true);
-  const [cloneParticipants, setCloneParticipants] = useState(true);
-  const [previewingClone, setPreviewingClone] = useState(false);
-  const [committingClone, setCommittingClone] = useState(false);
-  const [clonePreview, setClonePreview] = useState<BulkImportPreviewResult | null>(null);
-
   const downloadAuthenticatedExcel = async (url: string, fallbackName: string, setBusy: (b: boolean) => void) => {
     if (!currentUser) return;
     onFeedback(null);
     setBusy(true);
     try {
-      const token = await currentUser.getIdToken();
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Authentication required.');
       const res = await fetch(url, {
         headers: { Authorization: `Bearer ${token}` },
         cache: 'no-store',
@@ -201,7 +191,8 @@ export function FestSetupDataPanel({
     onFeedback(null);
     setPreviewingImport(true);
     try {
-      const token = await currentUser.getIdToken();
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Authentication required.');
       const formData = new FormData();
       formData.append('file', selectedFile);
       formData.append('mode', 'preview');
@@ -229,7 +220,8 @@ export function FestSetupDataPanel({
     onFeedback(null);
     setCommittingImport(true);
     try {
-      const token = await currentUser.getIdToken();
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Authentication required.');
       const formData = new FormData();
       formData.append('file', selectedFile);
       formData.append('mode', 'commit');
@@ -259,56 +251,6 @@ export function FestSetupDataPanel({
       });
     } finally {
       setCommittingImport(false);
-    }
-  };
-
-  const handleRunClone = async (mode: 'preview' | 'commit') => {
-    if (!currentUser || !sourceFestId) return;
-    onFeedback(null);
-    const setBusy = mode === 'preview' ? setPreviewingClone : setCommittingClone;
-    setBusy(true);
-    try {
-      const token = await currentUser.getIdToken();
-      const res = await fetch(`/api/super-admin/festivals/${encodeURIComponent(festival.id)}/clone-from`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          sourceFestivalId: sourceFestId,
-          mode,
-          selection: {
-            categories: cloneCategories,
-            teams: cloneTeams,
-            competitions: cloneCompetitions,
-            participants: cloneParticipants,
-          },
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || 'Clone operation failed.');
-
-      if (mode === 'preview') {
-        setClonePreview(data as BulkImportPreviewResult);
-      } else {
-        const c = data.createdCounts || {};
-        const ranges = Array.isArray(data.assignedChestRanges) ? data.assignedChestRanges : [];
-        const chestInfo = ranges.length > 0
-          ? ` (Chest Nos: ${ranges.map((r: { categoryName: string; from: string; to: string }) => `${r.categoryName} ${r.from}–${r.to}`).join(', ')})`
-          : '';
-        setClonePreview(null);
-        await onDataChanged(
-          `Cloned ${c.categories || 0} categories, ${c.teams || 0} teams, ${c.competitions || 0} competitions, ${c.participants || 0} participants${chestInfo}.`
-        );
-      }
-    } catch (err) {
-      onFeedback({
-        type: 'error',
-        text: err instanceof Error ? err.message : 'Clone failed.',
-      });
-    } finally {
-      setBusy(false);
     }
   };
 
@@ -405,94 +347,6 @@ export function FestSetupDataPanel({
             onConfirm={handleCommitExcel}
             onReset={() => setImportPreview(null)}
           />
-        )}
-      </div>
-
-      {/* 3. Clone from Another Festival */}
-      <div className="rounded-2xl border border-[#DCE4F7] bg-white p-5 space-y-3">
-        <div>
-          <h3 className="text-sm font-bold text-[#0F172A] flex items-center gap-2">
-            <CopyPlus className="h-4 w-4 text-[#4F46E5]" />
-            <span>Clone Setup from Another Festival</span>
-          </h3>
-          <p className="mt-1 text-xs text-[#475569]">
-            Copy Categories, Teams, Competitions, and/or Participants from an existing or past festival.
-            Duplicates are skipped, Teams await new managers, and Participants receive fresh category-wise Chest Numbers.
-          </p>
-        </div>
-
-        {otherFestivals.length === 0 ? (
-          <p className="text-xs text-[#64748B]">No other festivals available to clone from.</p>
-        ) : (
-          <div className="space-y-3">
-            <div>
-              <label className="block text-[11px] font-bold text-[#475569] mb-1">Source Festival</label>
-              <select
-                value={sourceFestId}
-                onChange={(e) => {
-                  setSourceFestId(e.target.value);
-                  setClonePreview(null);
-                }}
-                className="w-full rounded-xl border border-[#CBD5E1] bg-white px-3 py-2 text-xs text-[#0F172A]"
-              >
-                {otherFestivals.map((f) => (
-                  <option key={f.id} value={f.id}>
-                    {f.name} ({f.year}) — {f.status} [{f.stats?.participants ?? 0} participants,{' '}
-                    {f.stats?.competitions ?? 0} competitions]
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-              {[
-                { label: 'Categories', checked: cloneCategories, set: setCloneCategories },
-                { label: 'Teams', checked: cloneTeams, set: setCloneTeams },
-                { label: 'Competitions', checked: cloneCompetitions, set: setCloneCompetitions },
-                { label: 'Participants', checked: cloneParticipants, set: setCloneParticipants },
-              ].map((item) => (
-                <label
-                  key={item.label}
-                  className="inline-flex items-center gap-2 rounded-xl border border-[#DCE4F7] bg-[#F8FAFF] px-3 py-2 font-semibold text-[#1E293B] cursor-pointer"
-                >
-                  <input
-                    type="checkbox"
-                    checked={item.checked}
-                    onChange={(e) => {
-                      item.set(e.target.checked);
-                      setClonePreview(null);
-                    }}
-                    className="h-3.5 w-3.5 rounded text-[#4F46E5]"
-                  />
-                  <span>{item.label}</span>
-                </label>
-              ))}
-            </div>
-
-            <button
-              type="button"
-              disabled={
-                !sourceFestId ||
-                previewingClone ||
-                (!cloneCategories && !cloneTeams && !cloneCompetitions && !cloneParticipants)
-              }
-              onClick={() => handleRunClone('preview')}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[#4F46E5] hover:bg-[#4338CA] disabled:opacity-50 px-4 py-2 text-xs font-bold text-white cursor-pointer"
-            >
-              {previewingClone && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-              <span>{previewingClone ? 'Analyzing...' : 'Preview Clone'}</span>
-            </button>
-
-            {clonePreview && (
-              <PreviewSummaryBox
-                preview={clonePreview}
-                confirmLabel="Confirm Clone"
-                committing={committingClone}
-                onConfirm={() => handleRunClone('commit')}
-                onReset={() => setClonePreview(null)}
-              />
-            )}
-          </div>
         )}
       </div>
     </div>

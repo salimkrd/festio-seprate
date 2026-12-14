@@ -2,47 +2,92 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPosterPreset } from '@/domain/poster';
 
 const harness = vi.hoisted(() => {
-  const documents = new Map<string, Record<string, unknown>>();
+  type Row = Record<string, unknown>;
+  const tables = new Map<string, Row[]>();
   const writes: string[] = [];
-  const snapshot = (path: string) => ({
-    id: path.split('/').at(-1)!,
-    exists: documents.has(path),
-    data: () => documents.get(path),
-  });
-  const document = (path: string) => ({
-    path,
-    get: async () => snapshot(path),
-    set: async (value: Record<string, unknown>) => { documents.set(path, structuredClone(value)); writes.push(path); },
-    delete: async () => { documents.delete(path); writes.push(path); },
-    collection: (name: string) => collection(`${path}/${name}`),
-  });
-  const collection = (path: string, filter?: { field: string; value: unknown }) => ({
-    doc: (id: string) => document(`${path}/${id}`),
-    where: (field: string, _operator: string, value: unknown) => collection(path, { field, value }),
-    get: async () => ({ docs: [...documents.keys()].filter(key =>
-      key.startsWith(`${path}/`) && key.split('/').length === path.split('/').length + 1 &&
-      (!filter || documents.get(key)?.[filter.field] === filter.value),
-    ).map(snapshot) }),
-  });
-  const db = {
-    collection,
-    runTransaction: async <T>(callback: (transaction: {
-      get: (ref: ReturnType<typeof document>) => Promise<ReturnType<typeof snapshot>>;
-      set: (ref: ReturnType<typeof document>, data: Record<string, unknown>) => void;
-    }) => Promise<T>) => {
-      const pending: Array<() => Promise<void>> = [];
-      const result = await callback({
-        get: async ref => snapshot(ref.path),
-        set: (ref, data) => { pending.push(() => ref.set(data)); },
-      });
-      for (const write of pending) await write();
-      return result;
-    },
+
+  const getRows = (table: string): Row[] => {
+    if (!tables.has(table)) tables.set(table, []);
+    return tables.get(table)!;
   };
-  return { documents, writes, db, available: true, assertAdmin: vi.fn() };
+
+  const pkMap: Record<string, string> = {
+    results: 'id',
+    result_posters: 'result_id',
+    result_poster_drafts: 'result_id',
+    poster_templates: 'id',
+    points_ledger: 'id',
+  };
+
+  const makeBuilder = (table: string) => {
+    const filters: Array<{ col: string; val: unknown }> = [];
+    let pendingOp: 'select' | 'upsert' | 'delete' = 'select';
+    let payload: Row | Row[] | null = null;
+    const pk = pkMap[table] || 'id';
+
+    const matches = (row: Row) => filters.every((f) => row[f.col] === f.val);
+
+    const execute = () => {
+      const rows = getRows(table);
+      if (pendingOp === 'upsert' && payload) {
+        const list = Array.isArray(payload) ? payload : [payload];
+        for (const item of list) {
+          const idx = rows.findIndex((r) => r[pk] === item[pk]);
+          if (idx >= 0) rows[idx] = { ...rows[idx], ...structuredClone(item) };
+          else rows.push(structuredClone(item));
+          writes.push(`${table}/${String(item[pk])}`);
+        }
+        return { data: null, error: null };
+      }
+      if (pendingOp === 'delete') {
+        const kept = rows.filter((r) => !matches(r));
+        if (kept.length !== rows.length) {
+          writes.push(`${table}:delete`);
+        }
+        tables.set(table, kept);
+        return { data: null, error: null };
+      }
+      return { data: rows.filter(matches).map((r) => structuredClone(r)), error: null };
+    };
+
+    const builder = {
+      select: () => builder,
+      order: () => builder,
+      eq: (col: string, val: unknown) => {
+        filters.push({ col, val });
+        return builder;
+      },
+      upsert: (p: Row | Row[]) => {
+        pendingOp = 'upsert';
+        payload = p;
+        return builder;
+      },
+      delete: () => {
+        pendingOp = 'delete';
+        return builder;
+      },
+      maybeSingle: async () => {
+        const res = execute();
+        return { data: res.data?.[0] ?? null, error: null };
+      },
+      then: (resolve: (v: ReturnType<typeof execute>) => void) =>
+        Promise.resolve(execute()).then(resolve),
+    };
+    return builder;
+  };
+
+  const admin = { from: (t: string) => makeBuilder(t) };
+  return {
+    tables,
+    getRows,
+    writes,
+    admin,
+    available: true,
+    assertAdmin: vi.fn(),
+  };
 });
 
-vi.mock('@/lib/firebase/admin', () => ({ getAdminDb: () => harness.available ? harness.db : null }));
+vi.mock('@/lib/supabase/admin', () => ({ getSupabaseAdmin: () => (harness.available ? harness.admin : null) }));
 vi.mock('@/services/authService', () => ({ AuthService: { assertAdmin: harness.assertAdmin } }));
 
 import { PosterService } from '@/services/posterService';
@@ -51,20 +96,23 @@ describe('Poster persistence and publication boundaries', () => {
   const released = createPosterPreset('laureate');
   const draft = createPosterPreset('editorial');
   const officialResult = {
-    resultStatus: 'PUBLISHED', competitionId: 'event-1', posterReleased: false,
+    id: 'result-1',
+    result_status: 'PUBLISHED',
+    competition_id: 'event-1',
+    poster_released: false,
     ranks: [{ candidateName: 'Winner', rank: 1, officialPoints: 11, score: 95 }],
   };
 
   beforeEach(() => {
     harness.available = true;
-    harness.documents.clear();
+    harness.tables.clear();
     harness.writes.length = 0;
     harness.assertAdmin.mockReset().mockImplementation(async (token: string) => {
       if (token !== 'admin-token') throw new Error('Unauthorized: Operation requires ADMIN role.');
       return { uid: 'verified-admin', role: 'ADMIN' };
     });
-    harness.documents.set('results/result-1', structuredClone(officialResult));
-    harness.documents.set('pointsLedger/result-1_winner', { points: 11, status: 'COMMITTED' });
+    harness.getRows('results').push(structuredClone(officialResult));
+    harness.getRows('points_ledger').push({ id: 'result-1_winner', points: 11, status: 'COMMITTED' });
   });
 
   it('requires verified admin authorization for all drafts and template operations', async () => {
@@ -94,13 +142,12 @@ describe('Poster persistence and publication boundaries', () => {
     const adminPosters = await PosterService.listAdmin('admin-token');
     expect(adminPosters[0].posterDraftConfig?.colorPreset).toBe('monochrome');
     expect(adminPosters[0].posterPublishedConfig?.colorPreset).toBe('royal');
-    expect(harness.documents.get('results/result-1')).toEqual(officialResult);
-    expect(harness.documents.get('pointsLedger/result-1_winner')).toEqual({ points: 11, status: 'COMMITTED' });
-    expect(harness.writes.every(path => path.startsWith('resultPoster'))).toBe(true);
+    expect(harness.getRows('results').find((r) => r.id === 'result-1')).toEqual(officialResult);
+    expect(harness.writes.every((w) => w.startsWith('result_poster'))).toBe(true);
   });
 
   it('rejects releasing unpublished or missing official results without writing anything', async () => {
-    harness.documents.set('results/result-1', { ...officialResult, resultStatus: 'READY_TO_PUBLISH' });
+    harness.getRows('results')[0].result_status = 'READY_TO_PUBLISH';
     await expect(PosterService.saveResult('admin-token', 'result-1', { config: released, release: true })).rejects.toThrow('officially published');
     await expect(PosterService.saveResult('admin-token', 'not-saved', { config: released, release: true })).rejects.toThrow('not found');
     expect(harness.writes).toEqual([]);
@@ -111,18 +158,22 @@ describe('Poster persistence and publication boundaries', () => {
     await PosterService.saveResult('admin-token', 'result-1', { config: draft, release: false });
     expect(await PosterService.listReleased()).toEqual([]);
     expect((await PosterService.listAdmin('admin-token'))[0].posterDraftConfig?.colorPreset).toBe('monochrome');
-    expect(harness.documents.get('resultPosters/result-1')).not.toHaveProperty('config');
+    expect(harness.getRows('result_posters').find((p) => p.result_id === 'result-1')?.released).toBe(false);
   });
 
   it('hides a released poster when its authoritative result is later revised', async () => {
     await PosterService.saveResult('admin-token', 'result-1', { config: released, release: true });
-    harness.documents.set('results/result-1', { ...officialResult, resultStatus: 'REVISION_REQUIRED' });
+    harness.getRows('results')[0].result_status = 'REVISION_REQUIRED';
     expect(await PosterService.listReleased()).toEqual([]);
     expect((await PosterService.listAdmin('admin-token'))[0].posterReleased).toBe(false);
   });
 
   it('preserves legacy releases on draft save, and a withdrawal cannot restore the legacy poster', async () => {
-    harness.documents.set('results/result-1', { ...officialResult, posterReleased: true, posterConfig: released });
+    harness.getRows('results')[0] = {
+      ...officialResult,
+      poster_released: true,
+      poster_config: released,
+    };
     expect((await PosterService.listReleased())[0].config.colorPreset).toBe('royal');
     await PosterService.saveResult('admin-token', 'result-1', { config: draft });
     expect((await PosterService.listReleased())[0].config.colorPreset).toBe('royal');
@@ -131,7 +182,11 @@ describe('Poster persistence and publication boundaries', () => {
   });
 
   it('persists, reloads and deletes reusable templates without publishing them', async () => {
-    const templates = await PosterService.saveTemplate('admin-token', { id: 'template-1', name: '  Festival winners  ', config: draft });
+    const templates = await PosterService.saveTemplate('admin-token', {
+      id: 'template-1',
+      name: '  Festival winners  ',
+      config: draft,
+    });
     expect(templates[0]).toMatchObject({ id: 'template-1', name: 'Festival winners', config: { colorPreset: 'monochrome' } });
     expect(await PosterService.listTemplates('admin-token')).toEqual(templates);
     expect(await PosterService.listReleased()).toEqual([]);
@@ -140,42 +195,59 @@ describe('Poster persistence and publication boundaries', () => {
 
   it('releases one reusable template for all published results and keeps its public snapshot until updates are released', async () => {
     await PosterService.saveTemplate('admin-token', {
-      id: 'global-template', name: 'Festival poster', config: draft,
+      id: 'global-template',
+      name: 'Festival poster',
+      config: draft,
     });
     expect(await PosterService.listReleasedTemplates()).toEqual([]);
 
     await PosterService.saveTemplate('admin-token', {
-      id: 'global-template', name: 'Festival poster', config: released, released: true,
+      id: 'global-template',
+      name: 'Festival poster',
+      config: released,
+      released: true,
     });
     const firstRelease = await PosterService.listReleasedTemplates();
     expect(firstRelease).toHaveLength(1);
     expect(firstRelease[0]).toMatchObject({
-      id: 'global-template', name: 'Festival poster', released: true,
+      id: 'global-template',
+      name: 'Festival poster',
+      released: true,
       config: { colorPreset: 'royal' },
     });
 
-    // Saving editor changes should not silently change the version already released publicly.
     await PosterService.saveTemplate('admin-token', {
-      id: 'global-template', name: 'Festival poster', config: draft,
+      id: 'global-template',
+      name: 'Festival poster',
+      config: draft,
     });
     expect((await PosterService.listReleasedTemplates())[0].config.colorPreset).toBe('royal');
     expect((await PosterService.listTemplates('admin-token'))[0].config.colorPreset).toBe('monochrome');
 
-    // The new version becomes public only when the admin explicitly releases it.
     await PosterService.saveTemplate('admin-token', {
-      id: 'global-template', name: 'Festival poster', config: draft, released: true,
+      id: 'global-template',
+      name: 'Festival poster',
+      config: draft,
+      released: true,
     });
     expect((await PosterService.listReleasedTemplates())[0].config.colorPreset).toBe('monochrome');
 
     await PosterService.saveTemplate('admin-token', {
-      id: 'global-template', name: 'Festival poster', config: draft, released: false,
+      id: 'global-template',
+      name: 'Festival poster',
+      config: draft,
+      released: false,
     });
     expect(await PosterService.listReleasedTemplates()).toEqual([]);
   });
 
   it('rejects invalid config and identifiers and fails closed if storage is unavailable', async () => {
     await expect(PosterService.saveResult('admin-token', '../result-1', { config: draft })).rejects.toThrow('identifier');
-    await expect(PosterService.saveResult('admin-token', 'result-1', { config: { ...draft, backgroundImage: 'https://untrusted.test/image.png' } })).rejects.toThrow('Invalid background');
+    await expect(
+      PosterService.saveResult('admin-token', 'result-1', {
+        config: { ...draft, backgroundImage: 'https://untrusted.test/image.png' },
+      })
+    ).rejects.toThrow('Invalid background');
     await expect(PosterService.saveResult('admin-token', 'result-1', { config: draft, release: 'true' })).rejects.toThrow('true or false');
     await expect(PosterService.saveTemplate('admin-token', { id: 'template-1', name: ' ', config: draft })).rejects.toThrow('name');
     expect(harness.writes).toEqual([]);

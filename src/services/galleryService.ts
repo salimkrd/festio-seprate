@@ -1,15 +1,23 @@
 import { randomUUID } from 'node:crypto';
-import { getAdminDb } from '@/lib/firebase/admin';
-import { getAdminFestivalCollection, getAdminFestivalDoc } from '@/lib/firebase/festivalApiScope';
-import { getFestivalStoragePath, resolveFestivalScope, type FestivalScopeTarget } from '@/lib/firebase/festivalScope';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
+import { getFestivalStoragePath } from '@/lib/festival/scope';
 import { AuthService } from '@/services/authService';
 import { ObjectStorageService } from '@/services/objectStorageService';
-import { isGalleryAlbumId, isGalleryStatus, type GalleryAlbumId, type GalleryImage, type GalleryStatus } from '@/domain/gallery';
+import {
+  isGalleryAlbumId,
+  isGalleryStatus,
+  type GalleryAlbumId,
+  type GalleryImage,
+  type GalleryStatus,
+} from '@/domain/gallery';
+import type { Database } from '@/types/supabase';
+
+type GalleryRow = Database['public']['Tables']['gallery_images']['Row'];
 
 function database() {
-  const db = getAdminDb();
-  if (!db) throw new Error('Gallery database is unavailable. Please try again later.');
-  return db;
+  const admin = getSupabaseAdmin();
+  if (!admin) throw new Error('Gallery database is unavailable. Please try again later.');
+  return admin;
 }
 
 function cleanText(value: unknown, label: string, maxLength: number, required = false): string {
@@ -20,30 +28,23 @@ function cleanText(value: unknown, label: string, maxLength: number, required = 
   return text;
 }
 
-function toGalleryImage(id: string, data: Record<string, unknown>): GalleryImage | null {
-  if (
-    !isGalleryAlbumId(data.albumId) ||
-    !isGalleryStatus(data.status) ||
-    typeof data.title !== 'string' ||
-    typeof data.imageUrl !== 'string' ||
-    typeof data.storagePath !== 'string'
-  ) return null;
-
+function toGalleryImage(row: GalleryRow): GalleryImage | null {
+  if (!isGalleryAlbumId(row.album_id) || !isGalleryStatus(row.status)) return null;
   return {
-    id,
-    albumId: data.albumId,
-    title: data.title,
-    caption: typeof data.caption === 'string' ? data.caption : '',
-    altText: typeof data.altText === 'string' ? data.altText : data.title,
-    imageUrl: data.imageUrl,
-    storagePath: data.storagePath,
-    status: data.status,
-    mimeType: typeof data.mimeType === 'string' ? data.mimeType : 'image/jpeg',
-    fileSize: typeof data.fileSize === 'number' ? data.fileSize : 0,
-    createdAt: typeof data.createdAt === 'string' ? data.createdAt : '',
-    updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : '',
-    uploadedBy: typeof data.uploadedBy === 'string' ? data.uploadedBy : '',
-    ...(typeof data.updatedBy === 'string' ? { updatedBy: data.updatedBy } : {}),
+    id: row.id,
+    albumId: row.album_id,
+    title: row.title,
+    caption: row.caption,
+    altText: row.alt_text || row.title,
+    imageUrl: row.image_url,
+    storagePath: row.storage_path,
+    status: row.status,
+    mimeType: row.mime_type || 'image/jpeg',
+    fileSize: row.file_size || 0,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    uploadedBy: row.uploaded_by,
+    ...(row.updated_by ? { updatedBy: row.updated_by } : {}),
   };
 }
 
@@ -53,19 +54,29 @@ export class GalleryService {
     albumId?: GalleryAlbumId;
     offset?: number;
     limit?: number;
-    scope?: FestivalScopeTarget;
+    scope?: unknown;
   } = {}): Promise<{ images: GalleryImage[]; total: number; nextOffset: number; hasMore: boolean }> {
-    const scope = options.scope ?? resolveFestivalScope(null);
-    const collection = getAdminFestivalCollection(database(), scope, 'galleryImages');
-    const snapshot = options.includeUnpublished
-      ? await collection.get()
-      : await collection.where('status', '==', 'PUBLISHED').get();
+    const db = database();
+    let query = db
+      .from('gallery_images')
+      .select('*')
+      .order('created_at', { ascending: false });
 
-    const all = snapshot.docs
-      .map(doc => toGalleryImage(doc.id, doc.data()))
-      .filter((item): item is GalleryImage => Boolean(item))
-      .filter(item => !options.albumId || item.albumId === options.albumId)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    if (!options.includeUnpublished) {
+      query = query.eq('status', 'PUBLISHED');
+    }
+    if (options.albumId) {
+      query = query.eq('album_id', options.albumId);
+    }
+
+    const { data, error } = await query;
+    if (error) {
+      throw new Error(`Gallery lookup failed: ${error.message}`);
+    }
+
+    const all = (data || [])
+      .map(toGalleryImage)
+      .filter((item): item is GalleryImage => Boolean(item));
 
     const offset = Math.max(0, options.offset || 0);
     const limit = Math.max(1, Math.min(1000, options.limit || 12));
@@ -85,14 +96,11 @@ export class GalleryService {
       title: unknown;
       caption: unknown;
       altText: unknown;
-      scope?: FestivalScopeTarget;
+      scope?: unknown;
       requestOrigin?: string | null;
-    },
+    }
   ): Promise<GalleryImage> {
-    const admin = await AuthService.assertAdmin(adminIdToken);
-    const scope = input.scope ?? resolveFestivalScope(
-      admin.festivalId ? { id: admin.festivalId, slug: admin.festivalSlug, isLegacyRoot: false } : null
-    );
+    const adminUser = await AuthService.assertAdmin(adminIdToken);
     if (!isGalleryAlbumId(input.albumId)) throw new Error('Validation error: Choose a valid gallery album.');
 
     const title = cleanText(input.title, 'Photo title', 100, true);
@@ -105,7 +113,7 @@ export class GalleryService {
     }
 
     const id = randomUUID();
-    const storagePath = getFestivalStoragePath(scope, `gallery/${input.albumId}/${id}.${input.extension}`);
+    const storagePath = getFestivalStoragePath(`gallery/${input.albumId}/${id}.${input.extension}`);
     const uploaded = await ObjectStorageService.uploadObject({
       storagePath,
       bytes: input.bytes,
@@ -116,131 +124,131 @@ export class GalleryService {
     const imageUrl = uploaded.url;
     const now = new Date().toISOString();
 
-    const record = {
-      albumId: input.albumId,
-      title,
-      caption,
-      altText,
-      imageUrl,
-      storagePath,
-      status: 'DRAFT' as const,
-      mimeType: input.mimeType,
-      fileSize: input.bytes.length,
-      createdAt: now,
-      updatedAt: now,
-      uploadedBy: admin.uid,
-    };
+    const { data, error } = await database()
+      .from('gallery_images')
+      .insert({
+        id,
+        album_id: input.albumId,
+        title,
+        caption,
+        alt_text: altText,
+        image_url: imageUrl,
+        storage_path: storagePath,
+        status: 'DRAFT',
+        mime_type: input.mimeType,
+        file_size: input.bytes.length,
+        created_at: now,
+        updated_at: now,
+        uploaded_by: adminUser.uid,
+      })
+      .select('*')
+      .single();
 
-    try {
-      await getAdminFestivalDoc(database(), scope, 'galleryImages', id).set(record);
-    } catch (error) {
-      await ObjectStorageService.deleteObject(storagePath).catch(() => undefined);
-      throw error;
+    if (error || !data) {
+      throw new Error(`Unable to save gallery photo: ${error?.message || 'unknown error'}`);
     }
 
-    return { id, ...record };
+    return toGalleryImage(data)!;
+  }
+
+  static async updateMetadata(
+    adminIdToken: string,
+    id: string,
+    input: { albumId?: unknown; title?: unknown; caption?: unknown; altText?: unknown; status?: unknown },
+    _scope?: unknown
+  ): Promise<GalleryImage> {
+    const adminUser = await AuthService.assertAdmin(adminIdToken);
+    if (!id || typeof id !== 'string') throw new Error('Validation error: Gallery photo ID is required.');
+
+    const db = database();
+    const { data: existing } = await db
+      .from('gallery_images')
+      .select('*')
+      .eq('id', id)
+      .maybeSingle();
+    if (!existing) throw new Error('Gallery photo not found.');
+
+    const patch: Partial<Database['public']['Tables']['gallery_images']['Update']> = {
+      updated_at: new Date().toISOString(),
+      updated_by: adminUser.uid,
+    };
+
+    if (input.albumId !== undefined) {
+      if (!isGalleryAlbumId(input.albumId)) throw new Error('Validation error: Choose a valid gallery album.');
+      patch.album_id = input.albumId;
+    }
+    if (input.title !== undefined) patch.title = cleanText(input.title, 'Photo title', 100, true);
+    if (input.caption !== undefined) patch.caption = cleanText(input.caption, 'Caption', 300);
+    if (input.altText !== undefined) {
+      const fallbackTitle = patch.title || existing.title;
+      patch.alt_text = cleanText(input.altText || fallbackTitle, 'Alternative text', 300, true);
+    }
+    if (input.status !== undefined) {
+      if (!isGalleryStatus(input.status)) throw new Error('Validation error: Invalid gallery status.');
+      patch.status = input.status as GalleryStatus;
+    }
+
+    const { data: updated, error } = await db
+      .from('gallery_images')
+      .update(patch)
+      .eq('id', id)
+      .select('*')
+      .single();
+
+    if (error || !updated) {
+      throw new Error(`Unable to update gallery photo: ${error?.message || 'unknown error'}`);
+    }
+
+    return toGalleryImage(updated)!;
+  }
+
+  static async remove(adminIdToken: string, id: string, _scope?: unknown): Promise<void> {
+    await AuthService.assertAdmin(adminIdToken);
+    if (!id || typeof id !== 'string') throw new Error('Validation error: Gallery photo ID is required.');
+
+    const db = database();
+    const { data: existing } = await db
+      .from('gallery_images')
+      .select('id, storage_path')
+      .eq('id', id)
+      .maybeSingle();
+    if (!existing) throw new Error('Gallery photo not found.');
+
+    if (existing.storage_path) {
+      await ObjectStorageService.deleteObject(existing.storage_path).catch(() => {});
+    }
+
+    await db.from('gallery_images').delete().eq('id', id);
   }
 
   static async update(
     adminIdToken: string,
-    idValue: unknown,
-    input: {
-      albumId?: unknown;
-      title?: unknown;
-      caption?: unknown;
-      altText?: unknown;
-      status?: unknown;
-      scope?: FestivalScopeTarget;
-    },
+    id: unknown,
+    input: { albumId?: unknown; title?: unknown; caption?: unknown; altText?: unknown; status?: unknown }
   ): Promise<GalleryImage> {
-    const admin = await AuthService.assertAdmin(adminIdToken);
-    const scope = input.scope ?? resolveFestivalScope(
-      admin.festivalId ? { id: admin.festivalId, slug: admin.festivalSlug, isLegacyRoot: false } : null
-    );
-    if (typeof idValue !== 'string' || !/^[a-zA-Z0-9_-]{8,100}$/.test(idValue)) {
-      throw new Error('Validation error: Invalid gallery image ID.');
-    }
-
-    const ref = getAdminFestivalDoc(database(), scope, 'galleryImages', idValue);
-    const existing = await ref.get();
-    if (!existing.exists) throw new Error('Gallery image not found.');
-
-    const updates: Record<string, unknown> = {};
-    if (Object.prototype.hasOwnProperty.call(input, 'albumId')) {
-      if (!isGalleryAlbumId(input.albumId)) throw new Error('Validation error: Choose a valid gallery album.');
-      updates.albumId = input.albumId;
-    }
-    if (Object.prototype.hasOwnProperty.call(input, 'title')) updates.title = cleanText(input.title, 'Photo title', 100, true);
-    if (Object.prototype.hasOwnProperty.call(input, 'caption')) updates.caption = cleanText(input.caption, 'Caption', 300);
-    if (Object.prototype.hasOwnProperty.call(input, 'altText')) updates.altText = cleanText(input.altText, 'Alternative text', 300, true);
-    if (Object.prototype.hasOwnProperty.call(input, 'status')) {
-      if (!isGalleryStatus(input.status)) throw new Error('Validation error: Choose a valid photo status.');
-      updates.status = input.status;
-    }
-    if (!Object.keys(updates).length) throw new Error('Validation error: No gallery changes were supplied.');
-
-    updates.updatedAt = new Date().toISOString();
-    updates.updatedBy = admin.uid;
-    await ref.update(updates);
-
-    const updated = await ref.get();
-    const image = toGalleryImage(updated.id, updated.data()!);
-    if (!image) throw new Error('Gallery image could not be read after saving.');
-    return image;
+    return this.updateMetadata(adminIdToken, String(id || ''), input);
   }
 
-  static async publishAllDrafts(
-    adminIdToken: string,
-    scopeOverride?: FestivalScopeTarget
-  ): Promise<number> {
-    const admin = await AuthService.assertAdmin(adminIdToken);
-    const scope = scopeOverride ?? resolveFestivalScope(
-      admin.festivalId ? { id: admin.festivalId, slug: admin.festivalSlug, isLegacyRoot: false } : null
-    );
-    const db = database();
-    const drafts = await getAdminFestivalCollection(db, scope, 'galleryImages').where('status', '==', 'DRAFT').get();
-    if (drafts.empty) return 0;
-
-    const now = new Date().toISOString();
-    const batchSize = 450;
-    for (let offset = 0; offset < drafts.docs.length; offset += batchSize) {
-      const batch = db.batch();
-      drafts.docs.slice(offset, offset + batchSize).forEach(document => {
-        batch.update(document.ref, {
-          status: 'PUBLISHED',
-          updatedAt: now,
-          updatedBy: admin.uid,
-        });
-      });
-      await batch.commit();
-    }
-
-    return drafts.docs.length;
+  static async delete(adminIdToken: string, id: unknown, _scope?: unknown): Promise<void> {
+    return this.remove(adminIdToken, String(id || ''));
   }
 
-  static async delete(
-    adminIdToken: string,
-    idValue: unknown,
-    scopeOverride?: FestivalScopeTarget
-  ): Promise<void> {
-    const admin = await AuthService.assertAdmin(adminIdToken);
-    const scope = scopeOverride ?? resolveFestivalScope(
-      admin.festivalId ? { id: admin.festivalId, slug: admin.festivalSlug, isLegacyRoot: false } : null
-    );
-    if (typeof idValue !== 'string' || !/^[a-zA-Z0-9_-]{8,100}$/.test(idValue)) {
-      throw new Error('Validation error: Invalid gallery image ID.');
-    }
-
+  static async publishAllDrafts(adminIdToken: string, _scope?: unknown): Promise<number> {
+    const adminUser = await AuthService.assertAdmin(adminIdToken);
     const db = database();
-    const ref = getAdminFestivalDoc(db, scope, 'galleryImages', idValue);
-    const snapshot = await ref.get();
-    if (!snapshot.exists) throw new Error('Gallery image not found.');
+    const { data, error } = await db
+      .from('gallery_images')
+      .update({
+        status: 'PUBLISHED',
+        updated_at: new Date().toISOString(),
+        updated_by: adminUser.uid,
+      })
+      .eq('status', 'DRAFT')
+      .select('id');
 
-    const storagePath = snapshot.data()?.storagePath;
-    const expectedPrefix = getFestivalStoragePath(scope, 'gallery/');
-    if (typeof storagePath === 'string' && storagePath.startsWith(expectedPrefix)) {
-      await ObjectStorageService.deleteObject(storagePath);
+    if (error) {
+      throw new Error(`Unable to publish draft photos: ${error.message}`);
     }
-    await ref.delete();
+    return data?.length || 0;
   }
 }

@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { AuthService } from '@/services/authService';
 import { ScopedBackupService, type ScopedFestivalBackupPackage } from '@/services/scopedBackupService';
-import { resolveApiFestivalScope } from '@/lib/firebase/festivalApiScope';
 
 export async function GET(req: NextRequest) {
   try {
@@ -12,8 +11,7 @@ export async function GET(req: NextRequest) {
     }
 
     const adminUser = await AuthService.assertAdmin(idToken);
-    const scope = resolveApiFestivalScope(req, adminUser);
-    const pkg = await ScopedBackupService.exportFestivalBackup(scope, adminUser.uid);
+    const pkg = await ScopedBackupService.exportFestivalBackup(adminUser.uid);
     return NextResponse.json(pkg, { status: 200 });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Failed to export festival backup.';
@@ -31,7 +29,6 @@ export async function POST(req: NextRequest) {
     }
 
     const adminUser = await AuthService.assertAdmin(idToken);
-    const scope = resolveApiFestivalScope(req, adminUser);
 
     const body = (await req.json().catch(() => null)) as
       | {
@@ -46,7 +43,6 @@ export async function POST(req: NextRequest) {
     }
 
     const result = await ScopedBackupService.restoreFestivalBackup({
-      scope,
       backup: body.backup,
       confirmFestivalId: String(body.confirmFestivalId || ''),
       restoredBy: adminUser.uid,

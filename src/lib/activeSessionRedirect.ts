@@ -1,22 +1,8 @@
-import { auth } from '@/lib/firebase/client';
-import { onAuthStateChanged, signOut, type Auth, type User } from 'firebase/auth';
+import { getSupabaseBrowserClient } from '@/lib/supabase/client';
+import { getSupabaseAccessToken, signOutSupabase } from '@/lib/supabase/clientAuth';
 
 const TEAM_STORAGE_KEY = 'fest_current_team_user_v2';
 const JUDGE_SESSION_KEY = 'judge_session';
-
-async function waitForCurrentUser(firebaseAuth: Auth): Promise<User | null> {
-  const maybeReady = (firebaseAuth as Auth & { authStateReady?: () => Promise<void> }).authStateReady;
-  if (typeof maybeReady === 'function') {
-    await maybeReady.call(firebaseAuth);
-    return firebaseAuth.currentUser;
-  }
-  return new Promise((resolve) => {
-    const unsubscribe = onAuthStateChanged(firebaseAuth, (user) => {
-      unsubscribe();
-      resolve(user);
-    });
-  });
-}
 
 function clearTeamStorage() {
   if (typeof window === 'undefined') return;
@@ -37,21 +23,20 @@ export function clearJudgeSession() {
 }
 
 /**
- * Checks whether a Firebase staff/admin/team/super-admin user currently holds a
+ * Checks whether a Supabase staff/admin/team/super-admin user currently holds a
  * valid, non-expired, non-revoked session and returns their portal destination URL.
- * Returns null (and clears stale sessions when timed out/disabled) if unauthenticated.
  */
 export async function resolveActiveStaffDestination(options?: {
   expectedFestivalSlug?: string;
   signOutOnInvalid?: boolean;
 }): Promise<string | null> {
-  if (!auth) return null;
+  const supabase = getSupabaseBrowserClient();
+  if (!supabase) return null;
 
-  const user = await waitForCurrentUser(auth);
-  if (!user) return null;
+  const accessToken = await getSupabaseAccessToken();
+  if (!accessToken) return null;
 
   try {
-    const expectedSlug = options?.expectedFestivalSlug?.trim();
     const verifyWithToken = async (token: string) =>
       fetch('/api/auth/staff-login', {
         method: 'POST',
@@ -60,21 +45,23 @@ export async function resolveActiveStaffDestination(options?: {
           Authorization: `Bearer ${token}`,
         },
         cache: 'no-store',
-        body: JSON.stringify(expectedSlug ? { expectedFestivalSlug: expectedSlug } : {}),
+        body: JSON.stringify({}),
       });
 
-    let res = await verifyWithToken(await user.getIdToken());
+    let res = await verifyWithToken(accessToken);
     let data = await res.json().catch(() => ({}));
 
     if (res.ok && data.needsTokenRefresh) {
-      res = await verifyWithToken(await user.getIdToken(true));
-      data = await res.json().catch(() => ({}));
+      const refreshedToken = await getSupabaseAccessToken(true);
+      if (refreshedToken) {
+        res = await verifyWithToken(refreshedToken);
+        data = await res.json().catch(() => ({}));
+      }
     }
 
     if (!res.ok || !data.success || typeof data.redirectUrl !== 'string') {
-      const isCrossFestivalMismatch = Boolean(expectedSlug) && res.status === 403;
-      if (options?.signOutOnInvalid !== false && !isCrossFestivalMismatch) {
-        await signOut(auth).catch(() => {});
+      if (options?.signOutOnInvalid !== false) {
+        await signOutSupabase();
         clearTeamStorage();
       }
       return null;
@@ -119,7 +106,6 @@ export async function resolveActiveParticipantDestination(
 
 /**
  * Verifies whether a stored judge session in sessionStorage is still active and valid.
- * Clears stale or expired judge sessions automatically.
  */
 export async function resolveActiveJudgeDestination(
   headers?: Record<string, string>
@@ -159,6 +145,7 @@ export async function resolveActiveJudgeDestination(
         'Content-Type': 'application/json',
         ...(headers || {}),
       },
+      credentials: 'same-origin',
       cache: 'no-store',
       body: JSON.stringify({ assignmentId, competitionId, secret }),
     });
@@ -167,7 +154,7 @@ export async function resolveActiveJudgeDestination(
       return { assignmentId, competitionId };
     }
 
-    if ([401, 403, 404, 410].includes(res.status)) {
+    if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410) {
       clearJudgeSession();
     }
     return null;

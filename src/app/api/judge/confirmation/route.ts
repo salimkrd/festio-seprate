@@ -1,102 +1,120 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getAdminDb, syncWorkloadIdentityToken } from '@/lib/firebase/admin';
-import { getAdminFestivalCollection, getAdminFestivalDoc, resolveApiFestivalScope } from '@/lib/firebase/festivalApiScope';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
+import {
+  rowToGreenRoomRecord,
+  rowToJudgeAssignmentRecord,
+  rowToRegistrationRecord,
+} from '@/lib/supabase/mappers';
 import { verifyHash, JudgeAssignmentRecord } from '@/domain/judgeAuth';
 import {
   buildGreenRoomRosterSnapshot,
-  assertGreenRoomEntryMatchesRegistration
+  assertGreenRoomEntryMatchesRegistration,
 } from '@/domain/greenRoomRoster';
 
 export const dynamic = 'force-dynamic';
 
 function error(message: string, status: number) {
-  return NextResponse.json({ error: message }, {
-    status,
-    headers: { 'Cache-Control': 'no-store' }
-  });
+  return NextResponse.json(
+    { error: message },
+    {
+      status,
+      headers: { 'Cache-Control': 'no-store' },
+    }
+  );
 }
 
 /** Returns a server-verified, anonymous-only receipt for an already-submitted scorecard. */
 export async function POST(req: NextRequest) {
   try {
-    await syncWorkloadIdentityToken();
     const body = await req.json().catch(() => null);
     const assignmentId = typeof body?.assignmentId === 'string' ? body.assignmentId.trim() : '';
     const competitionId = typeof body?.competitionId === 'string' ? body.competitionId.trim() : '';
     const secret = typeof body?.secret === 'string' ? body.secret.trim() : '';
-    const verificationHash = typeof body?.verificationHash === 'string' ? body.verificationHash.trim() : '';
+    const verificationHash =
+      typeof body?.verificationHash === 'string' ? body.verificationHash.trim() : '';
 
     if (!assignmentId || !competitionId || !secret || !verificationHash) {
-      return error('The receipt link is incomplete. Open the receipt from the completed judge session.', 400);
+      return error(
+        'The receipt link is incomplete. Open the receipt from the completed judge session.',
+        400
+      );
     }
 
-    const scope = resolveApiFestivalScope(req);
-    const db = getAdminDb();
-    if (!db) return error('The receipt verification service is temporarily unavailable.', 503);
+    const admin = getSupabaseAdmin();
+    if (!admin) return error('The receipt verification service is temporarily unavailable.', 503);
 
-    const assignmentRef = getAdminFestivalDoc(db, scope, 'judgeAssignments', assignmentId);
-    const markEntryRef = getAdminFestivalDoc(db, scope, 'markEntries', `me-${assignmentId}`);
-    const [assignmentDoc, markEntryDoc, competitionDoc] = await Promise.all([
-      assignmentRef.get(),
-      markEntryRef.get(),
-      getAdminFestivalDoc(db, scope, 'competitions', competitionId).get()
+    const [{ data: assignmentRow }, { data: markEntry }, { data: competitionRow }] = await Promise.all([
+      admin.from('judge_assignments').select('*').eq('id', assignmentId).maybeSingle(),
+      admin.from('mark_entries').select('*').eq('id', `me-${assignmentId}`).maybeSingle(),
+      admin.from('competitions').select('*').eq('id', competitionId).maybeSingle(),
     ]);
 
-    if (!assignmentDoc.exists || !markEntryDoc.exists || !competitionDoc.exists) {
+    if (!assignmentRow || !markEntry || !competitionRow) {
       return error('The submitted scorecard receipt could not be found.', 404);
     }
 
-    const assignment = { ...assignmentDoc.data(), id: assignmentDoc.id } as JudgeAssignmentRecord;
-    const markEntry = markEntryDoc.data() || {};
-    if (assignment.competitionId !== competitionId || markEntry.competitionId !== competitionId || markEntry.assignmentId !== assignmentId) {
+    const mappedAssignment = rowToJudgeAssignmentRecord(assignmentRow);
+    const assignment = mappedAssignment as unknown as JudgeAssignmentRecord;
+    if (
+      assignment.competitionId !== competitionId ||
+      markEntry.competition_id !== competitionId ||
+      markEntry.assignment_id !== assignmentId
+    ) {
       return error('The receipt does not match this assigned competition.', 403);
     }
-    if (assignment.revoked || assignment.status !== 'SUBMITTED' || markEntry.status !== 'SUBMITTED' || markEntry.isFinal !== true) {
+    if (
+      assignment.revoked ||
+      assignment.status !== 'SUBMITTED' ||
+      markEntry.status !== 'SUBMITTED' ||
+      markEntry.is_final !== true
+    ) {
       return error('This scorecard has not been finalized as an official submission.', 409);
     }
 
-    const assignmentRecord = assignment as unknown as Record<string, unknown>;
-    const storedHash = String(assignmentRecord.verificationHash || markEntry.verificationHash || '');
-    if (!storedHash || storedHash !== verificationHash || String(markEntry.verificationHash || '') !== verificationHash) {
+    const storedHash = String(mappedAssignment.verificationHash || markEntry.verification_hash || '');
+    if (
+      !storedHash ||
+      storedHash !== verificationHash ||
+      String(markEntry.verification_hash || '') !== verificationHash
+    ) {
       return error('The digital verification hash does not match the archived scorecard.', 403);
     }
-    const secretHash = assignment.secretHash || String(assignmentRecord.hashedSecret || '');
-    if (!secretHash || !assignment.salt || !(await verifyHash(secret, secretHash, assignment.salt))) {
+    if (
+      !assignment.secretHash ||
+      !assignment.salt ||
+      !(await verifyHash(secret, assignment.secretHash, assignment.salt))
+    ) {
       return error('Judge session verification failed. Please use the original secure session.', 401);
     }
 
-    const scoreRegistrationIds = markEntry.scores && typeof markEntry.scores === 'object'
-      ? Object.keys(markEntry.scores)
-      : [];
+    const scoreRegistrationIds =
+      markEntry.scores && typeof markEntry.scores === 'object' && !Array.isArray(markEntry.scores)
+        ? Object.keys(markEntry.scores as Record<string, unknown>)
+        : [];
     let anonymousRoster: Array<{ codeLetter: string; codeIndex: number }> = [];
-    if (Array.isArray(markEntry.anonymousRoster)) {
-      anonymousRoster = markEntry.anonymousRoster
-        .filter((item: unknown): item is { codeLetter?: unknown; codeIndex?: unknown } => Boolean(item && typeof item === 'object'))
-        .filter(item => /^[A-Z]{1,2}$/.test(String(item.codeLetter || '').toUpperCase()))
-        .map(item => ({
+    if (Array.isArray(markEntry.anonymous_roster)) {
+      anonymousRoster = (markEntry.anonymous_roster as Array<unknown>)
+        .filter((item): item is { codeLetter?: unknown; codeIndex?: unknown } =>
+          Boolean(item && typeof item === 'object')
+        )
+        .filter((item) => /^[A-Z]{1,2}$/.test(String(item.codeLetter || '').toUpperCase()))
+        .map((item) => ({
           codeLetter: String(item.codeLetter).toUpperCase(),
-          codeIndex: Number.isFinite(Number(item.codeIndex)) ? Number(item.codeIndex) : 0
+          codeIndex: Number.isFinite(Number(item.codeIndex)) ? Number(item.codeIndex) : 0,
         }));
     }
 
-    // New receipts carry the exact server-only Code Letter -> registration
-    // snapshot. Verify it against the canonical current roster, but never return
-    // registration IDs or participant identity to the judge.
-    if (Array.isArray(markEntry.codeRegistrationSnapshot)) {
-      const [rosterSnapshot, registrationsSnapshot] = await Promise.all([
-        getAdminFestivalCollection(db, scope, 'greenRoomAssignments')
-          .where('competitionId', '==', competitionId)
-          .get(),
-        getAdminFestivalCollection(db, scope, 'registrations')
-          .where('competitionId', '==', competitionId)
-          .get()
+    if (Array.isArray(markEntry.code_registration_snapshot)) {
+      const [{ data: grRows }, { data: regRows }] = await Promise.all([
+        admin.from('green_room_assignments').select('*').eq('competition_id', competitionId),
+        admin.from('registrations').select('*').eq('competition_id', competitionId),
       ]);
       const roster = buildGreenRoomRosterSnapshot(
         competitionId,
-        rosterSnapshot.docs.map(doc => ({ id: doc.id, data: doc.data() as Record<string, unknown> }))
+        (grRows || []).map((row) => ({ id: row.id, data: rowToGreenRoomRecord(row) }))
       );
       const registrationById = new Map(
-        registrationsSnapshot.docs.map(doc => [doc.id, { ...doc.data(), id: doc.id } as Record<string, unknown>])
+        (regRows || []).map((row) => [row.id, rowToRegistrationRecord(row)])
       );
       for (const entry of roster.entries) {
         const liveRegistration = registrationById.get(entry.registrationId);
@@ -104,55 +122,66 @@ export async function POST(req: NextRequest) {
           !liveRegistration ||
           String(liveRegistration.status || '').trim().toUpperCase() !== 'APPROVED'
         ) {
-          throw new Error('Roster Integrity Error: The receipt cannot be matched to an approved registration.');
+          throw new Error(
+            'Roster Integrity Error: The receipt cannot be matched to an approved registration.'
+          );
         }
         assertGreenRoomEntryMatchesRegistration(entry, liveRegistration);
       }
-      const archivedMapping = markEntry.codeRegistrationSnapshot
-        .filter((item: unknown): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-        .map((item: Record<string, unknown>) => ({
+      const archivedMapping = (markEntry.code_registration_snapshot as Array<unknown>)
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map((item) => ({
           registrationId: String(item.registrationId || ''),
           codeLetter: String(item.codeLetter || '').trim().toUpperCase(),
-          codeIndex: Number(item.codeIndex)
+          codeIndex: Number(item.codeIndex),
         }))
-        .sort((a: { codeIndex: number }, b: { codeIndex: number }) => a.codeIndex - b.codeIndex);
+        .sort((a, b) => a.codeIndex - b.codeIndex);
       const currentMapping = roster.entries.map(({ registrationId, codeLetter, codeIndex }) => ({
         registrationId,
         codeLetter,
-        codeIndex
+        codeIndex,
       }));
       if (
-        markEntry.rosterVersion !== roster.version ||
+        markEntry.roster_version !== roster.version ||
         JSON.stringify(archivedMapping) !== JSON.stringify(currentMapping)
       ) {
-        return error('The archived scorecard no longer matches the verified Green Room Code Letter roster.', 409);
+        return error(
+          'The archived scorecard no longer matches the verified Green Room Code Letter roster.',
+          409
+        );
       }
 
-      const expectedRegistrationIds = roster.entries.map(entry => entry.registrationId).sort();
-      if (JSON.stringify(scoreRegistrationIds.slice().sort()) !== JSON.stringify(expectedRegistrationIds)) {
-        return error('The archived scorecard does not contain marks for the exact verified Green Room roster.', 409);
+      const expectedRegistrationIds = roster.entries.map((entry) => entry.registrationId).sort();
+      if (
+        JSON.stringify(scoreRegistrationIds.slice().sort()) !==
+        JSON.stringify(expectedRegistrationIds)
+      ) {
+        return error(
+          'The archived scorecard does not contain marks for the exact verified Green Room roster.',
+          409
+        );
       }
-      const expectedAnonymousRoster = roster.entries.map(({ codeLetter, codeIndex }) => ({ codeLetter, codeIndex }));
+      const expectedAnonymousRoster = roster.entries.map(({ codeLetter, codeIndex }) => ({
+        codeLetter,
+        codeIndex,
+      }));
       if (JSON.stringify(anonymousRoster) !== JSON.stringify(expectedAnonymousRoster)) {
-        return error('The archived anonymous Code Letter receipt does not match the verified Green Room roster.', 409);
+        return error(
+          'The archived anonymous Code Letter receipt does not match the verified Green Room roster.',
+          409
+        );
       }
     } else if (anonymousRoster.length === 0 && scoreRegistrationIds.length > 0) {
-      // Backward-compatible legacy receipt reconstruction still uses the same
-      // fail-closed canonical mapping; duplicate codes are never overwritten.
-      const [rosterSnapshot, registrationsSnapshot] = await Promise.all([
-        getAdminFestivalCollection(db, scope, 'greenRoomAssignments')
-          .where('competitionId', '==', competitionId)
-          .get(),
-        getAdminFestivalCollection(db, scope, 'registrations')
-          .where('competitionId', '==', competitionId)
-          .get()
+      const [{ data: grRows }, { data: regRows }] = await Promise.all([
+        admin.from('green_room_assignments').select('*').eq('competition_id', competitionId),
+        admin.from('registrations').select('*').eq('competition_id', competitionId),
       ]);
       const roster = buildGreenRoomRosterSnapshot(
         competitionId,
-        rosterSnapshot.docs.map(doc => ({ id: doc.id, data: doc.data() as Record<string, unknown> }))
+        (grRows || []).map((row) => ({ id: row.id, data: rowToGreenRoomRecord(row) }))
       );
       const registrationById = new Map(
-        registrationsSnapshot.docs.map(doc => [doc.id, { ...doc.data(), id: doc.id } as Record<string, unknown>])
+        (regRows || []).map((row) => [row.id, rowToRegistrationRecord(row)])
       );
       for (const entry of roster.entries) {
         const liveRegistration = registrationById.get(entry.registrationId);
@@ -160,12 +189,14 @@ export async function POST(req: NextRequest) {
           !liveRegistration ||
           String(liveRegistration.status || '').trim().toUpperCase() !== 'APPROVED'
         ) {
-          throw new Error('Roster Integrity Error: The receipt cannot be matched to an approved registration.');
+          throw new Error(
+            'Roster Integrity Error: The receipt cannot be matched to an approved registration.'
+          );
         }
         assertGreenRoomEntryMatchesRegistration(entry, liveRegistration);
       }
       anonymousRoster = scoreRegistrationIds
-        .map(registrationId => {
+        .map((registrationId) => {
           const item = roster.registrationToCode.get(registrationId);
           return item ? { codeLetter: item.codeLetter, codeIndex: item.codeIndex } : undefined;
         })
@@ -176,28 +207,36 @@ export async function POST(req: NextRequest) {
     }
 
     anonymousRoster.sort((a, b) => a.codeIndex - b.codeIndex);
-    const rawCompetition = competitionDoc.data() || {};
-    return NextResponse.json({
-      success: true,
-      verificationHash: storedHash,
-      submittedAt: String(markEntry.submittedAt || assignmentRecord.submittedAt || ''),
-      marksRecorded: scoreRegistrationIds.length,
-      competition: {
-        id: competitionDoc.id,
-        code: String(rawCompetition.code || assignment.competitionCode || ''),
-        name: String(rawCompetition.name || assignment.competitionName || ''),
-        categoryName: String(rawCompetition.categoryName || assignment.categoryName || ''),
-        type: String(rawCompetition.type || assignment.type || ''),
-        stageName: String(rawCompetition.stageName || assignment.stageName || '')
+    return NextResponse.json(
+      {
+        success: true,
+        verificationHash: storedHash,
+        submittedAt: String(markEntry.submitted_at || mappedAssignment.submittedAt || ''),
+        marksRecorded: scoreRegistrationIds.length,
+        competition: {
+          id: competitionRow.id,
+          code: String(competitionRow.code || assignment.competitionCode || ''),
+          name: String(competitionRow.name || assignment.competitionName || ''),
+          categoryName: String(competitionRow.category_name || assignment.categoryName || ''),
+          type: String(competitionRow.type || assignment.type || ''),
+          stageName: String(competitionRow.stage_name || assignment.stageName || ''),
+        },
+        contestants: anonymousRoster,
       },
-      contestants: anonymousRoster
-    }, { headers: { 'Cache-Control': 'no-store' } });
+      { headers: { 'Cache-Control': 'no-store' } }
+    );
   } catch (cause) {
     const message = cause instanceof Error ? cause.message : 'unknown error';
     console.error('[JudgeConfirmation] Receipt verification failed:', message);
     if (message.includes('Roster Integrity Error')) {
-      return error('The official receipt cannot be matched to a verified Green Room Code Letter roster.', 409);
+      return error(
+        'The official receipt cannot be matched to a verified Green Room Code Letter roster.',
+        409
+      );
     }
-    return error('The official receipt could not be verified. Please retry using the original judge session.', 500);
+    return error(
+      'The official receipt could not be verified. Please retry using the original judge session.',
+      500
+    );
   }
 }

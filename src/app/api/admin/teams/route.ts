@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { TeamService } from '@/services/teamService';
 import { AuthService } from '@/services/authService';
-import { resolveApiFestivalScope } from '@/lib/firebase/festivalApiScope';
 import { handleApiError } from '@/lib/apiErrorHelper';
+import { getTrustedAppUrl } from '@/lib/trustedUrl';
 
 function extractToken(req: NextRequest, body?: unknown): string {
   const authHeader = req.headers.get('authorization');
@@ -27,16 +27,13 @@ export async function GET(req: NextRequest) {
         { status: 401 }
       );
     }
-    const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = resolveApiFestivalScope(req, adminUser);
-    const teams = await TeamService.listTeams(adminIdToken, scope);
+    await AuthService.assertAdmin(adminIdToken);
+    const teams = await TeamService.listTeams(adminIdToken);
     return NextResponse.json({ teams }, { status: 200 });
   } catch (err: unknown) {
     return handleApiError(err);
   }
 }
-
-import { getTrustedAppUrl } from '@/lib/trustedUrl';
 
 export async function POST(req: NextRequest) {
   try {
@@ -50,8 +47,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = resolveApiFestivalScope(req, adminUser);
+    await AuthService.assertAdmin(adminIdToken);
 
     const result = await TeamService.createTeamWithManager(adminIdToken, {
       name: body.name,
@@ -62,15 +58,17 @@ export async function POST(req: NextRequest) {
       managerName: body.managerName,
       managerPhone: body.managerPhone,
       appUrl: getTrustedAppUrl(req),
-      scope
     });
 
-    return NextResponse.json({
-      success: true,
-      team: result.team,
-      managerUid: result.managerUid,
-      invitation: result.invitation
-    }, { status: 201 });
+    return NextResponse.json(
+      {
+        success: true,
+        team: result.team,
+        managerUid: result.managerUid,
+        invitation: result.invitation,
+      },
+      { status: 201 }
+    );
   } catch (err: unknown) {
     return handleApiError(err);
   }

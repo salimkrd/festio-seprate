@@ -1,22 +1,20 @@
 /**
- * Points Ledger Service (Trusted Server Operations)
- * 
+ * Points Ledger Service (Supabase Postgres)
+ *
  * Enforces:
  * - Idempotent ledger entry commits
  * - Reversal / correction handling
- * - Atomic recalculation of the official team championship leaderboard
+ * - Recalculation of the official team championship leaderboard
  */
 
-import { getAdminDb } from '@/lib/firebase/admin';
-import { getAdminFestivalCollection, getAdminFestivalDoc } from '@/lib/firebase/festivalApiScope';
-import { resolveFestivalScope, type FestivalScopeTarget } from '@/lib/firebase/festivalScope';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import {
   PointsLedgerEntry,
   recalculateTeamChampionship,
-  CompetitionRankInput
+  CompetitionRankInput,
 } from '@/domain/ledger';
 import { CompetitionType, getChampionshipPointsWithProfile } from '@/domain/scoring';
-import { FirestoreLeaderboardEntry } from '@/types/firestore';
+import type { Grade } from '@/domain/scoring';
 import { AuthService } from './authService';
 import { ScoringProfileService } from './scoringProfileService';
 
@@ -35,7 +33,7 @@ export class PointsLedgerService {
       scoringProfileVersion?: number;
     }>;
     adminIdToken: string;
-    scope?: FestivalScopeTarget;
+    scope?: unknown;
     markAnnounced?: boolean;
   }): Promise<{ success: boolean; resultsPublished: number; entriesCommitted: number }> {
     if (!params.adminIdToken || typeof params.adminIdToken !== 'string') {
@@ -43,88 +41,97 @@ export class PointsLedgerService {
     }
 
     const adminUser = await AuthService.assertAdmin(params.adminIdToken);
-    const scope = params.scope ?? resolveFestivalScope(
-      adminUser.festivalId ? { id: adminUser.festivalId, slug: adminUser.festivalSlug, isLegacyRoot: false } : null
-    );
-    const db = getAdminDb();
-    if (!db) {
+    const admin = getSupabaseAdmin();
+    if (!admin) {
       throw new Error('Database service unavailable.');
     }
 
-    const activeProfile = await ScoringProfileService.getActiveProfile(scope);
+    const activeProfile = await ScoringProfileService.getActiveProfile();
     let entriesCommitted = 0;
+
     for (const result of params.results) {
-      const existingSnap = await getAdminFestivalCollection(db, scope, 'pointsLedger')
-        .where('resultId', '==', result.resultId)
-        .get();
       const publishedAt = new Date().toISOString();
-      const batch = db.batch();
-      const expectedEntryIds = new Set(result.ranks.map(rank => `${result.resultId}_${rank.registrationId}`));
       const stampedProfileId = result.scoringProfileId || activeProfile.id;
       const stampedProfileVersion = result.scoringProfileVersion ?? activeProfile.version;
 
-      existingSnap.docs.forEach(doc => {
-        if (!expectedEntryIds.has(doc.id)) batch.delete(doc.ref);
-      });
+      await admin.from('points_ledger').delete().eq('result_id', result.resultId);
 
-      result.ranks.forEach(rank => {
-        const entryId = `${result.resultId}_${rank.registrationId}`;
-        const entryData: PointsLedgerEntry = {
-          id: entryId,
-          resultId: result.resultId,
-          competitionId: result.competition.id,
-          competitionCode: result.competition.code,
-          competitionName: result.competition.name,
-          competitionType: result.competition.type,
-          teamId: rank.teamId,
-          teamCode: rank.teamCode,
-          teamName: rank.teamName,
-          registrationId: rank.registrationId,
-          candidateName: rank.candidateName,
-          bib: rank.bib,
-          score: rank.score,
-          rank: rank.rank,
-          grade: rank.grade,
-          points: rank.officialPoints !== undefined
-            ? rank.officialPoints
-            : getChampionshipPointsWithProfile(result.competition.type, rank.grade, rank.rank, activeProfile),
-          status: 'COMMITTED',
-          publishedAt,
-          scoringProfileId: stampedProfileId,
-          scoringProfileVersion: stampedProfileVersion,
-        };
-        batch.set(getAdminFestivalDoc(db, scope, 'pointsLedger', entryId), entryData);
-      });
+      if (result.ranks.length > 0) {
+        const rows = result.ranks.map((rank) => {
+          const entryId = `${result.resultId}_${rank.registrationId}`;
+          const pts =
+            rank.officialPoints !== undefined
+              ? rank.officialPoints
+              : getChampionshipPointsWithProfile(
+                  result.competition.type,
+                  rank.grade,
+                  rank.rank,
+                  activeProfile
+                );
 
-      batch.update(getAdminFestivalDoc(db, scope, 'results', result.resultId), {
-        resultStatus: 'PUBLISHED',
-        publishedDate: publishedAt,
-        publishedBy: adminUser.uid,
-        scoringProfileId: stampedProfileId,
-        scoringProfileVersion: stampedProfileVersion,
-        ...(params.markAnnounced === true ? {
-          announced: true,
-          announcedAt: publishedAt,
-          announcedBy: adminUser.uid,
-        } : {}),
-      });
-      await batch.commit();
+          return {
+            id: entryId,
+            result_id: result.resultId,
+            competition_id: result.competition.id,
+            competition_code: result.competition.code,
+            competition_name: result.competition.name,
+            competition_type: result.competition.type,
+            team_id: rank.teamId,
+            team_code: rank.teamCode,
+            team_name: rank.teamName,
+            registration_id: rank.registrationId,
+            candidate_name: rank.candidateName,
+            bib: rank.bib,
+            score: rank.score,
+            rank: rank.rank,
+            grade: rank.grade,
+            points: pts,
+            status: 'COMMITTED',
+            published_at: publishedAt,
+            scoring_profile_id: stampedProfileId,
+            scoring_profile_version: stampedProfileVersion,
+          };
+        });
+
+        const { error: insErr } = await admin.from('points_ledger').insert(rows);
+        if (insErr) {
+          throw new Error(`Unable to commit points ledger: ${insErr.message}`);
+        }
+      }
+
+      const { error: resErr } = await admin
+        .from('results')
+        .update({
+          result_status: 'PUBLISHED',
+          published_date: publishedAt,
+          published_by: adminUser.uid,
+          scoring_profile_id: stampedProfileId,
+          scoring_profile_version: stampedProfileVersion,
+          updated_at: publishedAt,
+          ...(params.markAnnounced === true
+            ? {
+                announced: true,
+                announced_at: publishedAt,
+                announced_by: adminUser.uid,
+              }
+            : {}),
+        })
+        .eq('id', result.resultId);
+      if (resErr) {
+        throw new Error(`Unable to mark result published: ${resErr.message}`);
+      }
+
       entriesCommitted += result.ranks.length;
     }
 
-    await this.syncLeaderboardFromLedger(scope);
+    await this.syncLeaderboardFromLedger();
     return {
       success: true,
       resultsPublished: params.results.length,
-      entriesCommitted
+      entriesCommitted,
     };
   }
 
-  /**
-   * Commits official points for a published result inside a Firestore transaction.
-   * Cryptographically verifies Admin ID token.
-   * Idempotent: Overwrites existing entries for this result to prevent duplicate points.
-   */
   static async publishResultPoints(params: {
     resultId: string;
     competition: {
@@ -137,209 +144,124 @@ export class PointsLedgerService {
     scoringProfileId?: string;
     scoringProfileVersion?: number;
     adminIdToken: string;
-    scope?: FestivalScopeTarget;
+    scope?: unknown;
     markAnnounced?: boolean;
   }): Promise<{ success: boolean; entriesCommitted: number }> {
-    if (!params.adminIdToken || typeof params.adminIdToken !== 'string') {
-      throw new Error('Unauthorized: Admin ID token is required to commit points to the festival ledger.');
-    }
-
-    const adminUser = await AuthService.assertAdmin(params.adminIdToken);
-    const scope = params.scope ?? resolveFestivalScope(
-      adminUser.festivalId ? { id: adminUser.festivalId, slug: adminUser.festivalSlug, isLegacyRoot: false } : null
-    );
-
-    const db = getAdminDb();
-    if (!db) {
-      console.warn('[PointsLedgerService] Firebase Admin DB not configured yet. Fallback to local state.');
-      return { success: true, entriesCommitted: params.ranks.length };
-    }
-
-    const activeProfile = await ScoringProfileService.getActiveProfile(scope);
-    const stampedProfileId = params.scoringProfileId || activeProfile.id;
-    const stampedProfileVersion = params.scoringProfileVersion ?? activeProfile.version;
-
-    const batch = db.batch();
-    const publishedAt = new Date().toISOString();
-
-    // 1. Delete or reverse previous entries for this result
-    const existingSnap = await getAdminFestivalCollection(db, scope, 'pointsLedger')
-      .where('resultId', '==', params.resultId)
-      .get();
-
-    existingSnap.docs.forEach((docSnap) => {
-      batch.delete(docSnap.ref);
+    const res = await this.publishResultsPoints({
+      results: [
+        {
+          resultId: params.resultId,
+          competition: params.competition,
+          ranks: params.ranks,
+          scoringProfileId: params.scoringProfileId,
+          scoringProfileVersion: params.scoringProfileVersion,
+        },
+      ],
+      adminIdToken: params.adminIdToken,
+      markAnnounced: params.markAnnounced,
     });
-
-    // 2. Commit new ledger entries
-    params.ranks.forEach(rank => {
-      const entryId = `${params.resultId}_${rank.registrationId}`;
-      const docRef = getAdminFestivalDoc(db, scope, 'pointsLedger', entryId);
-
-      const entryData: PointsLedgerEntry = {
-        id: entryId,
-        resultId: params.resultId,
-        competitionId: params.competition.id,
-        competitionCode: params.competition.code,
-        competitionName: params.competition.name,
-        competitionType: params.competition.type,
-        teamId: rank.teamId,
-        teamCode: rank.teamCode,
-        teamName: rank.teamName,
-        registrationId: rank.registrationId,
-        candidateName: rank.candidateName,
-        bib: rank.bib,
-        score: rank.score,
-        rank: rank.rank,
-        grade: rank.grade,
-        points: rank.officialPoints !== undefined
-          ? rank.officialPoints
-          : getChampionshipPointsWithProfile(params.competition.type, rank.grade, rank.rank, activeProfile),
-        status: 'COMMITTED',
-        publishedAt,
-        scoringProfileId: stampedProfileId,
-        scoringProfileVersion: stampedProfileVersion,
-      };
-
-      batch.set(docRef, entryData);
-    });
-
-    // 3. Update Result document status
-    const resultRef = getAdminFestivalDoc(db, scope, 'results', params.resultId);
-    batch.update(resultRef, {
-      resultStatus: 'PUBLISHED',
-      publishedDate: publishedAt,
-      publishedBy: adminUser.uid,
-      scoringProfileId: stampedProfileId,
-      scoringProfileVersion: stampedProfileVersion,
-      ...(params.markAnnounced === true ? {
-        announced: true,
-        announcedAt: publishedAt,
-        announcedBy: adminUser.uid,
-      } : {}),
-    });
-
-    await batch.commit();
-
-    // 4. Trigger Leaderboard aggregate update
-    await this.syncLeaderboardFromLedger(scope);
-
-    return { success: true, entriesCommitted: params.ranks.length };
+    return { success: res.success, entriesCommitted: res.entriesCommitted };
   }
 
-  /**
-   * Safely reverses all points associated with a result when it is unpublished or revised.
-   * Cryptographically verifies Admin ID token.
-   */
   static async reverseResultPoints(
     resultId: string,
     reason: string,
     adminIdToken: string,
-    scopeOverride?: FestivalScopeTarget
+    _scopeOverride?: unknown
   ): Promise<boolean> {
     if (!adminIdToken || typeof adminIdToken !== 'string') {
       throw new Error('Unauthorized: Admin ID token is required to reverse points in the festival ledger.');
     }
 
-    const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = scopeOverride ?? resolveFestivalScope(
-      adminUser.festivalId ? { id: adminUser.festivalId, slug: adminUser.festivalSlug, isLegacyRoot: false } : null
-    );
+    await AuthService.assertAdmin(adminIdToken);
+    const admin = getSupabaseAdmin();
+    if (!admin) return true;
 
-    const db = getAdminDb();
-    if (!db) return true;
-
-    const snapshot = await getAdminFestivalCollection(db, scope, 'pointsLedger')
-      .where('resultId', '==', resultId)
-      .where('status', '==', 'COMMITTED')
-      .get();
-
-    const batch = db.batch();
     const reversedAt = new Date().toISOString();
-    snapshot.docs.forEach((docSnap) => {
-      batch.update(docSnap.ref, {
+    const { data: reversedRows } = await admin
+      .from('points_ledger')
+      .update({
         status: 'REVERSED',
-        reversalReason: reason,
-        reversedBy: adminUser.uid,
-        reversedAt
-      });
-    });
+        reversal_reason: reason,
+      })
+      .eq('result_id', resultId)
+      .eq('status', 'COMMITTED')
+      .select('team_id');
 
-    const resultRef = getAdminFestivalDoc(db, scope, 'results', resultId);
-    batch.update(resultRef, {
-      resultStatus: 'REVISION_REQUIRED',
-      publishedDate: null,
-      announced: false,
-      announcedAt: null,
-      announcedBy: null,
-      reversedAt,
-      reversedBy: adminUser.uid
-    });
+    await admin
+      .from('results')
+      .update({
+        result_status: 'REVISION_REQUIRED',
+        published_date: null,
+        announced: false,
+        announced_at: null,
+        announced_by: null,
+        updated_at: reversedAt,
+      })
+      .eq('id', resultId);
 
-    await batch.commit();
-    const affectedTeamIds = snapshot.docs.flatMap(doc => {
-      const teamId = doc.data()?.teamId;
-      return typeof teamId === 'string' ? [teamId] : [];
-    });
-    if (affectedTeamIds.length > 0) await this.syncLeaderboardFromLedger(scope);
+    if (reversedRows && reversedRows.length > 0) {
+      await this.syncLeaderboardFromLedger();
+    }
     return true;
   }
 
-  /**
-   * Recalculates the public leaderboard document from active COMMITTED ledger entries.
-   */
-  static async syncLeaderboardFromLedger(scope: FestivalScopeTarget = resolveFestivalScope(null)): Promise<void> {
-    const db = getAdminDb();
-    if (!db) return;
+  static async syncLeaderboardFromLedger(_scope?: unknown): Promise<void> {
+    const admin = getSupabaseAdmin();
+    if (!admin) return;
 
-    const [teamsSnap, ledgerSnap] = await Promise.all([
-      getAdminFestivalCollection(db, scope, 'teams').get(),
-      getAdminFestivalCollection(db, scope, 'pointsLedger').where('status', '==', 'COMMITTED').get()
+    const [{ data: teamRows }, { data: ledgerRows }] = await Promise.all([
+      admin.from('teams').select('id, code, name, color'),
+      admin.from('points_ledger').select('*').eq('status', 'COMMITTED'),
     ]);
 
-    const baseTeams = teamsSnap.docs.map((d) => ({
-      id: d.id,
-      code: d.data().code,
-      name: d.data().name
+    const teams = teamRows || [];
+    const baseTeams = teams.map((t) => ({ id: t.id, code: t.code, name: t.name }));
+
+    const activeLedger: PointsLedgerEntry[] = (ledgerRows || []).map((row) => ({
+      id: row.id,
+      resultId: row.result_id,
+      competitionId: row.competition_id,
+      competitionCode: row.competition_code,
+      competitionName: row.competition_name,
+      competitionType: row.competition_type as CompetitionType,
+      teamId: row.team_id,
+      teamCode: row.team_code,
+      teamName: row.team_name,
+      registrationId: row.registration_id,
+      candidateName: row.candidate_name,
+      bib: row.bib,
+      score: Number(row.score || 0),
+      rank: (row.rank === 1 || row.rank === 2 || row.rank === 3 ? row.rank : null),
+      grade: row.grade as Grade,
+      points: Number(row.points || 0),
+      status: 'COMMITTED',
+      publishedAt: row.published_at,
+      scoringProfileId: row.scoring_profile_id || undefined,
+      scoringProfileVersion: row.scoring_profile_version ?? undefined,
     }));
 
-    const activeLedger = ledgerSnap.docs.map((d) => d.data() as PointsLedgerEntry);
     const aggregated = recalculateTeamChampionship(baseTeams, activeLedger);
+    if (aggregated.length === 0) return;
 
-    for (let index = 0; index < aggregated.length; index += 250) {
-      const batch = db.batch();
-      aggregated.slice(index, index + 250).forEach(agg => {
-        const teamDoc = teamsSnap.docs.find((d) => d.id === agg.teamId);
-        const color = teamDoc?.data()?.color || '#2563EB';
-        const entry: FirestoreLeaderboardEntry = {
-          teamId: agg.teamId,
-          teamCode: agg.teamCode,
-          teamName: agg.teamName,
-          color,
-          soloPoints: agg.soloPoints,
-          groupPoints: agg.groupPoints,
-          totalPoints: agg.totalPoints,
-          firstCount: agg.firstCount,
-          secondCount: agg.secondCount,
-          thirdCount: agg.thirdCount,
-          rank: agg.rank,
-          lastUpdated: new Date().toISOString()
-        };
+    const colorById = new Map(teams.map((t) => [t.id, t.color || '#2563EB']));
+    const now = new Date().toISOString();
 
-        batch.set(getAdminFestivalDoc(db, scope, 'leaderboard', agg.teamId), entry);
-        if (teamDoc) {
-          batch.set(teamDoc.ref, {
-            soloPoints: agg.soloPoints,
-            groupPoints: agg.groupPoints,
-            totalPoints: agg.totalPoints,
-            firstCount: agg.firstCount,
-            secondCount: agg.secondCount,
-            thirdCount: agg.thirdCount,
-            rank: agg.rank
-          }, { merge: true });
-        }
-      });
-      await batch.commit();
-    }
+    const lbRows = aggregated.map((agg) => ({
+      team_id: agg.teamId,
+      team_code: agg.teamCode,
+      team_name: agg.teamName,
+      color: colorById.get(agg.teamId) || '#2563EB',
+      solo_points: agg.soloPoints,
+      group_points: agg.groupPoints,
+      total_points: agg.totalPoints,
+      first_count: agg.firstCount,
+      second_count: agg.secondCount,
+      third_count: agg.thirdCount,
+      rank: agg.rank,
+      last_updated: now,
+    }));
+
+    await admin.from('leaderboard').upsert(lbRows, { onConflict: 'team_id' });
   }
 }

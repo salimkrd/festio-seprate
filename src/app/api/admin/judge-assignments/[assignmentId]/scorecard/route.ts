@@ -1,21 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { JudgeService } from '@/services/judgeService';
 import { AuthService } from '@/services/authService';
-import { syncWorkloadIdentityToken } from '@/lib/firebase/admin';
-import { resolveApiFestivalScope } from '@/lib/firebase/festivalApiScope';
 import { handleApiError } from '@/lib/apiErrorHelper';
 
-/**
- * Admin-only read endpoint for one judge's anonymous Code Letter scorecard.
- * The service verifies Admin identity and refuses unverified roster mappings.
- */
 export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ assignmentId: string }> }
 ) {
   try {
-    await syncWorkloadIdentityToken();
-
     const authorization = req.headers.get('authorization') || '';
     const adminIdToken = authorization.startsWith('Bearer ')
       ? authorization.slice(7).trim()
@@ -28,14 +20,16 @@ export async function GET(
       );
     }
 
-    const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = resolveApiFestivalScope(req, adminUser);
+    await AuthService.assertAdmin(adminIdToken);
     const { assignmentId } = await params;
-    const scorecard = await JudgeService.getAdminScorecard(assignmentId, adminIdToken, scope);
-    return NextResponse.json({ success: true, scorecard }, {
-      status: 200,
-      headers: { 'Cache-Control': 'no-store, private' }
-    });
+    const scorecard = await JudgeService.getAdminScorecard(assignmentId, adminIdToken);
+    return NextResponse.json(
+      { success: true, scorecard },
+      {
+        status: 200,
+        headers: { 'Cache-Control': 'no-store, private' },
+      }
+    );
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : 'Internal Server Error';
     if (message.includes('Unverified Mapping Error')) {

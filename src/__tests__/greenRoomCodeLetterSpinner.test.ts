@@ -63,9 +63,9 @@ describe('Green Room Fortune Wheel check-in reveal', () => {
     expect(scannerSrc).toContain('onScanSuccessRef.current(decodedText)');
   });
 
-  it('keeps authoritative random allocation in the transactional server service', () => {
+  it('keeps authoritative random allocation in the server green room service', () => {
     expect(serviceSrc).toContain('getRandomAvailableCodeLetter(assignedCodes, eligibleCount)');
-    expect(serviceSrc).toContain('transaction.set(assignmentRef, finalAssignment)');
-    expect(serviceSrc).toContain('if (existingDoc.exists)');
+    expect(serviceSrc).toContain("from('green_room_assignments').insert(");
+    expect(serviceSrc).toContain('if (existingRow)');
   });
 });

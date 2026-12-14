@@ -16,7 +16,7 @@ interface GalleryResponse {
 }
 
 export default function PublicGalleryPage() {
-  const { scopedHeaders, theme, festivalScope } = useFest();
+  const { scopedHeaders, theme } = useFest();
   const [selectedAlbum, setSelectedAlbum] = useState('ALL');
   const [images, setImages] = useState<PublicGalleryImage[]>([]);
   const [loading, setLoading] = useState(true);
@@ -29,7 +29,6 @@ export default function PublicGalleryPage() {
 
   const fetchGallery = useCallback(async (offset: number, append: boolean) => {
     const params = new URLSearchParams({ offset: String(offset), limit: '12' });
-    if (!festivalScope.isLegacyRoot) params.set('festivalId', festivalScope.festivalId);
     if (selectedAlbum !== 'ALL') params.set('albumId', selectedAlbum);
     const response = await fetch(`/api/gallery?${params.toString()}`, {
       cache: 'no-store',
@@ -40,7 +39,7 @@ export default function PublicGalleryPage() {
     setImages(current => append ? [...current, ...payload.images] : payload.images);
     setHasMore(payload.hasMore);
     setNextOffset(payload.nextOffset);
-  }, [selectedAlbum, scopedHeaders, festivalScope.isLegacyRoot, festivalScope.festivalId]);
+  }, [selectedAlbum, scopedHeaders]);
 
   useEffect(() => {
     let active = true;
@@ -48,7 +47,6 @@ export default function PublicGalleryPage() {
     setError('');
     setActiveIndex(null);
     const params = new URLSearchParams({ offset: '0', limit: '12' });
-    if (!festivalScope.isLegacyRoot) params.set('festivalId', festivalScope.festivalId);
     if (selectedAlbum !== 'ALL') params.set('albumId', selectedAlbum);
     fetch(`/api/gallery?${params.toString()}`, {
       cache: 'no-store',
@@ -67,7 +65,7 @@ export default function PublicGalleryPage() {
       })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [selectedAlbum, scopedHeaders, festivalScope.isLegacyRoot, festivalScope.festivalId]);
+  }, [selectedAlbum, scopedHeaders]);
 
   useEffect(() => {
     if (activeIndex === null) return;

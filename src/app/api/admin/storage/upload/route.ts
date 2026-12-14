@@ -1,8 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
-import { syncWorkloadIdentityToken } from '@/lib/firebase/admin';
-import { resolveApiFestivalScope } from '@/lib/firebase/festivalApiScope';
-import { getFestivalStoragePath } from '@/lib/firebase/festivalScope';
+import { getFestivalStoragePath } from '@/lib/festival/scope';
 import { isAllowedSameOrigin, resolveRequestOrigin } from '@/lib/requestOrigin';
 import { AuthService } from '@/services/authService';
 import { ObjectStorageService } from '@/services/objectStorageService';
@@ -40,9 +38,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized: Administrator token required.' }, { status: 401 });
     }
 
-    await syncWorkloadIdentityToken().catch(() => {});
-    const admin = await AuthService.assertAdmin(idToken);
-    const scope = resolveApiFestivalScope(req, admin);
+    await AuthService.assertAdmin(idToken);
 
     if (!ObjectStorageService.isAvailable()) {
       return NextResponse.json({ error: 'Object storage is currently unavailable.' }, { status: 503 });
@@ -94,7 +90,6 @@ export async function POST(req: NextRequest) {
     }
 
     const storagePath = getFestivalStoragePath(
-      scope,
       `branding/${prefix}-${randomUUID()}.${extension}`
     );
 

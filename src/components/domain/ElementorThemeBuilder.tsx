@@ -2,8 +2,9 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { onAuthStateChanged, type User } from 'firebase/auth';
-import { auth } from '@/lib/firebase/client';
+import type { User } from '@supabase/supabase-js';
+import { getSupabaseBrowserClient } from '@/lib/supabase/client';
+import { getSupabaseAccessToken } from '@/lib/supabase/clientAuth';
 import { FestioPlatformBadge } from '@/components/brand/FestioLogo';
 import { FestivalFontPicker } from '@/components/domain/FestivalFontPicker';
 import {
@@ -416,18 +417,16 @@ export function ElementorThemeBuilder({
   }, [activeTab]);
 
   const loadFestivalTheme = useCallback(
-    async (user: User) => {
+    async () => {
       try {
-        const token = await user.getIdToken();
+        const token = await getSupabaseAccessToken();
+        if (!token) throw new Error('Authentication required.');
         const endpoint = isFestAdminMode
           ? '/api/admin/theme'
           : `/api/super-admin/festivals/${encodeURIComponent(festivalId)}/theme`;
         const headers: Record<string, string> = {
           Authorization: `Bearer ${token}`,
         };
-        if (isFestAdminMode && festivalId && festivalId !== 'default') {
-          headers['x-festival-id'] = festivalId;
-        }
         const res = await fetch(endpoint, {
           headers,
           cache: 'no-store',
@@ -468,12 +467,18 @@ export function ElementorThemeBuilder({
   );
 
   useEffect(() => {
-    if (!auth) {
-      setAuthError('Firebase Auth unavailable.');
+    const supabase = getSupabaseBrowserClient();
+    if (!supabase) {
+      setAuthError('Authentication service unavailable.');
       setAuthChecking(false);
       return;
     }
-    const unsub = onAuthStateChanged(auth, async (user) => {
+
+    let cancelled = false;
+    const syncAuth = async () => {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const user = sessionData.session?.user ?? null;
+      if (cancelled) return;
       if (!user) {
         setAuthError(
           isFestAdminMode
@@ -483,24 +488,29 @@ export function ElementorThemeBuilder({
         setAuthChecking(false);
         return;
       }
-      let tokenRes = await user.getIdTokenResult();
-      let role = tokenRes.claims.role as string | undefined;
 
-      if (isFestAdminMode && role !== 'ADMIN' && role !== 'SUPER_ADMIN') {
-        try {
-          const syncRes = await fetch('/api/auth/sync-claims', {
-            method: 'POST',
-            headers: { Authorization: `Bearer ${await user.getIdToken()}` },
-          });
-          if (syncRes.ok) {
-            tokenRes = await user.getIdTokenResult(true);
-            role = tokenRes.claims.role as string | undefined;
-          }
-        } catch {
-          // ignore sync errors and enforce role check below
-        }
+      const token = sessionData.session?.access_token;
+      if (!token) {
+        setAuthError('Unable to verify session token.');
+        setAuthChecking(false);
+        return;
       }
 
+      const staffRes = await fetch('/api/auth/staff-login', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({}),
+        cache: 'no-store',
+      }).catch(() => null);
+      const staffData = staffRes ? await staffRes.json().catch(() => ({})) : {};
+      const role = typeof staffData?.role === 'string'
+        ? staffData.role
+        : ((user.app_metadata?.role as string | undefined) || (user.user_metadata?.role as string | undefined));
+
+      if (cancelled) return;
       const isAllowed = isFestAdminMode
         ? role === 'ADMIN' || role === 'SUPER_ADMIN'
         : role === 'SUPER_ADMIN';
@@ -515,9 +525,27 @@ export function ElementorThemeBuilder({
         return;
       }
       setCurrentUser(user);
-      await loadFestivalTheme(user);
+      await loadFestivalTheme();
+    };
+
+    void syncAuth();
+    const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (!session?.user) {
+        setCurrentUser(null);
+        setAuthError(
+          isFestAdminMode
+            ? 'Festival Administrator sign-in is required to access Theme Builder.'
+            : 'Super Administrator sign-in is required to access Theme Builder.'
+        );
+        setAuthChecking(false);
+      } else {
+        void syncAuth();
+      }
     });
-    return () => unsub();
+    return () => {
+      cancelled = true;
+      sub.subscription.unsubscribe();
+    };
   }, [loadFestivalTheme, isFestAdminMode]);
 
   const commitChange = (updater: (prev: PublicThemeSettings) => PublicThemeSettings) => {
@@ -549,7 +577,8 @@ export function ElementorThemeBuilder({
     setSaving(true);
     setStatusMessage(null);
     try {
-      const token = await currentUser.getIdToken();
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Session expired. Please sign in again.');
       const targetFestId = festival?.id || festivalId;
       const endpoint = isFestAdminMode
         ? '/api/admin/theme'
@@ -558,9 +587,6 @@ export function ElementorThemeBuilder({
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       };
-      if (isFestAdminMode && targetFestId && targetFestId !== 'default' && !festival?.isLegacyRoot) {
-        headers['x-festival-id'] = targetFestId;
-      }
       const res = await fetch(endpoint, {
         method: 'POST',
         headers,
@@ -1005,7 +1031,8 @@ export function ElementorThemeBuilder({
     setUploadingImage(true);
     setStatusMessage(null);
     try {
-      const token = await currentUser.getIdToken();
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Session expired. Please sign in again.');
       const formData = new FormData();
       formData.append('file', file);
       formData.append('kind', 'builder');
@@ -1013,10 +1040,6 @@ export function ElementorThemeBuilder({
       const headers: Record<string, string> = {
         Authorization: `Bearer ${token}`,
       };
-      const uploadFestId = festival?.id || festivalId;
-      if (festival && !festival.isLegacyRoot && uploadFestId && uploadFestId !== 'default') {
-        headers['x-festival-id'] = uploadFestId;
-      }
       const res = await fetch('/api/admin/storage/upload', {
         method: 'POST',
         headers,

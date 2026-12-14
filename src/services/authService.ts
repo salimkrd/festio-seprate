@@ -1,25 +1,22 @@
-/**
- * Server-Side Authentication & Authorization Service
- * 
+﻿/**
+ * Server-Side Authentication & Authorization Service (Supabase Auth + Postgres)
+ *
  * Enforces:
- * 1. Cryptographic token verification (Firebase Auth ID Token with revocation check).
- * 2. Multi-layer RBAC (Custom claims + Firestore server record verification).
- * 3. Prevention of privilege escalation (Only verified Admins can provision roles).
- * 4. Prevention of cross-team access (Team Managers restricted strictly to assigned teamId).
- * 5. Scope-restricted judging authorization (Judges restricted to assigned competitionId).
- * 6. Secure initial Admin bootstrap procedure (Single-use bootstrap lock).
+ * 1. Cryptographic JWT verification via Supabase Auth (`getUser(jwt)`).
+ * 2. Multi-layer RBAC (`app_metadata` claims + authoritative `public.users` verification).
+ * 3. Prevention of privilege escalation (only verified Admins/Super Admins can provision roles).
+ * 4. Prevention of cross-team access (Team Managers restricted strictly to assigned `teamId`).
+ * 5. Scope-restricted judging authorization (Judges restricted to assigned `competitionId`).
+ * 6. Secure single-use Admin & Super Admin bootstrap procedures.
  */
 
 import * as fs from 'fs';
 import { randomUUID } from 'crypto';
-import { getAdminAuth, getAdminDb } from '@/lib/firebase/admin';
-import {
-  getFestivalDocPath,
-  resolveFestivalScope,
-  type FestivalScopeTarget,
-} from '@/lib/firebase/festivalScope';
-import { FirestoreUser, UserRole, FirestoreJudgeAssignment } from '@/types/firestore';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
+import { findAuthUserByEmail } from '@/lib/supabase/authHelpers';
+import { UserRole, FirestoreJudgeAssignment } from '@/types/firestore';
 import { verifyJudgeAssignment } from '@/domain/judgeAuth';
+import type { Json } from '@/types/supabase';
 
 export interface VerifiedUserContext {
   uid: string;
@@ -34,156 +31,196 @@ export interface VerifiedUserContext {
 
 export class AuthService {
   /**
-   * Cryptographically verifies a client Firebase ID Token and checks role in Firestore.
-   * Double-checks custom claims against authoritative Firestore users collection.
+   * Cryptographically verifies a client Supabase access token and cross-checks
+   * `app_metadata` claims against the authoritative `public.users` row.
    */
-  static async verifySession(idToken: string): Promise<VerifiedUserContext> {
-    if (!idToken || typeof idToken !== 'string') {
+  static async verifySession(accessToken: string): Promise<VerifiedUserContext> {
+    if (!accessToken || typeof accessToken !== 'string') {
       throw new Error('Unauthorized: Missing or invalid authentication token.');
     }
 
-    const auth = getAdminAuth();
-    const db = getAdminDb();
-
-    if (!auth) {
-      throw new Error('Authentication Service Unavailable: Firebase Admin Auth not initialized.');
+    const admin = getSupabaseAdmin();
+    if (!admin) {
+      throw new Error('Authentication Service Unavailable: Supabase Admin client is not initialized.');
     }
 
-    // Fail closed if the authoritative Firestore database is unavailable
-    if (!db) {
-      throw new Error('Database Unavailable: Authoritative Firestore database connection is required to verify session.');
+    const { data: authData, error: authError } = await admin.auth.getUser(accessToken);
+    if (authError || !authData.user) {
+      throw new Error(
+        `Unauthorized: Invalid or malformed authentication token (${authError?.message || 'session not found'}).`
+      );
     }
 
-    // 1. Verify token signature and check for revocation
-    let decoded;
-    try {
-      decoded = await auth.verifyIdToken(idToken, true);
-    } catch (tokenErr: unknown) {
-      const code = typeof tokenErr === 'object' && tokenErr !== null && 'code' in tokenErr ? String((tokenErr as { code: unknown }).code) : '';
-      const message = tokenErr instanceof Error ? tokenErr.message : String(tokenErr);
-      throw new Error(`Unauthorized: Invalid or malformed authentication token (${code || message}).`);
+    const authUser = authData.user;
+    const appMeta = (authUser.app_metadata || {}) as Record<string, unknown>;
+    const tokenRole = (typeof appMeta.role === 'string' ? appMeta.role : 'PUBLIC') as UserRole;
+    const tokenTeamId = typeof appMeta.teamId === 'string' ? appMeta.teamId : undefined;
+    const tokenAssignmentId = typeof appMeta.assignmentId === 'string' ? appMeta.assignmentId : undefined;
+
+    const { data: userData, error: userErr } = await admin
+      .from('users')
+      .select('*')
+      .eq('id', authUser.id)
+      .maybeSingle();
+
+    if (userErr) {
+      throw new Error(`Database Unavailable: Unable to verify user profile (${userErr.message}).`);
+    }
+    if (!userData) {
+      throw new Error(`Unauthorized: User "${authUser.id}" does not have an authoritative record in database.`);
     }
 
-    const tokenRole = (decoded.role as UserRole) || 'PUBLIC';
-    const tokenTeamId = (decoded.teamId as string) || undefined;
-    const tokenAssignmentId = (decoded.assignmentId as string) || undefined;
-    const tokenFestivalId = (decoded.festivalId as string) || undefined;
-
-    // 2. Cross-verify with authoritative Firestore user document
-    const userDoc = await db.collection('users').doc(decoded.uid).get();
-    if (!userDoc.exists) {
-      throw new Error(`Unauthorized: User "${decoded.uid}" does not have an authoritative record in Firestore.`);
-    }
-    const userData = userDoc.data() as FirestoreUser;
-
-    // 3. Account status & disabled enforcement
     if (userData.disabled === true || userData.status === 'DISABLED') {
-      throw new Error(`Unauthorized: User account "${decoded.uid}" has been disabled by fest administration.`);
+      throw new Error(`Unauthorized: User account "${authUser.id}" has been disabled by fest administration.`);
     }
-
     if (userData.status === 'PENDING') {
-      throw new Error(`Unauthorized: User account "${decoded.uid}" is pending activation.`);
+      throw new Error(`Unauthorized: User account "${authUser.id}" is pending activation.`);
     }
 
-    // 4. Exact role agreement enforcement: Token claims and Firestore record must agree
     if (userData.role !== tokenRole) {
       throw new Error(
         `Security Violation: Token role "${tokenRole}" does not match authoritative record "${userData.role}". Exact agreement required.`
       );
     }
 
-    // Enforce festivalId claim agreement whenever the authoritative record is festival-scoped
-    if (userData.festivalId && tokenFestivalId !== userData.festivalId) {
-      throw new Error(
-        `Security Violation: Token festival scope "${tokenFestivalId || 'NONE'}" does not match authoritative record "${userData.festivalId}".`
-      );
-    }
-
-    // 5. Privileged operations: SUPER_ADMIN
     if (tokenRole === 'SUPER_ADMIN' || userData.role === 'SUPER_ADMIN') {
       if (tokenRole !== 'SUPER_ADMIN' || userData.role !== 'SUPER_ADMIN') {
         throw new Error(
-          `Security Violation: Role mismatch for Super Admin authorization (token: "${tokenRole}", firestore: "${userData.role}").`
+          `Security Violation: Role mismatch for Super Admin authorization (token: "${tokenRole}", db: "${userData.role}").`
         );
       }
       if (userData.status !== 'ACTIVE' || userData.disabled) {
-        throw new Error(`Unauthorized: Super Administrator account "${decoded.uid}" is not active or disabled.`);
+        throw new Error(`Unauthorized: Super Administrator account "${authUser.id}" is not active or disabled.`);
       }
     }
 
-    // 5b. Privileged operations: ADMIN
     if (tokenRole === 'ADMIN' || userData.role === 'ADMIN') {
       if (tokenRole !== 'ADMIN' || userData.role !== 'ADMIN') {
         throw new Error(
-          `Security Violation: Role mismatch for Admin authorization (token: "${tokenRole}", firestore: "${userData.role}"). Exact agreement required.`
+          `Security Violation: Role mismatch for Admin authorization (token: "${tokenRole}", db: "${userData.role}"). Exact agreement required.`
         );
       }
       if (userData.status !== 'ACTIVE' || userData.disabled) {
-        throw new Error(`Unauthorized: Administrator account "${decoded.uid}" is not active or disabled.`);
+        throw new Error(`Unauthorized: Administrator account "${authUser.id}" is not active or disabled.`);
       }
     }
 
-    // 6. Privileged operations: TEAM_MANAGER
     if (tokenRole === 'TEAM_MANAGER' || userData.role === 'TEAM_MANAGER') {
       if (tokenRole !== 'TEAM_MANAGER' || userData.role !== 'TEAM_MANAGER') {
         throw new Error(
-          `Security Violation: Role mismatch for Team Manager authorization (token: "${tokenRole}", firestore: "${userData.role}"). Exact agreement required.`
+          `Security Violation: Role mismatch for Team Manager authorization (token: "${tokenRole}", db: "${userData.role}"). Exact agreement required.`
         );
       }
       if (userData.status !== 'ACTIVE' || userData.disabled) {
-        throw new Error(`Unauthorized: Team Manager account "${decoded.uid}" is not active or disabled.`);
+        throw new Error(`Unauthorized: Team Manager account "${authUser.id}" is not active or disabled.`);
       }
-      if (!userData.teamId) {
+      if (!userData.team_id) {
         throw new Error(
-          `Security Violation: Team Manager account "${decoded.uid}" is missing mandatory team assignment.`
+          `Security Violation: Team Manager account "${authUser.id}" is missing mandatory team assignment.`
         );
       }
-      if (!tokenTeamId || tokenTeamId !== userData.teamId) {
+      if (!tokenTeamId || tokenTeamId !== userData.team_id) {
         throw new Error(
-          `Security Violation: Team Manager account "${decoded.uid}" requires identical team assignment in token ("${tokenTeamId || 'NONE'}") and authoritative record ("${userData.teamId || 'NONE'}").`
+          `Security Violation: Team Manager account "${authUser.id}" requires identical team assignment in token ("${tokenTeamId || 'NONE'}") and authoritative record ("${userData.team_id || 'NONE'}").`
         );
       }
     }
 
-    // 7. Privileged operations: GREEN_ROOM_STAFF
     if (tokenRole === 'GREEN_ROOM_STAFF' || userData.role === 'GREEN_ROOM_STAFF') {
       if (tokenRole !== 'GREEN_ROOM_STAFF' || userData.role !== 'GREEN_ROOM_STAFF') {
         throw new Error(
-          `Security Violation: Role mismatch for Green Room Staff authorization (token: "${tokenRole}", firestore: "${userData.role}"). Exact agreement required.`
+          `Security Violation: Role mismatch for Green Room Staff authorization (token: "${tokenRole}", db: "${userData.role}"). Exact agreement required.`
         );
       }
       if (userData.status !== 'ACTIVE' || userData.disabled) {
-        throw new Error(`Unauthorized: Green Room Staff account "${decoded.uid}" is not active or disabled.`);
+        throw new Error(`Unauthorized: Green Room Staff account "${authUser.id}" is not active or disabled.`);
       }
     }
 
     return {
-      uid: decoded.uid,
-      email: decoded.email || userData.email || '',
-      role: userData.role,
-      isChiefAdmin: userData.isChiefAdmin === true || userData.role === 'SUPER_ADMIN',
-      festivalId: userData.festivalId,
-      festivalSlug: userData.festivalSlug,
-      teamId: userData.teamId,
-      assignmentId: userData.assignmentId || tokenAssignmentId
+      uid: authUser.id,
+      email: authUser.email || userData.email || '',
+      role: userData.role as UserRole,
+      isChiefAdmin: userData.is_chief_admin === true || userData.role === 'SUPER_ADMIN',
+      teamId: userData.team_id || undefined,
+      assignmentId: userData.assignment_id || tokenAssignmentId,
     };
   }
 
-  /**
-   * Asserts caller is platform Super Admin.
-   * Festival Admins (role === 'ADMIN') are strictly rejected.
-   */
-  static async assertSuperAdmin(idToken: string): Promise<VerifiedUserContext> {
-    const user = await this.verifySession(idToken);
+  static async assertSuperAdmin(accessToken: string): Promise<VerifiedUserContext> {
+    const user = await this.verifySession(accessToken);
     if (user.role !== 'SUPER_ADMIN') {
       throw new Error(`Unauthorized: Operation requires SUPER_ADMIN privileges. Current role: ${user.role}`);
     }
     return user;
   }
 
+  static async assertFestivalAdmin(accessToken: string, _targetFestivalId?: string): Promise<VerifiedUserContext> {
+    return this.assertAdmin(accessToken);
+  }
+
+  static async assertAdmin(accessToken: string): Promise<VerifiedUserContext> {
+    const user = await this.verifySession(accessToken);
+    if (user.role !== 'ADMIN' && user.role !== 'SUPER_ADMIN') {
+      throw new Error(`Unauthorized: Operation requires ADMIN role. Current role: ${user.role}`);
+    }
+    return user;
+  }
+
+  static async assertAdminOrGreenRoom(accessToken: string): Promise<VerifiedUserContext> {
+    const user = await this.verifySession(accessToken);
+    if (user.role !== 'ADMIN' && user.role !== 'GREEN_ROOM_STAFF' && user.role !== 'SUPER_ADMIN') {
+      throw new Error(
+        `Unauthorized: Operation requires ADMIN, SUPER_ADMIN, or GREEN_ROOM_STAFF role. Current role: ${user.role}`
+      );
+    }
+    return user;
+  }
+
+  static async assertGreenRoomStaff(accessToken: string): Promise<VerifiedUserContext> {
+    const user = await this.verifySession(accessToken);
+    if (user.role !== 'GREEN_ROOM_STAFF') {
+      throw new Error(`Unauthorized: Operation requires GREEN_ROOM_STAFF role. Current role: ${user.role}`);
+    }
+    return user;
+  }
+
+  static async assertTeamManager(
+    accessToken: string,
+    targetTeamId: string,
+    _scope?: unknown
+  ): Promise<VerifiedUserContext> {
+    const user = await this.verifySession(accessToken);
+
+    if (user.role === 'ADMIN' || user.role === 'SUPER_ADMIN') {
+      return user;
+    }
+
+    if (user.role === 'TEAM_MANAGER') {
+      if (!user.teamId || user.teamId !== targetTeamId) {
+        throw new Error(
+          `Unauthorized: Cross-team access denied. You are assigned to team "${user.teamId || 'NONE'}", but requested access to team "${targetTeamId}".`
+        );
+      }
+      const admin = getSupabaseAdmin();
+      if (admin) {
+        const { data: teamRow } = await admin
+          .from('teams')
+          .select('status')
+          .eq('id', targetTeamId)
+          .maybeSingle();
+        if (teamRow?.status === 'DISABLED') {
+          throw new Error('Unauthorized: Team contingent is currently disabled by fest administration.');
+        }
+      }
+      return user;
+    }
+
+    throw new Error(`Unauthorized: Insufficient permissions for team management. Role: ${user.role}`);
+  }
+
   /**
    * One-time guarded Super Admin bootstrap.
-   * Can ONLY succeed when zero SUPER_ADMIN users exist and settings/superAdminLock is not COMMITTED.
    */
   static async bootstrapSuperAdmin(params: {
     email: string;
@@ -191,23 +228,16 @@ export class AuthService {
     displayName: string;
     bootstrapSecret?: string;
   }): Promise<{ uid: string; email: string }> {
-    const auth = getAdminAuth();
-    const db = getAdminDb();
-    if (!auth || !db) {
-      throw new Error('Service Unavailable: Firebase Admin SDK not initialized.');
+    const admin = getSupabaseAdmin();
+    if (!admin) {
+      throw new Error('Service Unavailable: Supabase Admin client not initialized.');
     }
 
     const isProduction = process.env.NODE_ENV === 'production' || process.env.VERCEL === '1';
-    const isEmulator = !isProduction && Boolean(
-      process.env.FIRESTORE_EMULATOR_HOST ||
-      process.env.FIREBASE_AUTH_EMULATOR_HOST ||
-      process.env.NEXT_PUBLIC_USE_FIREBASE_EMULATOR === 'true'
-    );
-
     const configuredSecret = process.env.SUPER_ADMIN_BOOTSTRAP_SECRET?.trim();
-    if (isProduction || !isEmulator) {
+    if (isProduction) {
       if (!configuredSecret || configuredSecret.length < 24) {
-        throw new Error('Configuration Error: SUPER_ADMIN_BOOTSTRAP_SECRET (min 24 chars) is required outside local emulator mode.');
+        throw new Error('Configuration Error: SUPER_ADMIN_BOOTSTRAP_SECRET (min 24 chars) is required in production.');
       }
       if (params.bootstrapSecret !== configuredSecret) {
         throw new Error('Unauthorized: Invalid Super Admin bootstrap secret.');
@@ -225,208 +255,161 @@ export class AuthService {
       throw new Error('Validation Error: Super Admin password must be at least 8 characters.');
     }
 
-    const existingSuperAdmins = await db.collection('users').where('role', '==', 'SUPER_ADMIN').limit(1).get();
-    if (!existingSuperAdmins.empty) {
+    const { data: existingSuperAdmins } = await admin
+      .from('users')
+      .select('id')
+      .eq('role', 'SUPER_ADMIN')
+      .limit(1);
+    if (existingSuperAdmins && existingSuperAdmins.length > 0) {
       throw new Error('Security Lock: Super Administrator already provisioned. Setup is locked.');
     }
 
-    const existingAuth = await auth.getUserByEmail(email).catch(() => null);
+    const existingAuth = await findAuthUserByEmail(admin, email);
     if (existingAuth) {
       throw new Error(`Conflict Error: An account with email "${email}" already exists. Use a dedicated Super Admin email.`);
     }
 
-    const lockRef = db.collection('settings').doc('superAdminLock');
     const lockToken = randomUUID();
     let lockAcquired = false;
     let uid = '';
 
     try {
-      await db.runTransaction(async (tx) => {
-        const lockDoc = await tx.get(lockRef);
-        if (lockDoc.exists && lockDoc.data()?.isLocked && lockDoc.data()?.status === 'COMMITTED') {
-          throw new Error('Security Lock: Super Administrator already provisioned. Setup is locked.');
+      const { data: existingLock } = await admin
+        .from('settings')
+        .select('value')
+        .eq('key', 'superAdminLock')
+        .maybeSingle();
+
+      const lockVal = (existingLock?.value || {}) as Record<string, unknown>;
+      if (lockVal.isLocked && lockVal.status === 'COMMITTED') {
+        throw new Error('Security Lock: Super Administrator already provisioned. Setup is locked.');
+      }
+      if (lockVal.status === 'PENDING') {
+        const lockedAt = new Date(String(lockVal.lockedAt || 0)).getTime();
+        if (Date.now() - lockedAt < 60000) {
+          throw new Error('Security Lock: Another Super Admin setup is currently in progress.');
         }
-        if (lockDoc.exists && lockDoc.data()?.status === 'PENDING') {
-          const lockedAt = new Date(lockDoc.data()?.lockedAt || 0).getTime();
-          if (Date.now() - lockedAt < 60000) {
-            throw new Error('Security Lock: Another Super Admin setup is currently in progress.');
-          }
-        }
-        tx.set(lockRef, {
+      }
+
+      const { error: lockErr } = await admin.from('settings').upsert({
+        key: 'superAdminLock',
+        is_public: false,
+        value: {
           isLocked: true,
           lockToken,
           status: 'PENDING',
           lockedAt: new Date().toISOString(),
           initiatedBy: email,
-        });
+        } as NonNullable<Json>,
+        updated_at: new Date().toISOString(),
       });
+      if (lockErr) {
+        throw new Error(`Database Error: Unable to acquire bootstrap lock (${lockErr.message}).`);
+      }
       lockAcquired = true;
 
-      const userRecord = await auth.createUser({
+      const { data: created, error: createErr } = await admin.auth.admin.createUser({
         email,
         password: params.password,
-        displayName,
+        email_confirm: true,
+        user_metadata: { display_name: displayName },
+        app_metadata: { role: 'SUPER_ADMIN', isChiefAdmin: true },
       });
-      uid = userRecord.uid;
-
-      await auth.setCustomUserClaims(uid, { role: 'SUPER_ADMIN' });
+      if (createErr || !created.user) {
+        throw new Error(createErr?.message || 'Unable to create Super Admin auth user.');
+      }
+      uid = created.user.id;
 
       const now = new Date().toISOString();
-      const userDoc: FirestoreUser = {
+      const { error: insertErr } = await admin.from('users').insert({
         id: uid,
         email,
-        displayName,
+        display_name: displayName,
         role: 'SUPER_ADMIN',
-        isChiefAdmin: true,
+        is_chief_admin: true,
         status: 'ACTIVE',
         disabled: false,
-        createdAt: now,
-        updatedAt: now,
-      };
-      await db.collection('users').doc(uid).set(userDoc);
+        created_at: now,
+        updated_at: now,
+      });
+      if (insertErr) {
+        throw new Error(`Database Error: Unable to insert Super Admin user (${insertErr.message}).`);
+      }
 
-      await db.runTransaction(async (tx) => {
-        const currentLock = await tx.get(lockRef);
-        if (currentLock.exists && currentLock.data()?.lockToken === lockToken) {
-          tx.update(lockRef, {
-            status: 'COMMITTED',
-            superAdminUid: uid,
-            committedAt: new Date().toISOString(),
-          });
-        }
+      await admin.from('settings').upsert({
+        key: 'superAdminLock',
+        is_public: false,
+        value: {
+          isLocked: true,
+          lockToken,
+          status: 'COMMITTED',
+          superAdminUid: uid,
+          committedAt: new Date().toISOString(),
+          initiatedBy: email,
+        } as NonNullable<Json>,
+        updated_at: new Date().toISOString(),
       });
 
       return { uid, email };
     } catch (err) {
       if (lockAcquired) {
         if (uid) {
-          await auth.deleteUser(uid).catch(() => {});
+          await admin.auth.admin.deleteUser(uid).catch(() => {});
         }
-        await db.runTransaction(async (tx) => {
-          const currentLock = await tx.get(lockRef);
-          if (currentLock.exists && currentLock.data()?.lockToken === lockToken && currentLock.data()?.status === 'PENDING') {
-            tx.delete(lockRef);
-          }
-        }).catch(() => {});
+        const { data: currentLock } = await admin
+          .from('settings')
+          .select('value')
+          .eq('key', 'superAdminLock')
+          .maybeSingle();
+        const curVal = (currentLock?.value || {}) as Record<string, unknown>;
+        if (curVal.lockToken === lockToken && curVal.status === 'PENDING') {
+          await admin.from('settings').delete().eq('key', 'superAdminLock');
+        }
       }
       throw err;
     }
   }
 
-  /**
-   * Asserts caller is Super Admin or an ADMIN assigned to the target festivalId.
-   */
-  static async assertFestivalAdmin(idToken: string, targetFestivalId: string): Promise<VerifiedUserContext> {
-    const user = await this.verifySession(idToken);
-    if (user.role === 'SUPER_ADMIN') return user;
-    if (user.role === 'ADMIN') {
-      if (!user.festivalId || user.festivalId === targetFestivalId) {
-        return user;
-      }
-      throw new Error(
-        `Unauthorized: Cross-festival access denied. Assigned to "${user.festivalId}", requested "${targetFestivalId}".`
-      );
-    }
-    throw new Error(`Unauthorized: Operation requires Festival Admin privileges. Current role: ${user.role}`);
-  }
-
-  /**
-   * Asserts caller possesses verified ADMIN role (or SUPER_ADMIN). Throws Unauthorized if not.
-   */
-  static async assertAdmin(idToken: string): Promise<VerifiedUserContext> {
-    const user = await this.verifySession(idToken);
-    if (user.role !== 'ADMIN' && user.role !== 'SUPER_ADMIN') {
-      throw new Error(`Unauthorized: Operation requires ADMIN role. Current role: ${user.role}`);
-    }
-    return user;
-  }
-
-  /**
-   * Asserts caller possesses verified ADMIN, SUPER_ADMIN, or GREEN_ROOM_STAFF role.
-   */
-  static async assertAdminOrGreenRoom(idToken: string): Promise<VerifiedUserContext> {
-    const user = await this.verifySession(idToken);
-    if (user.role !== 'ADMIN' && user.role !== 'GREEN_ROOM_STAFF' && user.role !== 'SUPER_ADMIN') {
-      throw new Error(`Unauthorized: Operation requires ADMIN, SUPER_ADMIN, or GREEN_ROOM_STAFF role. Current role: ${user.role}`);
-    }
-    return user;
-  }
-
-  /**
-   * Asserts caller possesses verified GREEN_ROOM_STAFF role.
-   */
-  static async assertGreenRoomStaff(idToken: string): Promise<VerifiedUserContext> {
-    const user = await this.verifySession(idToken);
-    if (user.role !== 'GREEN_ROOM_STAFF') {
-      throw new Error(`Unauthorized: Operation requires GREEN_ROOM_STAFF role. Current role: ${user.role}`);
-    }
-    return user;
-  }
-
-  /**
-   * Asserts caller is ADMIN, SUPER_ADMIN, or a TEAM_MANAGER assigned to targetTeamId.
-   * Prevents cross-team tampering.
-   */
-  static async assertTeamManager(
-    idToken: string,
-    targetTeamId: string,
-    scope?: FestivalScopeTarget
-  ): Promise<VerifiedUserContext> {
-    const user = await this.verifySession(idToken);
-
-    if (user.role === 'ADMIN' || user.role === 'SUPER_ADMIN') {
-      return user; // Admins and Super Admins have supervisory access to all teams in scope
-    }
-
-    if (user.role === 'TEAM_MANAGER') {
-      if (!user.teamId || user.teamId !== targetTeamId) {
-        throw new Error(
-          `Unauthorized: Cross-team access denied. You are assigned to team "${user.teamId || 'NONE'}", but requested access to team "${targetTeamId}".`
-        );
-      }
-      const db = getAdminDb();
-      if (db) {
-        const effectiveScope = scope ?? (user.festivalId
-          ? resolveFestivalScope({ id: user.festivalId, slug: user.festivalSlug, isLegacyRoot: false })
-          : resolveFestivalScope(null));
-        const teamDoc = await db.doc(getFestivalDocPath(effectiveScope, 'teams', targetTeamId)).get();
-        if (teamDoc.exists && teamDoc.data()?.status === 'DISABLED') {
-          throw new Error('Unauthorized: Team contingent is currently disabled by fest administration.');
-        }
-      }
-      return user;
-    }
-
-    throw new Error(`Unauthorized: Insufficient permissions for team management. Role: ${user.role}`);
-  }
-
-  /**
-   * Asserts Judge assignment is valid, active, and assigned to the specified competition.
-   * Prevents evaluating unassigned competitions.
-   */
   static async assertJudgeAssignment(params: {
     assignmentId: string;
     targetCompetitionId: string;
     secret?: string;
-    scope?: FestivalScopeTarget;
+    scope?: unknown;
   }): Promise<{ valid: boolean; assignmentId: string; competitionId: string }> {
-    const db = getAdminDb();
-    if (!db) {
+    const admin = getSupabaseAdmin();
+    if (!admin) {
       throw new Error('Database Unavailable: Cannot verify judge assignment.');
     }
 
-    const effectiveScope = params.scope ?? resolveFestivalScope(null);
-    const docSnap = await db.doc(getFestivalDocPath(effectiveScope, 'judgeAssignments', params.assignmentId)).get();
-    if (!docSnap.exists) {
+    const { data: row, error } = await admin
+      .from('judge_assignments')
+      .select('*')
+      .eq('id', params.assignmentId)
+      .maybeSingle();
+
+    if (error || !row) {
       throw new Error('Unauthorized: Judge assignment not found.');
     }
 
     const assignment: FirestoreJudgeAssignment = {
-      ...(docSnap.data() as FirestoreJudgeAssignment),
-      id: docSnap.id
+      id: row.id,
+      judgeId: row.judge_id || '',
+      judgeName: row.judge_name,
+      judgePhone: row.judge_phone,
+      competitionId: row.competition_id,
+      competitionCode: row.competition_code,
+      competitionName: row.competition_name,
+      stageId: row.stage_id || '',
+      stageName: row.stage_name,
+      accessCode: row.access_code,
+      secretHash: row.secret_hash,
+      salt: row.salt,
+      issuedAt: row.issued_at,
+      expiresAt: row.expires_at,
+      revoked: row.revoked,
+      status: row.status as FirestoreJudgeAssignment['status'],
     };
 
-    // Check revocation and expiration
     if (assignment.revoked || assignment.status === 'REVOKED') {
       throw new Error('Unauthorized: This judge assignment has been revoked by fest administration.');
     }
@@ -435,14 +418,12 @@ export class AuthService {
       throw new Error('Unauthorized: This judge assignment link has expired.');
     }
 
-    // Strict scope enforcement: Judge cannot access or score competitions outside their assignment
     if (assignment.competitionId !== params.targetCompetitionId) {
       throw new Error(
         `Unauthorized: Scope violation. This jury credential is valid for competition "${assignment.competitionId}", not "${params.targetCompetitionId}".`
       );
     }
 
-    // Verify secret if provided
     if (params.secret) {
       const verifyResult = await verifyJudgeAssignment(assignment, params.secret);
       if (!verifyResult.valid) {
@@ -453,71 +434,23 @@ export class AuthService {
     return {
       valid: true,
       assignmentId: assignment.id,
-      competitionId: assignment.competitionId
+      competitionId: assignment.competitionId,
     };
   }
 
-  /**
-   * Issues a Firebase-signed custom token for an authenticated Judge after validating their PIN/secret.
-   * Enables the client-side Judge portal to sign in with Firebase Auth and securely interact
-   * with Firestore markEntries according to Firestore Security Rules.
-   */
-  static async createJudgeSessionToken(params: {
-    assignmentId: string;
-    secret: string;
-    targetCompetitionId: string;
-    scope?: FestivalScopeTarget;
-  }): Promise<{ customToken: string; assignmentId: string; competitionId: string }> {
-    // 1. Assert judge assignment is valid, unexpired, unrevoked, matching scope, and secret matches scrypt KDF
-    await this.assertJudgeAssignment({
-      assignmentId: params.assignmentId,
-      targetCompetitionId: params.targetCompetitionId,
-      secret: params.secret,
-      scope: params.scope
-    });
-
-    const auth = getAdminAuth();
-    if (!auth) {
-      throw new Error('Service Unavailable: Firebase Admin Auth not initialized.');
-    }
-
-    // 2. Issue a Firebase-signed custom token with JUDGE role and bound assignmentId
-    const judgeUid = `judge-${params.assignmentId}`;
-    const customToken = await auth.createCustomToken(judgeUid, {
-      role: 'JUDGE',
-      assignmentId: params.assignmentId,
-      competitionId: params.targetCompetitionId
-    });
-
-    return {
-      customToken,
-      assignmentId: params.assignmentId,
-      competitionId: params.targetCompetitionId
-    };
-  }
-
-  /**
-   * Secure Admin Bootstrap Procedure
-   * Can ONLY be run when zero administrators exist in the database.
-   * Protected by atomic Firestore transaction to prevent race conditions during concurrent bootstrap attempts.
-   * Features lock ownership verification, partial Auth-account rollback, and permanent lock commitment.
-   */
   static async bootstrapInitialAdmin(params: {
     email: string;
     password: string;
     displayName: string;
     bootstrapSecret: string;
   }): Promise<{ uid: string; email: string }> {
-    const auth = getAdminAuth();
-    const db = getAdminDb();
-
-    if (!auth || !db) {
-      throw new Error('Service Unavailable: Firebase Admin SDK not initialized.');
+    const admin = getSupabaseAdmin();
+    if (!admin) {
+      throw new Error('Service Unavailable: Supabase Admin client not initialized.');
     }
 
     let expectedSecret = process.env.ADMIN_BOOTSTRAP_SECRET;
     if (!expectedSecret || expectedSecret.trim() === '') {
-      // Secure local credentials location outside repository and cloud sync
       const secureSecretPath = 'C:/Users/Admin/.credentials/admin_bootstrap_secret.key';
       if (fs.existsSync(secureSecretPath)) {
         expectedSecret = fs.readFileSync(secureSecretPath, 'utf8').trim();
@@ -526,345 +459,292 @@ export class AuthService {
 
     if (!expectedSecret || expectedSecret.trim() === '') {
       throw new Error(
-        'Security Error: ADMIN_BOOTSTRAP_SECRET is not configured and secure key file was not found in C:/Users/Admin/.credentials/admin_bootstrap_secret.key.'
+        'Security Error: ADMIN_BOOTSTRAP_SECRET is not configured and secure key file was not found.'
       );
     }
     if (params.bootstrapSecret !== expectedSecret) {
       throw new Error('Unauthorized: Invalid bootstrap secret key.');
     }
 
-    // 1. Check if any admin already exists in the users collection
-    const existingAdmins = await db.collection('users').where('role', '==', 'ADMIN').limit(1).get();
-    if (!existingAdmins.empty) {
+    const { data: existingAdmins } = await admin
+      .from('users')
+      .select('id')
+      .eq('role', 'ADMIN')
+      .limit(1);
+    if (existingAdmins && existingAdmins.length > 0) {
       throw new Error('Security Lock: Initial administrator already provisioned. Bootstrap is locked.');
     }
 
-    // 2. Atomic transaction ensures mutual exclusion against concurrent bootstrap executions
-    const lockRef = db.collection('settings').doc('bootstrapLock');
     const lockToken = randomUUID();
     let lockAcquired = false;
     let authUserCreated = false;
     let uid = '';
 
     try {
-      await db.runTransaction(async (transaction) => {
-        const lockDoc = await transaction.get(lockRef);
-        if (lockDoc.exists && lockDoc.data()?.isLocked && lockDoc.data()?.status === 'COMMITTED') {
-          throw new Error('Security Lock: Initial administrator already provisioned. Bootstrap is locked.');
+      const { data: existingLock } = await admin
+        .from('settings')
+        .select('value')
+        .eq('key', 'bootstrapLock')
+        .maybeSingle();
+      const lockVal = (existingLock?.value || {}) as Record<string, unknown>;
+      if (lockVal.isLocked && lockVal.status === 'COMMITTED') {
+        throw new Error('Security Lock: Initial administrator already provisioned. Bootstrap is locked.');
+      }
+      if (lockVal.status === 'PENDING') {
+        const lockedAt = new Date(String(lockVal.lockedAt || 0)).getTime();
+        if (Date.now() - lockedAt < 60000) {
+          throw new Error('Security Lock: Another administrative bootstrap process is currently in progress.');
         }
+      }
 
-        // If another process has a PENDING lock acquired recently, prevent concurrent race
-        if (lockDoc.exists && lockDoc.data()?.status === 'PENDING') {
-          const lockedAt = new Date(lockDoc.data()?.lockedAt || 0).getTime();
-          const elapsed = Date.now() - lockedAt;
-          if (elapsed < 60000) {
-            throw new Error('Security Lock: Another administrative bootstrap process is currently in progress.');
-          }
-        }
-
-        transaction.set(lockRef, {
+      await admin.from('settings').upsert({
+        key: 'bootstrapLock',
+        is_public: false,
+        value: {
           isLocked: true,
           lockToken,
           status: 'PENDING',
           lockedAt: new Date().toISOString(),
-          initiatedBy: params.email
-        });
+          initiatedBy: params.email,
+        } as NonNullable<Json>,
+        updated_at: new Date().toISOString(),
       });
       lockAcquired = true;
 
-      try {
-        const userRecord = await auth.createUser({
+      const existing = await findAuthUserByEmail(admin, params.email);
+      if (existing) {
+        uid = existing.id;
+        await admin.auth.admin.updateUserById(uid, {
+          app_metadata: { role: 'ADMIN' },
+        });
+      } else {
+        const { data: created, error: createErr } = await admin.auth.admin.createUser({
           email: params.email,
           password: params.password,
-          displayName: params.displayName
+          email_confirm: true,
+          user_metadata: { display_name: params.displayName },
+          app_metadata: { role: 'ADMIN' },
         });
-        uid = userRecord.uid;
-        authUserCreated = true;
-      } catch (err: unknown) {
-        const errCode = typeof err === 'object' && err !== null && 'code' in err ? (err as { code: unknown }).code : '';
-        if (errCode === 'auth/email-already-exists') {
-          const existing = await auth.getUserByEmail(params.email);
-          uid = existing.uid;
-        } else {
-          throw err;
+        if (createErr || !created.user) {
+          throw new Error(createErr?.message || 'Unable to create initial Admin user.');
         }
+        uid = created.user.id;
+        authUserCreated = true;
       }
 
-      // Set custom role claim
-      await auth.setCustomUserClaims(uid, { role: 'ADMIN' });
-
-      // Store in users collection
       const now = new Date().toISOString();
-      const userDoc: FirestoreUser = {
+      await admin.from('users').upsert({
         id: uid,
         email: params.email,
-        displayName: params.displayName,
+        display_name: params.displayName,
         role: 'ADMIN',
         status: 'ACTIVE',
         disabled: false,
-        createdAt: now,
-        updatedAt: now
-      };
-
-      await db.collection('users').doc(uid).set(userDoc);
-
-      // Permanently commit the lock with ownership verification
-      await db.runTransaction(async (transaction) => {
-        const currentLock = await transaction.get(lockRef);
-        if (currentLock.exists && currentLock.data()?.lockToken === lockToken) {
-          transaction.update(lockRef, {
-            status: 'COMMITTED',
-            adminUid: uid,
-            committedAt: new Date().toISOString()
-          });
-        }
+        created_at: now,
+        updated_at: now,
       });
 
-      console.log(`[AuthService] Successfully bootstrapped initial Chief Admin: ${params.email} (${uid})`);
-      return { uid, email: params.email };
-    } catch (err: unknown) {
-      // Failure Recovery with Ownership Verification:
-      if (lockAcquired) {
-        // Rollback partial Auth user if created in this failed run
-        if (authUserCreated && uid) {
-          try {
-            await auth.deleteUser(uid);
-            console.warn(`[AuthService] Rolled back partial Auth user (${uid}) due to provisioning failure.`);
-          } catch (deleteAuthErr) {
-            console.error('[AuthService] Failed to rollback partial Auth user:', deleteAuthErr);
-          }
-        }
+      await admin.from('settings').upsert({
+        key: 'bootstrapLock',
+        is_public: false,
+        value: {
+          isLocked: true,
+          lockToken,
+          status: 'COMMITTED',
+          adminUid: uid,
+          committedAt: new Date().toISOString(),
+          initiatedBy: params.email,
+        } as NonNullable<Json>,
+        updated_at: new Date().toISOString(),
+      });
 
-        // Release lock ONLY if this process owns the lockToken and status is still PENDING
-        try {
-          await db.runTransaction(async (transaction) => {
-            const currentLock = await transaction.get(lockRef);
-            if (currentLock.exists && currentLock.data()?.lockToken === lockToken && currentLock.data()?.status === 'PENDING') {
-              transaction.delete(lockRef);
-              console.warn('[AuthService] Released pending bootstrap lock owned by this process.');
-            }
-          });
-        } catch (releaseErr) {
-          console.error('[AuthService] Failed to release bootstrap lock:', releaseErr);
+      return { uid, email: params.email };
+    } catch (err) {
+      if (lockAcquired) {
+        if (authUserCreated && uid) {
+          await admin.auth.admin.deleteUser(uid).catch(() => {});
+        }
+        const { data: currentLock } = await admin
+          .from('settings')
+          .select('value')
+          .eq('key', 'bootstrapLock')
+          .maybeSingle();
+        const curVal = (currentLock?.value || {}) as Record<string, unknown>;
+        if (curVal.lockToken === lockToken && curVal.status === 'PENDING') {
+          await admin.from('settings').delete().eq('key', 'bootstrapLock');
         }
       }
       throw err;
     }
   }
 
-  /**
-   * Provision a new Team Manager account.
-   * Can ONLY be called by a verified administrator.
-   */
   static async provisionTeamManager(
-    adminIdToken: string,
+    accessToken: string,
     params: {
       email: string;
       password: string;
       displayName: string;
       teamId: string;
-      scope?: FestivalScopeTarget;
+      scope?: unknown;
     }
   ): Promise<{ uid: string; email: string; teamId: string }> {
-    // 1. Strict authorization: Caller MUST be verified ADMIN or SUPER_ADMIN
-    const caller = await this.assertAdmin(adminIdToken);
+    await this.assertAdmin(accessToken);
 
-    const auth = getAdminAuth();
-    const db = getAdminDb();
-
-    if (!auth || !db) {
-      throw new Error('Service Unavailable: Firebase Admin SDK not initialized.');
+    const admin = getSupabaseAdmin();
+    if (!admin) {
+      throw new Error('Service Unavailable: Supabase Admin client not initialized.');
     }
 
     if (!params.teamId) {
       throw new Error('Validation Error: teamId is mandatory for Team Manager accounts.');
     }
 
-    const effectiveScope = params.scope ?? (caller.festivalId
-      ? resolveFestivalScope({ id: caller.festivalId, slug: caller.festivalSlug, isLegacyRoot: false })
-      : resolveFestivalScope(null));
-
-    // Verify team exists in festival-scoped teams collection
-    const teamDoc = await db.doc(getFestivalDocPath(effectiveScope, 'teams', params.teamId)).get();
-    if (!teamDoc.exists) {
+    const { data: teamRow } = await admin
+      .from('teams')
+      .select('id')
+      .eq('id', params.teamId)
+      .maybeSingle();
+    if (!teamRow) {
       throw new Error(`Validation Error: Team "${params.teamId}" does not exist.`);
     }
 
-    // Create or retrieve auth user
+    const email = params.email.trim().toLowerCase();
+    const existing = await findAuthUserByEmail(admin, email);
     let uid = '';
-    try {
-      const userRecord = await auth.createUser({
-        email: params.email,
-        password: params.password,
-        displayName: params.displayName
+
+    if (existing) {
+      uid = existing.id;
+      await admin.auth.admin.updateUserById(uid, {
+        app_metadata: { role: 'TEAM_MANAGER', teamId: params.teamId },
       });
-      uid = userRecord.uid;
-    } catch (err: unknown) {
-      const errCode = typeof err === 'object' && err !== null && 'code' in err ? (err as { code: unknown }).code : '';
-      if (errCode === 'auth/email-already-exists') {
-        const existing = await auth.getUserByEmail(params.email);
-        uid = existing.uid;
-      } else {
-        throw err;
+    } else {
+      const { data: created, error: createErr } = await admin.auth.admin.createUser({
+        email,
+        password: params.password,
+        email_confirm: true,
+        user_metadata: { display_name: params.displayName },
+        app_metadata: { role: 'TEAM_MANAGER', teamId: params.teamId },
+      });
+      if (createErr || !created.user) {
+        throw new Error(createErr?.message || 'Unable to provision Team Manager user.');
       }
+      uid = created.user.id;
     }
 
-    const claims: Record<string, string> = {
-      role: 'TEAM_MANAGER',
-      teamId: params.teamId
-    };
-    if (!effectiveScope.isLegacyRoot) {
-      claims.festivalId = effectiveScope.festivalId;
-      if (effectiveScope.slug) claims.festivalSlug = effectiveScope.slug;
-    }
-
-    // Set custom role claim strictly binding user to their teamId (and festivalId if isolated)
-    await auth.setCustomUserClaims(uid, claims);
-
-    // Write to Firestore users collection
     const now = new Date().toISOString();
-    const userDoc: FirestoreUser = {
+    await admin.from('users').upsert({
       id: uid,
-      email: params.email,
-      displayName: params.displayName,
+      email,
+      display_name: params.displayName,
       role: 'TEAM_MANAGER',
-      teamId: params.teamId,
-      ...(!effectiveScope.isLegacyRoot
-        ? {
-            festivalId: effectiveScope.festivalId,
-            ...(effectiveScope.slug ? { festivalSlug: effectiveScope.slug } : {})
-          }
-        : {}),
-      createdAt: now,
-      updatedAt: now
-    };
+      team_id: params.teamId,
+      status: 'ACTIVE',
+      disabled: false,
+      created_at: now,
+      updated_at: now,
+    });
 
-    await db.collection('users').doc(uid).set(userDoc);
-    console.log(`[AuthService] Provisioned Team Manager for ${params.teamId}: ${params.email} (${uid})`);
-
-    return { uid, email: params.email, teamId: params.teamId };
+    return { uid, email, teamId: params.teamId };
   }
 
-  /**
-   * Updates an existing user's role.
-   * Can ONLY be called by a verified administrator.
-   * Prevents self-escalation or unauthorized privilege grants.
-   */
   static async updateUserRole(
-    adminIdToken: string,
+    accessToken: string,
     params: {
       targetUid: string;
       newRole: UserRole;
       newTeamId?: string;
     }
   ): Promise<boolean> {
-    const adminUser = await this.assertAdmin(adminIdToken);
+    const adminUser = await this.assertAdmin(accessToken);
 
-    // Prevent Admin from accidentally demoting themselves if they are the only admin
-    if (adminUser.uid === params.targetUid && params.newRole !== 'ADMIN') {
+    if (adminUser.uid === params.targetUid && params.newRole !== 'ADMIN' && params.newRole !== 'SUPER_ADMIN') {
       throw new Error('Security Violation: Administrators cannot demote their own account.');
     }
 
-    const auth = getAdminAuth();
-    const db = getAdminDb();
-
-    if (!auth || !db) {
-      throw new Error('Service Unavailable: Firebase Admin SDK not initialized.');
+    const admin = getSupabaseAdmin();
+    if (!admin) {
+      throw new Error('Service Unavailable: Supabase Admin client not initialized.');
     }
 
-    // Set custom claims
-    await auth.setCustomUserClaims(params.targetUid, {
-      role: params.newRole,
-      teamId: params.newRole === 'TEAM_MANAGER' ? params.newTeamId : null
+    const teamId = params.newRole === 'TEAM_MANAGER' ? params.newTeamId || null : null;
+    await admin.auth.admin.updateUserById(params.targetUid, {
+      app_metadata: {
+        role: params.newRole,
+        teamId,
+      },
     });
 
-    // Update Firestore users document
-    await db.collection('users').doc(params.targetUid).set(
-      {
+    await admin
+      .from('users')
+      .update({
         role: params.newRole,
-        teamId: params.newRole === 'TEAM_MANAGER' ? params.newTeamId : null,
-        updatedAt: new Date().toISOString()
-      },
-      { merge: true }
-    );
+        team_id: teamId,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', params.targetUid);
 
     return true;
   }
 
-  /**
-   * Provision a new Green Room Staff account.
-   * Can ONLY be called by a verified administrator.
-   */
   static async provisionGreenRoomStaff(
-    adminIdToken: string,
+    accessToken: string,
     params: {
       email: string;
       password: string;
       displayName: string;
-      scope?: FestivalScopeTarget;
+      scope?: unknown;
     }
   ): Promise<{ uid: string; email: string }> {
-    const caller = await this.assertAdmin(adminIdToken);
-    const effectiveScope = params.scope ?? (caller.festivalId
-      ? resolveFestivalScope({ id: caller.festivalId, slug: caller.festivalSlug, isLegacyRoot: false })
-      : resolveFestivalScope(null));
+    await this.assertAdmin(accessToken);
 
-    const auth = getAdminAuth();
-    const db = getAdminDb();
-
-    if (!auth || !db) {
-      throw new Error('Service Unavailable: Firebase Admin SDK not initialized.');
+    const admin = getSupabaseAdmin();
+    if (!admin) {
+      throw new Error('Service Unavailable: Supabase Admin client not initialized.');
     }
 
-    // Reject provisioning if email already belongs to an existing account (never overwrite roles)
-    const existingAuthUser = await auth.getUserByEmail(params.email).catch(() => null);
+    const email = params.email.trim().toLowerCase();
+    const existingAuthUser = await findAuthUserByEmail(admin, email);
     if (existingAuthUser) {
-      throw new Error(`Conflict Error: An account with email "${params.email}" already exists. Overwriting existing user accounts or roles is strictly prohibited.`);
+      throw new Error(
+        `Conflict Error: An account with email "${email}" already exists. Overwriting existing user accounts or roles is strictly prohibited.`
+      );
     }
 
-    const existingUserDoc = await db.collection('users').where('email', '==', params.email).limit(1).get();
-    if (!existingUserDoc.empty) {
-      throw new Error(`Conflict Error: An account with email "${params.email}" already exists. Overwriting existing user accounts or roles is strictly prohibited.`);
+    const { data: existingUserRow } = await admin
+      .from('users')
+      .select('id')
+      .ilike('email', email)
+      .limit(1);
+    if (existingUserRow && existingUserRow.length > 0) {
+      throw new Error(
+        `Conflict Error: An account with email "${email}" already exists. Overwriting existing user accounts or roles is strictly prohibited.`
+      );
     }
 
-    const userRecord = await auth.createUser({
-      email: params.email,
+    const { data: created, error: createErr } = await admin.auth.admin.createUser({
+      email,
       password: params.password,
-      displayName: params.displayName
+      email_confirm: true,
+      user_metadata: { display_name: params.displayName },
+      app_metadata: { role: 'GREEN_ROOM_STAFF' },
     });
-    const uid = userRecord.uid;
-
-    const claims: Record<string, string> = {
-      role: 'GREEN_ROOM_STAFF'
-    };
-    if (!effectiveScope.isLegacyRoot) {
-      claims.festivalId = effectiveScope.festivalId;
-      if (effectiveScope.slug) claims.festivalSlug = effectiveScope.slug;
+    if (createErr || !created.user) {
+      throw new Error(createErr?.message || 'Unable to provision Green Room Staff user.');
     }
-
-    await auth.setCustomUserClaims(uid, claims);
+    const uid = created.user.id;
 
     const now = new Date().toISOString();
-    const userDoc: FirestoreUser = {
+    await admin.from('users').insert({
       id: uid,
-      email: params.email,
-      displayName: params.displayName,
+      email,
+      display_name: params.displayName,
       role: 'GREEN_ROOM_STAFF',
       status: 'ACTIVE',
       disabled: false,
-      ...(!effectiveScope.isLegacyRoot
-        ? {
-            festivalId: effectiveScope.festivalId,
-            ...(effectiveScope.slug ? { festivalSlug: effectiveScope.slug } : {})
-          }
-        : {}),
-      createdAt: now,
-      updatedAt: now
-    };
+      created_at: now,
+      updated_at: now,
+    });
 
-    await db.collection('users').doc(uid).set(userDoc);
-    console.log(`[AuthService] Provisioned Green Room Staff: ${params.email} (${uid})`);
-
-    return { uid, email: params.email };
+    return { uid, email };
   }
 }

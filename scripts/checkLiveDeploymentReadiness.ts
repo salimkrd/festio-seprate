@@ -1,7 +1,6 @@
 /**
  * Read-only Live Deployment Environment Readiness Check.
- * Verifies required server secrets and checks that emulator flags are disabled
- * before deploying or running live production features (including ERP token encryption).
+ * Verifies Supabase credentials, server signing secrets, and object storage configuration.
  */
 
 import * as fs from 'node:fs';
@@ -33,29 +32,31 @@ function loadEnvLocalIfPresent(): void {
 function main(): void {
   loadEnvLocalIfPresent();
 
+  const supabaseUrl = (process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim();
+  const supabaseAnonKey = (
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+    ''
+  ).trim();
+  const supabaseServiceRole = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+
   const qrSecret = (process.env.QR_SIGNING_SECRET || '').trim();
   const erpSecret = (process.env.ERP_ENCRYPTION_SECRET || '').trim();
   const participantSecret = (process.env.PARTICIPANT_SESSION_SECRET || '').trim();
   const bootstrapSecret = (process.env.SUPER_ADMIN_BOOTSTRAP_SECRET || '').trim();
 
-  const hasFirebaseAdminKey = Boolean(
-    process.env.FIREBASE_ADMIN_CLIENT_EMAIL?.trim() &&
-      process.env.FIREBASE_ADMIN_PRIVATE_KEY?.trim() &&
-      process.env.FIREBASE_ADMIN_PROJECT_ID?.trim()
+  const hasR2 = Boolean(
+    process.env.R2_ACCOUNT_ID?.trim() &&
+      process.env.R2_ACCESS_KEY_ID?.trim() &&
+      process.env.R2_SECRET_ACCESS_KEY?.trim() &&
+      process.env.R2_BUCKET_NAME?.trim()
   );
-  const hasWorkloadIdentity = Boolean(
-    process.env.GCP_WORKLOAD_IDENTITY_PROVIDER?.trim() || process.env.GCP_WORKLOAD_IDENTITY_CONFIG?.trim()
+  const hasFirebaseStorageFallback = Boolean(
+    process.env.FIREBASE_ADMIN_SERVICE_ACCOUNT_JSON?.trim() ||
+      (process.env.FIREBASE_ADMIN_CLIENT_EMAIL?.trim() &&
+        process.env.FIREBASE_ADMIN_PRIVATE_KEY?.trim() &&
+        (process.env.FIREBASE_ADMIN_PROJECT_ID?.trim() || process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID?.trim()))
   );
-
-  const emulatorFlags = [
-    'NEXT_PUBLIC_USE_FIREBASE_EMULATOR',
-    'FIRESTORE_EMULATOR_HOST',
-    'FIREBASE_AUTH_EMULATOR_HOST',
-    'FIREBASE_STORAGE_EMULATOR_HOST',
-  ].filter((k) => {
-    const val = (process.env[k] || '').trim().toLowerCase();
-    return Boolean(val) && val !== 'false';
-  });
 
   console.log('=== FESTIO Live Deployment Readiness Check ===');
 
@@ -72,13 +73,16 @@ function main(): void {
     return true;
   };
 
+  const urlOk = checkSecret('NEXT_PUBLIC_SUPABASE_URL', supabaseUrl, 12, true);
+  const anonOk = checkSecret('NEXT_PUBLIC_SUPABASE_ANON_KEY / PUBLISHABLE_KEY', supabaseAnonKey, 20, true);
+  const serviceOk = checkSecret('SUPABASE_SERVICE_ROLE_KEY', supabaseServiceRole, 20, true);
+
   const qrOk = checkSecret('QR_SIGNING_SECRET', qrSecret, 32, true);
   checkSecret('ERP_ENCRYPTION_SECRET', erpSecret, 32, false);
-  const erpDedicatedOk = erpSecret.length >= 32;
-  const erpEffectiveOk = Boolean(erpSecret || qrSecret || participantSecret || bootstrapSecret || hasFirebaseAdminKey);
+  const erpEffectiveOk = Boolean(erpSecret || qrSecret || participantSecret || bootstrapSecret || supabaseServiceRole);
   console.log(
     `  [${erpEffectiveOk ? ' OK ' : 'FAIL'}] ERP Token Encryption Key: ${
-      erpDedicatedOk
+      erpSecret.length >= 32
         ? 'Dedicated ERP_ENCRYPTION_SECRET active'
         : erpEffectiveOk
           ? 'Fallback key available (set dedicated ERP_ENCRYPTION_SECRET recommended)'
@@ -86,26 +90,22 @@ function main(): void {
     }`
   );
 
-  checkSecret('PARTICIPANT_SESSION_SECRET', participantSecret, 32, true);
+  const partOk = checkSecret('PARTICIPANT_SESSION_SECRET', participantSecret, 32, true);
   checkSecret('SUPER_ADMIN_BOOTSTRAP_SECRET', bootstrapSecret, 16, false);
 
   console.log(
-    `  [${hasFirebaseAdminKey || hasWorkloadIdentity ? ' OK ' : 'FAIL'}] Firebase Admin Credentials: ${
-      hasFirebaseAdminKey
-        ? 'Service Account Env Vars'
-        : hasWorkloadIdentity
-          ? 'Vercel/GCP Workload Identity'
-          : 'NOT CONFIGURED'
+    `  [${hasR2 || hasFirebaseStorageFallback ? ' OK ' : 'WARN'}] Object Storage: ${
+      hasR2
+        ? hasFirebaseStorageFallback
+          ? 'Cloudflare R2 Primary + Firebase Admin Storage Fallback'
+          : 'Cloudflare R2 Primary'
+        : hasFirebaseStorageFallback
+          ? 'Firebase Admin Storage Fallback Only'
+          : 'NOT CONFIGURED (set R2_* or FIREBASE_ADMIN_*)'
     }`
   );
 
-  if (emulatorFlags.length > 0) {
-    console.log(`  [WARN] Emulator flags active in current env (${emulatorFlags.join(', ')}) — ensure these are UNSET on live server!`);
-  } else {
-    console.log('  [ OK ] No Firebase Emulator flags active.');
-  }
-
-  if (!qrOk || !erpEffectiveOk) {
+  if (!urlOk || !anonOk || !serviceOk || !qrOk || !partOk || !erpEffectiveOk) {
     process.exitCode = 1;
   }
 }

@@ -1,7 +1,8 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import type { User } from 'firebase/auth';
+import type { User } from '@supabase/supabase-js';
+import { getSupabaseAccessToken } from '@/lib/supabase/clientAuth';
 import {
   AlertCircle,
   CheckCircle2,
@@ -85,11 +86,10 @@ export function FestErpConnectorPanel({
   useEffect(() => {
     if (!currentUser) return;
     let mounted = true;
-    currentUser
-      .getIdToken()
+    getSupabaseAccessToken()
       .then((token) =>
         fetch(`/api/super-admin/festivals/${encodeURIComponent(festival.id)}/erp`, {
-          headers: { Authorization: `Bearer ${token}` },
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
           cache: 'no-store',
         })
       )
@@ -177,7 +177,8 @@ export function FestErpConnectorPanel({
     onFeedback(null);
     setSaving(true);
     try {
-      const token = await currentUser.getIdToken();
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Authentication required.');
       const res = await fetch(`/api/super-admin/festivals/${encodeURIComponent(festival.id)}/erp`, {
         method: 'PUT',
         headers: {
@@ -207,7 +208,8 @@ export function FestErpConnectorPanel({
     onFeedback(null);
     setTesting(true);
     try {
-      const token = await currentUser.getIdToken();
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Authentication required.');
       const res = await fetch(`/api/super-admin/festivals/${encodeURIComponent(festival.id)}/erp`, {
         method: 'POST',
         headers: {
@@ -243,7 +245,8 @@ export function FestErpConnectorPanel({
     const setBusy = action === 'preview' ? setPreviewing : setSyncing;
     setBusy(true);
     try {
-      const token = await currentUser.getIdToken();
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Authentication required.');
       const res = await fetch(`/api/super-admin/festivals/${encodeURIComponent(festival.id)}/erp`, {
         method: 'POST',
         headers: {

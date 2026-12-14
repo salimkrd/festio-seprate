@@ -1,6 +1,4 @@
 import type { Metadata } from 'next';
-import { notFound } from 'next/navigation';
-import { isLegacyRootFestivalEnabled } from '@/lib/firebase/festivalScope';
 
 export const metadata: Metadata = {
   title: 'FESTIO | Fest Management',
@@ -12,8 +10,5 @@ export const metadata: Metadata = {
 };
 
 export default function ManagementLayout({ children }: { children: React.ReactNode }) {
-  if (!isLegacyRootFestivalEnabled()) {
-    notFound();
-  }
   return children;
 }

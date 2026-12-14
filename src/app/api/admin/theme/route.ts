@@ -3,7 +3,6 @@ import { revalidatePath } from 'next/cache';
 import { AuthService } from '@/services/authService';
 import { FestivalService } from '@/services/festivalService';
 import { ThemeService } from '@/services/themeService';
-import { resolveApiFestivalScope } from '@/lib/firebase/festivalApiScope';
 import { validatePublicThemePatch } from '@/domain/platformConfig';
 import type { PublicThemeSettings } from '@/types/fest';
 
@@ -23,20 +22,13 @@ export async function GET(req: NextRequest) {
     }
 
     const adminUser = await AuthService.assertAdmin(idToken);
-    const scope = resolveApiFestivalScope(req, adminUser);
 
     const [festival, theme, scopeEnabled, stages] = await Promise.all([
-      scope.isLegacyRoot
-        ? FestivalService.getPrimaryRootFestival()
-        : FestivalService.getFestivalById(scope.festivalId),
-      ThemeService.getPublishedTheme(scope),
-      FestivalService.isThemeBuilderEnabledForScope(scope),
-      ThemeService.listStages(scope),
+      FestivalService.getPrimaryRootFestival(),
+      ThemeService.getPublishedTheme(),
+      FestivalService.isThemeBuilderEnabledForScope(),
+      ThemeService.listStages(),
     ]);
-
-    if (!festival) {
-      return NextResponse.json({ error: `Festival "${scope.festivalId}" not found.` }, { status: 404 });
-    }
 
     const themeBuilderEnabled = adminUser.role === 'SUPER_ADMIN' || scopeEnabled;
 
@@ -68,7 +60,6 @@ export async function POST(req: NextRequest) {
     }
 
     const adminUser = await AuthService.assertAdmin(idToken);
-    const scope = resolveApiFestivalScope(req, adminUser);
 
     const body = (await req.json().catch(() => null)) as Partial<PublicThemeSettings> | null;
     if (!body || typeof body !== 'object') {
@@ -77,9 +68,8 @@ export async function POST(req: NextRequest) {
 
     const canUseThemeBuilder =
       adminUser.role === 'SUPER_ADMIN' ||
-      (await FestivalService.isThemeBuilderEnabledForScope(scope));
+      (await FestivalService.isThemeBuilderEnabledForScope());
 
-    // Visual Elementor page sections/widgets are restricted to Super Admin unless enabled for this festival.
     const { logoUrl: rawLogoUrl, ...restBody } = body;
     const sanitizedBody: Partial<PublicThemeSettings> = canUseThemeBuilder
       ? restBody
@@ -103,23 +93,14 @@ export async function POST(req: NextRequest) {
       validatedPatch.logoUrl = cleanLogo;
     }
 
-    await ThemeService.updateTheme(validatedPatch, idToken, scope);
+    await ThemeService.updateTheme(validatedPatch, idToken);
     try {
-      const slugToRevalidate =
-        scope.slug ||
-        (!scope.isLegacyRoot
-          ? (await FestivalService.getFestivalById(scope.festivalId))?.slug
-          : undefined);
       revalidatePath('/');
       revalidatePath('/public');
       revalidatePath('/public', 'layout');
       revalidatePath('/gallery', 'layout');
-      if (slugToRevalidate) {
-        revalidatePath(`/${slugToRevalidate}`);
-        revalidatePath(`/${slugToRevalidate}`, 'layout');
-      }
     } catch {
-      // Ignore outside Next.js App Router runtime (e.g. direct route invocation in tests)
+      // Ignore outside Next.js App Router runtime
     }
     return NextResponse.json({ success: true, patch: validatedPatch });
   } catch (err: unknown) {

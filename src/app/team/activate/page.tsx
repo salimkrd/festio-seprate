@@ -11,7 +11,7 @@ import { FestioPlatformBadge } from '@/components/brand/FestioLogo';
 import { resolveFestivalLoginUrl } from '@/lib/authRoutes';
 
 function TeamActivateForm() {
-  const { theme, scopedHeaders, festivalScope, portalUrls } = useFest();
+  const { theme, scopedHeaders, portalUrls } = useFest();
   const router = useRouter();
   const searchParams = useSearchParams();
 
@@ -124,7 +124,7 @@ function TeamActivateForm() {
                   className="w-full justify-center gap-2 py-3 shadow-md shadow-blue-600/20"
                   onClick={() => {
                     router.push(
-                      resolveFestivalLoginUrl(festivalScope, { email: activatedTeam.email, onboarding: 'complete' })
+                      resolveFestivalLoginUrl(undefined, { email: activatedTeam.email, onboarding: 'complete' })
                     );
                   }}
                 >

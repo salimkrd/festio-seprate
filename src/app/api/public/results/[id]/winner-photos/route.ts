@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getAdminDb, syncWorkloadIdentityToken } from '@/lib/firebase/admin';
-import { getAdminFestivalCollection, getAdminFestivalDoc, resolveApiFestivalScope } from '@/lib/firebase/festivalApiScope';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
@@ -23,85 +22,108 @@ function safePublicPhotoUrl(value: unknown): string | null {
  * Public visitors never receive participant records, names, contact details, or DOB.
  */
 export async function GET(
-  request: NextRequest,
-  context: { params: Promise<{ id: string }> },
+  _request: NextRequest,
+  context: { params: Promise<{ id: string }> }
 ) {
   try {
-    await syncWorkloadIdentityToken();
-    const scope = resolveApiFestivalScope(request);
     const { id } = await context.params;
     if (!id || id.length > 180) {
       return NextResponse.json({ error: 'Invalid result ID.' }, { status: 400 });
     }
 
-    const db = getAdminDb();
-    if (!db) {
+    const admin = getSupabaseAdmin();
+    if (!admin) {
       return NextResponse.json({ error: 'Database service unavailable.' }, { status: 503 });
     }
 
-    const resultSnapshot = await getAdminFestivalDoc(db, scope, 'results', id).get();
-    if (!resultSnapshot.exists || resultSnapshot.data()?.resultStatus !== 'PUBLISHED') {
+    const { data: resultRow } = await admin.from('results').select('*').eq('id', id).maybeSingle();
+    if (!resultRow || resultRow.result_status !== 'PUBLISHED') {
       return NextResponse.json({ error: 'Published result not found.' }, { status: 404 });
     }
 
-    const ranks = Array.isArray(resultSnapshot.data()?.ranks)
-      ? resultSnapshot.data()!.ranks as Array<Record<string, unknown>>
+    const ranks = Array.isArray(resultRow.ranks)
+      ? (resultRow.ranks as Array<Record<string, unknown>>)
       : [];
-    const eligibleRanks = ranks.filter(rank =>
-      [1, 2, 3].includes(Number(rank.rank)) &&
-      typeof rank.registrationId === 'string' &&
-      rank.registrationId.length > 0
+    const eligibleRanks = ranks.filter(
+      (rank) =>
+        [1, 2, 3].includes(Number(rank.rank)) &&
+        typeof rank.registrationId === 'string' &&
+        rank.registrationId.length > 0
     );
 
-    const photoEntries = await Promise.all(eligibleRanks.map(async rank => {
-      const registrationId = rank.registrationId as string;
-      const registrationSnapshot = await getAdminFestivalDoc(db, scope, 'registrations', registrationId).get();
-      if (!registrationSnapshot.exists) return null;
-      const registration = registrationSnapshot.data()!;
-      let participantSnapshot = null;
+    const regIds = eligibleRanks.map((r) => r.registrationId as string);
+    const { data: regRows } =
+      regIds.length > 0
+        ? await admin.from('registrations').select('*').in('id', regIds)
+        : { data: [] };
+    const regById = new Map((regRows || []).map((r) => [r.id, r]));
 
-      const linkedParticipantId = typeof registration.participantId === 'string'
-        ? registration.participantId
-        : typeof registration.groupLeaderId === 'string'
-          ? registration.groupLeaderId
-          : '';
-      if (linkedParticipantId) {
-        participantSnapshot = await getAdminFestivalDoc(db, scope, 'participants', linkedParticipantId).get();
-      }
+    const participantIdsToFetch = Array.from(
+      new Set(
+        eligibleRanks
+          .map((rank) => {
+            const reg = regById.get(rank.registrationId as string);
+            return reg?.participant_id || reg?.group_leader_id || '';
+          })
+          .filter(Boolean)
+      )
+    );
+    const { data: directParts } =
+      participantIdsToFetch.length > 0
+        ? await admin
+            .from('participants')
+            .select('id, bib, team_id, name, photo_url')
+            .in('id', participantIdsToFetch)
+        : { data: [] };
+    const partById = new Map((directParts || []).map((p) => [p.id, p]));
 
-      // Older imports may not have participantId on the registration. In that case
-      // use the registered bib and team only, and return no photo if the match is ambiguous.
-      if (!participantSnapshot?.exists) {
-        const rawBib = String(registration.chestNumber || rank.bib || '').trim();
-        const bareBib = rawBib.replace(/^#/, '');
-        const bibCandidates = [...new Set([rawBib, bareBib, bareBib ? `#${bareBib}` : ''].filter(Boolean))];
-        const candidateMap = new Map<string, FirebaseFirestore.QueryDocumentSnapshot>();
-        for (const bib of bibCandidates) {
-          const matching = await getAdminFestivalCollection(db, scope, 'participants').where('bib', '==', bib).get();
-          for (const doc of matching.docs) {
-            if (
-              (!rank.teamId || doc.data().teamId === rank.teamId) &&
-              (!rank.candidateName || String(doc.data().name || '').trim().toLowerCase() === String(rank.candidateName).trim().toLowerCase())
-            ) candidateMap.set(doc.id, doc);
+    const photoEntries = await Promise.all(
+      eligibleRanks.map(async (rank) => {
+        const registrationId = rank.registrationId as string;
+        const reg = regById.get(registrationId);
+        if (!reg) return null;
+
+        const linkedId = reg.participant_id || reg.group_leader_id || '';
+        let partRow = linkedId ? partById.get(linkedId) : undefined;
+
+        if (!partRow) {
+          const rawBib = String(reg.chest_number || rank.bib || '').trim();
+          const bareBib = rawBib.replace(/^#/, '');
+          const bibCandidates = [...new Set([rawBib, bareBib, bareBib ? `#${bareBib}` : ''].filter(Boolean))];
+          if (bibCandidates.length > 0) {
+            const { data: bibMatches } = await admin
+              .from('participants')
+              .select('id, bib, team_id, name, photo_url')
+              .in('bib', bibCandidates);
+            const filtered = (bibMatches || []).filter(
+              (p) =>
+                (!rank.teamId || p.team_id === rank.teamId) &&
+                (!rank.candidateName ||
+                  String(p.name || '').trim().toLowerCase() ===
+                    String(rank.candidateName).trim().toLowerCase())
+            );
+            if (filtered.length === 1) partRow = filtered[0];
           }
         }
-        if (candidateMap.size === 1) participantSnapshot = [...candidateMap.values()][0];
-      }
 
-      if (!participantSnapshot?.exists) return null;
-      const photoUrl = safePublicPhotoUrl(participantSnapshot.data()?.photoUrl);
-      return photoUrl ? [registrationId, photoUrl] as const : null;
-    }));
+        if (!partRow) return null;
+        const photoUrl = safePublicPhotoUrl(partRow.photo_url);
+        return photoUrl ? ([registrationId, photoUrl] as const) : null;
+      })
+    );
 
     const photos = Object.fromEntries(
       photoEntries.filter((entry): entry is readonly [string, string] => entry !== null)
     );
-    return NextResponse.json({ photos }, {
-      headers: {
-        'Cache-Control': 'public, max-age=30, s-maxage=30, stale-while-revalidate=60',
-        'Vary': 'Accept-Encoding, x-festival-id',
-      },
-    });
+    return NextResponse.json(
+      { photos },
+      {
+        headers: {
+          'Cache-Control': 'public, max-age=30, s-maxage=30, stale-while-revalidate=60',
+          Vary: 'Accept-Encoding',
+        },
+      }
+    );
   } catch {
     return NextResponse.json({ error: 'Unable to load published winner photos.' }, { status: 500 });
   }

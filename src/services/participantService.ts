@@ -1,8 +1,7 @@
-import { randomUUID } from 'crypto';
+﻿import { randomUUID } from 'crypto';
 import { AuthService } from '@/services/authService';
-import { getAdminDb } from '@/lib/firebase/admin';
-import { getAdminFestivalCollection, getAdminFestivalDoc } from '@/lib/firebase/festivalApiScope';
-import { resolveFestivalScope, type FestivalScopeTarget } from '@/lib/firebase/festivalScope';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
+import { rowToCategoryRecord } from '@/lib/supabase/mappers';
 import { FirestoreParticipant } from '@/types/firestore';
 import { Category, Competition, Participant } from '@/types/fest';
 import { isParticipantEligibleForCategory } from '@/domain/eligibility';
@@ -13,12 +12,21 @@ import {
   resolveCategoryChestStarts,
   type CategoryChestConfigLike,
 } from '@/domain/chestNumbering';
-import { sanitizeForFirestore } from '@/lib/firebase/sanitize';
+import type { Database, Json } from '@/types/supabase';
 
 export type NewParticipant = Pick<
   FirestoreParticipant,
-  'name' | 'place' | 'email' | 'phone' | 'categoryId' | 'categoryName' |
-  'classGrade' | 'division' | 'dob' | 'photoUrl' | 'registeredEventIds'
+  | 'name'
+  | 'place'
+  | 'email'
+  | 'phone'
+  | 'categoryId'
+  | 'categoryName'
+  | 'classGrade'
+  | 'division'
+  | 'dob'
+  | 'photoUrl'
+  | 'registeredEventIds'
 > & { remarks?: string };
 
 export class ParticipantService {
@@ -26,321 +34,353 @@ export class ParticipantService {
     idToken: string,
     teamId: string,
     input: NewParticipant,
-    scopeOverride?: FestivalScopeTarget
+    _scopeOverride?: unknown
   ): Promise<FirestoreParticipant> {
-    const caller = await AuthService.assertTeamManager(idToken, teamId, scopeOverride);
-    const scope = scopeOverride ?? resolveFestivalScope(
-      caller.festivalId ? { id: caller.festivalId, slug: caller.festivalSlug, isLegacyRoot: false } : null
-    );
+    await AuthService.assertTeamManager(idToken, teamId);
 
-    const db = getAdminDb();
-    if (!db) {
+    const admin = getSupabaseAdmin();
+    if (!admin) {
       throw new Error('Database Unavailable: Cannot register a participant.');
     }
     if (!teamId || !input.name?.trim() || !input.categoryId) {
       throw new Error('Validation Error: Team, participant name, and category are required.');
     }
 
-    const teamRef = getAdminFestivalDoc(db, scope, 'teams', teamId);
-    const categoryRef = getAdminFestivalDoc(db, scope, 'categories', input.categoryId);
-    const counterRef = getAdminFestivalDoc(
-      db,
-      scope,
-      'systemCounters',
-      getParticipantChestCounterDocId(input.categoryId)
-    );
+    const counterId = getParticipantChestCounterDocId(input.categoryId);
+    const [{ data: teamRow }, { data: categoryRow }, { data: counterRow }, { data: allCategoryRows }] =
+      await Promise.all([
+        admin.from('teams').select('*').eq('id', teamId).maybeSingle(),
+        admin.from('categories').select('*').eq('id', input.categoryId).maybeSingle(),
+        admin.from('system_counters').select('*').eq('id', counterId).maybeSingle(),
+        admin.from('categories').select('*'),
+      ]);
+
+    if (!teamRow || teamRow.status === 'DISABLED') {
+      throw new Error('Validation Error: The assigned team is unavailable.');
+    }
+    if (!categoryRow || categoryRow.status === 'INACTIVE') {
+      throw new Error('Validation Error: Select an active participant category.');
+    }
+
+    const allCategories: CategoryChestConfigLike[] = (allCategoryRows || []).map((c) => ({
+      id: c.id,
+      name: c.name,
+      code: c.code,
+      ...(c.chest_number_start !== null ? { chestNumberStart: c.chest_number_start } : {}),
+      ...(c.chest_number_mode ? { chestNumberMode: c.chest_number_mode as 'AUTO' | 'MANUAL' } : {}),
+    }));
+
+    const counterVal = Number(counterRow?.value || 0);
+    let nextChestNum: number | null = null;
+
+    if (counterRow && Number.isInteger(counterVal) && counterVal >= 1) {
+      const starts = resolveCategoryChestStarts(allCategories);
+      let categoryStart = starts.get(categoryRow.id);
+      if (!categoryStart) {
+        const maxAssignedBlock = Array.from(starts.values()).reduce(
+          (maxB, s) => Math.max(maxB, Math.floor((s - 1) / 1000)),
+          0
+        );
+        categoryStart = (maxAssignedBlock + 1) * 1000 + 1;
+      }
+      const candidate = Math.max(categoryStart, counterVal + 1);
+      const { data: collision } = await admin
+        .from('participants')
+        .select('id')
+        .eq('bib', formatChestNumber(candidate))
+        .limit(1);
+      if (!collision || collision.length === 0) {
+        nextChestNum = candidate;
+      }
+    }
+
+    if (nextChestNum === null) {
+      const { data: existingPartRows } = await admin
+        .from('participants')
+        .select('category_id, bib');
+      const existingParticipants = (existingPartRows || []).map((d) => ({
+        categoryId: String(d.category_id || ''),
+        bib: String(d.bib || ''),
+      }));
+      nextChestNum = computeNextCategoryChestNumber({
+        categoryId: categoryRow.id,
+        allCategories,
+        existingParticipants,
+        counterLastValue: counterVal,
+      });
+    }
+
     const participantId = `part-${randomUUID()}`;
-    const participantRef = getAdminFestivalDoc(db, scope, 'participants', participantId);
+    const now = new Date().toISOString();
 
-    return db.runTransaction(async transaction => {
-      const [teamSnapshot, categorySnapshot, counterSnapshot, allCategoriesSnap] =
-        await Promise.all([
-          transaction.get(teamRef),
-          transaction.get(categoryRef),
-          transaction.get(counterRef),
-          transaction.get(getAdminFestivalCollection(db, scope, 'categories')),
-        ]);
-      if (!teamSnapshot.exists || teamSnapshot.data()?.status === 'DISABLED') {
-        throw new Error('Validation Error: The assigned team is unavailable.');
-      }
-      if (!categorySnapshot.exists || categorySnapshot.data()?.status === 'INACTIVE') {
-        throw new Error('Validation Error: Select an active participant category.');
-      }
-
-      const allCategories = allCategoriesSnap.docs.map(
-        d => ({ id: d.id, ...(d.data() as Omit<CategoryChestConfigLike, 'id'>) })
-      );
-
-      let nextChestNum: number | null = null;
-      const counterVal = Number(counterSnapshot.data()?.value);
-      if (counterSnapshot.exists && Number.isInteger(counterVal) && counterVal >= 1) {
-        const starts = resolveCategoryChestStarts(allCategories);
-        let categoryStart = starts.get(categorySnapshot.id);
-        if (!categoryStart) {
-          const maxAssignedBlock = Array.from(starts.values()).reduce(
-            (maxB, s) => Math.max(maxB, Math.floor((s - 1) / 1000)),
-            0
-          );
-          categoryStart = (maxAssignedBlock + 1) * 1000 + 1;
-        }
-        const candidate = Math.max(categoryStart, counterVal + 1);
-        const collisionSnap = await transaction.get(
-          getAdminFestivalCollection(db, scope, 'participants')
-            .where('bib', '==', formatChestNumber(candidate))
-            .limit(1)
-        );
-        if (collisionSnap.empty) {
-          nextChestNum = candidate;
-        }
-      }
-
-      if (nextChestNum === null) {
-        const existingParticipantsSnap = await transaction.get(
-          getAdminFestivalCollection(db, scope, 'participants')
-        );
-        const existingParticipants = existingParticipantsSnap.docs.map(d => ({
-          categoryId: String(d.data().categoryId || ''),
-          bib: String(d.data().bib || ''),
-        }));
-        nextChestNum = computeNextCategoryChestNumber({
-          categoryId: categorySnapshot.id,
-          allCategories,
-          existingParticipants,
-          counterLastValue: counterVal,
-        });
-      }
-
-      const team = teamSnapshot.data()!;
-      const category = categorySnapshot.data()!;
-      const bib = formatChestNumber(nextChestNum);
-      const now = new Date().toISOString();
-      const participant: FirestoreParticipant = {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const tryNum = nextChestNum + attempt;
+      const bib = formatChestNumber(tryNum);
+      const { error: insertErr } = await admin.from('participants').insert({
         id: participantId,
         bib,
         name: input.name.trim(),
         place: input.place?.trim().slice(0, 100) || '',
         email: input.email?.trim() || '',
         phone: input.phone?.trim() || '',
-        teamId,
-        teamCode: team.code || '',
-        teamName: team.name || '',
-        categoryId: categorySnapshot.id,
-        categoryName: category.name || '',
-        classGrade: input.classGrade || '',
+        team_id: teamId,
+        team_code: teamRow.code || '',
+        team_name: teamRow.name || '',
+        category_id: categoryRow.id,
+        category_name: categoryRow.name || '',
+        class_grade: input.classGrade || '',
         division: input.division || '',
         dob: input.dob || '',
-        photoUrl: input.photoUrl || '',
-        registeredEventIds: [],
-        idStatus: 'GENERATED',
-        createdAt: now
-      };
+        photo_url: input.photoUrl || '',
+        registered_event_ids: [] as NonNullable<Json>,
+        id_status: 'GENERATED',
+        remarks: input.remarks || '',
+        created_at: now,
+        updated_at: now,
+      });
 
-      transaction.set(
-        counterRef,
-        { value: nextChestNum, categoryId: categorySnapshot.id, updatedAt: now },
-        { merge: true }
-      );
-      transaction.create(participantRef, { ...participant, remarks: input.remarks || '' });
-      transaction.set(teamRef, {
-        contestantsCount: Number(team.contestantsCount || 0) + 1,
-        updatedAt: now
-      }, { merge: true });
+      if (!insertErr) {
+        await admin.from('system_counters').upsert({
+          id: counterId,
+          value: tryNum,
+          updated_at: now,
+        });
 
-      return participant;
-    });
+        return {
+          id: participantId,
+          bib,
+          name: input.name.trim(),
+          place: input.place?.trim().slice(0, 100) || '',
+          email: input.email?.trim() || '',
+          phone: input.phone?.trim() || '',
+          teamId,
+          teamCode: teamRow.code || '',
+          teamName: teamRow.name || '',
+          categoryId: categoryRow.id,
+          categoryName: categoryRow.name || '',
+          classGrade: input.classGrade || '',
+          division: input.division || '',
+          dob: input.dob || '',
+          photoUrl: input.photoUrl || '',
+          registeredEventIds: [],
+          idStatus: 'GENERATED',
+          createdAt: now,
+        };
+      }
+
+      if (insertErr.code !== '23505') {
+        throw new Error(`Unable to register participant: ${insertErr.message}`);
+      }
+    }
+
+    throw new Error('Unable to allocate unique chest number after multiple retries.');
   }
 
   static async updateParticipant(
     idToken: string,
     participantId: string,
     updates: Partial<Participant>,
-    scopeOverride?: FestivalScopeTarget
+    _scopeOverride?: unknown
   ): Promise<FirestoreParticipant> {
     const user = await AuthService.verifySession(idToken);
     if (user.role !== 'ADMIN' && user.role !== 'SUPER_ADMIN' && user.role !== 'TEAM_MANAGER') {
       throw new Error('Unauthorized: Insufficient permissions to update participant.');
     }
-    const scope = scopeOverride ?? resolveFestivalScope(
-      user.festivalId ? { id: user.festivalId, slug: user.festivalSlug, isLegacyRoot: false } : null
-    );
 
-    const db = getAdminDb();
-    if (!db) {
+    const admin = getSupabaseAdmin();
+    if (!admin) {
       throw new Error('Database Unavailable: Cannot update participant.');
     }
 
-    return db.runTransaction(async (transaction) => {
-      const partRef = getAdminFestivalDoc(db, scope, 'participants', participantId);
-      const partSnap = await transaction.get(partRef);
-      if (!partSnap.exists) {
-        throw new Error(`Validation Error: Participant with ID "${participantId}" was not found.`);
+    const { data: partRow } = await admin
+      .from('participants')
+      .select('*')
+      .eq('id', participantId)
+      .maybeSingle();
+
+    if (!partRow) {
+      throw new Error(`Validation Error: Participant with ID "${participantId}" was not found.`);
+    }
+
+    if (user.role === 'TEAM_MANAGER') {
+      if (user.teamId !== partRow.team_id) {
+        throw new Error('Unauthorized: Team managers can only manage participants from their assigned team.');
       }
-
-      const currentPart = { id: partSnap.id, ...partSnap.data() } as FirestoreParticipant;
-
-      // Access Control
-      if (user.role === 'TEAM_MANAGER') {
-        if (user.teamId !== currentPart.teamId) {
-          throw new Error('Unauthorized: Team managers can only manage participants from their assigned team.');
-        }
-        if (updates.teamId && updates.teamId !== currentPart.teamId) {
-          throw new Error('Unauthorized: Team managers cannot transfer participants between teams.');
-        }
+      if (updates.teamId && updates.teamId !== partRow.team_id) {
+        throw new Error('Unauthorized: Team managers cannot transfer participants between teams.');
       }
+    }
 
-      // F-02: Team Switching Verification
-      const oldTeamId = currentPart.teamId;
-      const newTeamId = updates.teamId;
-      const isTeamChanged = Boolean(newTeamId && oldTeamId && newTeamId !== oldTeamId);
+    const oldTeamId = partRow.team_id;
+    const newTeamId = updates.teamId;
+    const isTeamChanged = Boolean(newTeamId && oldTeamId && newTeamId !== oldTeamId);
 
-      let oldTeamSnap: FirebaseFirestore.DocumentSnapshot | null = null;
-      let newTeamSnap: FirebaseFirestore.DocumentSnapshot | null = null;
-      if (isTeamChanged) {
-        const oldTeamRef = getAdminFestivalDoc(db, scope, 'teams', oldTeamId);
-        const newTeamRef = getAdminFestivalDoc(db, scope, 'teams', newTeamId!);
-        [oldTeamSnap, newTeamSnap] = await Promise.all([
-          transaction.get(oldTeamRef),
-          transaction.get(newTeamRef)
+    let newTeamRow: Database['public']['Tables']['teams']['Row'] | null = null;
+    if (isTeamChanged && newTeamId) {
+      const { data: tRow } = await admin.from('teams').select('*').eq('id', newTeamId).maybeSingle();
+      if (!tRow || tRow.status === 'DISABLED') {
+        throw new Error('Validation Error: Destination team does not exist or is disabled.');
+      }
+      newTeamRow = tRow;
+    }
+
+    const oldCatId = partRow.category_id;
+    const newCatId = updates.categoryId;
+    const isCatChanged = Boolean(newCatId && oldCatId && newCatId !== oldCatId);
+
+    let targetCatName = partRow.category_name;
+    if (isCatChanged && newCatId) {
+      const [{ data: targetCatRow }, { data: allRegRows }] = await Promise.all([
+        admin.from('categories').select('*').eq('id', newCatId).maybeSingle(),
+        admin
+          .from('registrations')
+          .select('*')
+          .not('status', 'in', '(REJECTED,CANCELLED)'),
+      ]);
+
+      if (!targetCatRow || targetCatRow.status === 'INACTIVE') {
+        throw new Error('Validation Error: Target category does not exist or is inactive.');
+      }
+      targetCatName = targetCatRow.name;
+
+      const activeRegs = (allRegRows || []).filter((r) => {
+        if (r.participant_id === participantId || r.group_leader_id === participantId) return true;
+        const gIds = Array.isArray(r.group_member_ids) ? (r.group_member_ids as string[]) : [];
+        const gLegacy = Array.isArray(r.group_members) ? (r.group_members as string[]) : [];
+        return gIds.includes(participantId) || gLegacy.includes(participantId);
+      });
+
+      if (activeRegs.length > 0) {
+        const compIds = Array.from(new Set(activeRegs.map((r) => r.competition_id).filter(Boolean)));
+        const [{ data: compRows }, { data: allCatRows }] = await Promise.all([
+          admin.from('competitions').select('*').in('id', compIds),
+          admin.from('categories').select('*'),
         ]);
-        if (!newTeamSnap.exists || newTeamSnap.data()?.status === 'DISABLED') {
-          throw new Error('Validation Error: Destination team does not exist or is disabled.');
+
+        const allCats = (allCatRows || []).map(
+          (c) => ({ id: c.id, ...rowToCategoryRecord(c) }) as Category
+        );
+        const comps = (compRows || []).map((c) => ({
+          id: c.id,
+          code: c.code,
+          name: c.name,
+          categoryId: c.category_id,
+        })) as Competition[];
+
+        const simulatedParticipant: Participant = {
+          id: partRow.id,
+          bib: partRow.bib,
+          name: updates.name ?? partRow.name,
+          email: updates.email ?? partRow.email,
+          phone: updates.phone ?? partRow.phone,
+          teamId: newTeamId || partRow.team_id,
+          teamCode: newTeamRow?.code || partRow.team_code,
+          teamName: newTeamRow?.name || partRow.team_name,
+          categoryId: newCatId,
+          categoryName: targetCatName,
+          classGrade: updates.classGrade ?? partRow.class_grade,
+          dob: updates.dob ?? partRow.dob,
+          photoUrl: updates.photoUrl ?? partRow.photo_url,
+          registeredEventIds: Array.isArray(partRow.registered_event_ids)
+            ? (partRow.registered_event_ids as string[])
+            : [],
+          idStatus: partRow.id_status as Participant['idStatus'],
+        };
+
+        const conflicts: string[] = [];
+        for (const reg of activeRegs) {
+          const comp = comps.find((c) => c.id === reg.competition_id);
+          if (!comp) continue;
+          const compCat = allCats.find((c) => c.id === comp.categoryId);
+          if (!isParticipantEligibleForCategory(simulatedParticipant, compCat, allCats)) {
+            conflicts.push(`${comp.code || 'CMP'} (${comp.name || 'Competition'})`);
+          }
         }
-      }
 
-      // F-01: Concurrency-Safe Category Switching Conflict Check
-      const oldCatId = currentPart.categoryId;
-      const newCatId = updates.categoryId;
-      const isCatChanged = Boolean(newCatId && oldCatId && newCatId !== oldCatId);
-
-      let targetCatName = currentPart.categoryName;
-      if (isCatChanged) {
-        const targetCatRef = getAdminFestivalDoc(db, scope, 'categories', newCatId!);
-        const regsCol = getAdminFestivalCollection(db, scope, 'registrations');
-        const [targetCatSnap, regsSnap, grpRegsSnap, legacyMemberRegsSnap, memberRegsSnap] = await Promise.all([
-          transaction.get(targetCatRef),
-          transaction.get(regsCol.where('participantId', '==', participantId)),
-          transaction.get(regsCol.where('groupLeaderId', '==', participantId)),
-          transaction.get(regsCol.where('groupMembers', 'array-contains', participantId)),
-          transaction.get(regsCol.where('groupMemberIds', 'array-contains', participantId))
-        ]);
-
-        if (!targetCatSnap.exists || targetCatSnap.data()?.status === 'INACTIVE') {
-          throw new Error('Validation Error: Target category does not exist or is inactive.');
-        }
-        const targetCategory = { id: targetCatSnap.id, ...targetCatSnap.data() } as Category;
-        targetCatName = targetCategory.name;
-
-        // Filter active registrations (ignoring REJECTED and CANCELLED)
-        const activeRegDocs = [...regsSnap.docs, ...grpRegsSnap.docs, ...legacyMemberRegsSnap.docs, ...memberRegsSnap.docs].filter(d => {
-          const st = String(d.data().status || '');
-          return st !== 'REJECTED' && st !== 'CANCELLED';
-        });
-
-        const seenRegIds = new Set<string>();
-        const uniqueActiveRegDocs = activeRegDocs.filter(d => {
-          if (seenRegIds.has(d.id)) return false;
-          seenRegIds.add(d.id);
-          return true;
-        });
-
-        if (uniqueActiveRegDocs.length > 0) {
-          const compIds = Array.from(new Set(uniqueActiveRegDocs.map(d => String(d.data().competitionId || ''))));
-          const compSnaps = await Promise.all(
-            compIds.map(cId => transaction.get(getAdminFestivalDoc(db, scope, 'competitions', cId)))
+        if (conflicts.length > 0) {
+          throw new Error(
+            `Validation Error: Cannot change category for participant "${partRow.name}". Conflicting active registrations exist in: ${conflicts.join(', ')}. Please resolve conflicting registrations first.`
           );
-          const comps = compSnaps.map(s => ({ id: s.id, ...s.data() } as Competition));
+        }
+      }
+    }
 
-          const catIds = Array.from(new Set(comps.map(c => c.categoryId).filter(Boolean)));
-          if (!catIds.includes(newCatId!)) {
-            catIds.push(newCatId!);
+    if (updates.place !== undefined && typeof updates.place !== 'string') {
+      throw new Error('Validation Error: Participant place must be text.');
+    }
+    if (updates.name !== undefined && (typeof updates.name !== 'string' || !updates.name.trim())) {
+      throw new Error('Validation Error: Participant name cannot be empty.');
+    }
+
+    const now = new Date().toISOString();
+    const updatePayload: Database['public']['Tables']['participants']['Update'] = {
+      updated_at: now,
+      ...(updates.name !== undefined ? { name: updates.name.trim() } : {}),
+      ...(updates.place !== undefined ? { place: updates.place.trim().slice(0, 100) } : {}),
+      ...(updates.email !== undefined ? { email: updates.email } : {}),
+      ...(updates.phone !== undefined ? { phone: updates.phone } : {}),
+      ...(updates.classGrade !== undefined ? { class_grade: updates.classGrade } : {}),
+      ...(updates.division !== undefined ? { division: updates.division } : {}),
+      ...(updates.dob !== undefined ? { dob: updates.dob } : {}),
+      ...(updates.photoUrl !== undefined ? { photo_url: updates.photoUrl } : {}),
+      ...(updates.idStatus !== undefined ? { id_status: updates.idStatus } : {}),
+      ...(updates.remarks !== undefined ? { remarks: updates.remarks } : {}),
+      ...(updates.participantRemarks !== undefined
+        ? { participant_remarks: updates.participantRemarks }
+        : {}),
+      ...(isTeamChanged && newTeamRow
+        ? {
+            team_id: newTeamRow.id,
+            team_code: newTeamRow.code,
+            team_name: newTeamRow.name,
           }
-          const catSnaps = await Promise.all(
-            catIds.map(catId => transaction.get(getAdminFestivalDoc(db, scope, 'categories', catId)))
-          );
-          const allCats = catSnaps.map(s => ({ id: s.id, ...s.data() } as Category));
-
-          const simulatedParticipant: Participant = {
-            ...(currentPart as unknown as Participant),
-            ...updates,
-            categoryId: newCatId!,
-            categoryName: targetCatName
-          };
-
-          const conflicts: string[] = [];
-          for (const regDoc of uniqueActiveRegDocs) {
-            const cId = regDoc.data().competitionId;
-            const comp = comps.find(c => c.id === cId);
-            if (!comp) continue;
-            const compCat = allCats.find(c => c.id === comp.categoryId);
-            const isEligible = isParticipantEligibleForCategory(simulatedParticipant, compCat, allCats);
-            if (!isEligible) {
-              conflicts.push(`${comp.code || 'CMP'} (${comp.name || 'Competition'})`);
-            }
+        : {}),
+      ...(isCatChanged && newCatId
+        ? {
+            category_id: newCatId,
+            category_name: targetCatName,
           }
+        : {}),
+    };
 
-          if (conflicts.length > 0) {
-            throw new Error(
-              `Validation Error: Cannot change category for participant "${currentPart.name}". Conflicting active registrations exist in: ${conflicts.join(', ')}. Please resolve conflicting registrations first.`
-            );
-          }
-        }
-      }
+    const { data: updatedRow, error: updErr } = await admin
+      .from('participants')
+      .update(updatePayload)
+      .eq('id', participantId)
+      .select('*')
+      .single();
 
-      // Normalize the optional Place field at the trusted write boundary as well as in the editor.
-      if (updates.place !== undefined && typeof updates.place !== 'string') {
-        throw new Error('Validation Error: Participant place must be text.');
-      }
-      if (updates.name !== undefined) {
-        if (typeof updates.name !== 'string' || !updates.name.trim()) {
-          throw new Error('Validation Error: Participant name cannot be empty.');
-        }
-      }
+    if (updErr || !updatedRow) {
+      throw new Error(`Unable to update participant: ${updErr?.message || 'unknown error'}`);
+    }
 
-      // Write participant update
-      const now = new Date().toISOString();
-      const cleanUpdates = {
-        ...updates,
-        ...(updates.name !== undefined ? { name: updates.name.trim() } : {}),
-        ...(updates.place !== undefined ? { place: updates.place.trim().slice(0, 100) } : {}),
-        categoryName: isCatChanged ? targetCatName : (updates.categoryName || currentPart.categoryName),
-        updatedAt: now
-      };
-      transaction.update(partRef, sanitizeForFirestore(cleanUpdates));
+    if (updates.name !== undefined && updatedRow.name) {
+      await syncParticipantNameAcrossFestival(participantId, updatedRow.name);
+    }
 
-      // Synchronize team counters (F-02)
-      if (isTeamChanged && oldTeamId && newTeamId && oldTeamSnap && newTeamSnap) {
-        if (oldTeamSnap.exists) {
-          const currentOld = Number(oldTeamSnap.data()?.contestantsCount) || 0;
-          transaction.update(getAdminFestivalDoc(db, scope, 'teams', oldTeamId), {
-            contestantsCount: Math.max(0, currentOld - 1),
-            updatedAt: now
-          });
-        }
-        if (newTeamSnap.exists) {
-          const currentNew = Number(newTeamSnap.data()?.contestantsCount) || 0;
-          transaction.update(getAdminFestivalDoc(db, scope, 'teams', newTeamId), {
-            contestantsCount: currentNew + 1,
-            updatedAt: now
-          });
-        }
-      }
-
-      return { ...currentPart, ...cleanUpdates };
-    }).then(async (updatedParticipant) => {
-      if (updates.name !== undefined && updatedParticipant.name) {
-        await syncParticipantNameAcrossFestival(db, scope, participantId, updatedParticipant.name);
-      }
-      return updatedParticipant;
-    });
+    return {
+      id: updatedRow.id,
+      bib: updatedRow.bib,
+      name: updatedRow.name,
+      place: updatedRow.place || '',
+      email: updatedRow.email,
+      phone: updatedRow.phone,
+      teamId: updatedRow.team_id,
+      teamCode: updatedRow.team_code,
+      teamName: updatedRow.team_name,
+      categoryId: updatedRow.category_id,
+      categoryName: updatedRow.category_name,
+      classGrade: updatedRow.class_grade,
+      division: updatedRow.division,
+      dob: updatedRow.dob,
+      photoUrl: updatedRow.photo_url,
+      registeredEventIds: Array.isArray(updatedRow.registered_event_ids)
+        ? (updatedRow.registered_event_ids as string[])
+        : [],
+      idStatus: updatedRow.id_status as FirestoreParticipant['idStatus'],
+      createdAt: updatedRow.created_at,
+    };
   }
-}
-
-function chunkItems<T>(items: T[], size = 30): T[][] {
-  const chunks: T[][] = [];
-  for (let i = 0; i < items.length; i += size) {
-    chunks.push(items.slice(i, i + size));
-  }
-  return chunks;
 }
 
 function updateGroupMemberSnapshotsName(
@@ -350,10 +390,13 @@ function updateGroupMemberSnapshotsName(
 ): { changed: boolean; nextSnapshots: Array<Record<string, unknown>> } {
   if (!Array.isArray(rawSnapshots)) return { changed: false, nextSnapshots: [] };
   let changed = false;
-  const nextSnapshots = rawSnapshots.map(entry => {
+  const nextSnapshots = rawSnapshots.map((entry) => {
     if (!entry || typeof entry !== 'object') return entry as Record<string, unknown>;
     const record = entry as Record<string, unknown>;
-    if (String(record.id || '').trim() === participantId && String(record.name || '').trim() !== newName) {
+    if (
+      String(record.id || '').trim() === participantId &&
+      String(record.name || '').trim() !== newName
+    ) {
       changed = true;
       return { ...record, name: newName };
     }
@@ -364,172 +407,151 @@ function updateGroupMemberSnapshotsName(
 
 /**
  * Propagates a participant's updated name across registrations, Green Room
- * assignments, competition results, and points ledger entries in the same festival.
+ * assignments, competition results, and points ledger entries.
  */
 export async function syncParticipantNameAcrossFestival(
-  db: FirebaseFirestore.Firestore,
-  scope: FestivalScopeTarget,
-  participantId: string,
-  rawNewName: string
+  participantIdOrLegacyDb: unknown,
+  rawNewNameOrScope: unknown,
+  maybeParticipantId?: string,
+  maybeRawNewName?: string
 ): Promise<void> {
+  const participantId =
+    typeof participantIdOrLegacyDb === 'string'
+      ? participantIdOrLegacyDb
+      : typeof maybeParticipantId === 'string'
+        ? maybeParticipantId
+        : '';
+  const rawNewName =
+    typeof participantIdOrLegacyDb === 'string'
+      ? String(rawNewNameOrScope || '')
+      : String(maybeRawNewName || '');
+
   const newName = rawNewName.trim();
-  if (!db || !participantId || !newName || typeof db.batch !== 'function') return;
+  const admin = getSupabaseAdmin();
+  if (!admin || !participantId || !newName) return;
 
   const now = new Date().toISOString();
-  const regsCol = getAdminFestivalCollection(db, scope, 'registrations');
-  const grCol = getAdminFestivalCollection(db, scope, 'greenRoomAssignments');
-  const resultsCol = getAdminFestivalCollection(db, scope, 'results');
-  const ledgerCol = getAdminFestivalCollection(db, scope, 'pointsLedger');
 
-  const [regByPart, regByLeader, regByMemberIds, regByMembers] = await Promise.all([
-    regsCol.where('participantId', '==', participantId).get(),
-    regsCol.where('groupLeaderId', '==', participantId).get(),
-    regsCol.where('groupMemberIds', 'array-contains', participantId).get(),
-    regsCol.where('groupMembers', 'array-contains', participantId).get(),
-  ]);
+  const { data: regRows } = await admin.from('registrations').select('*');
+  const matchingRegs = (regRows || []).filter((r) => {
+    if (r.participant_id === participantId || r.group_leader_id === participantId) return true;
+    const gIds = Array.isArray(r.group_member_ids) ? (r.group_member_ids as string[]) : [];
+    const gLegacy = Array.isArray(r.group_members) ? (r.group_members as string[]) : [];
+    return gIds.includes(participantId) || gLegacy.includes(participantId);
+  });
 
-  const regDocsMap = new Map<string, FirebaseFirestore.QueryDocumentSnapshot>();
-  for (const snap of [regByPart, regByLeader, regByMemberIds, regByMembers]) {
-    snap.docs.forEach(doc => regDocsMap.set(doc.id, doc));
-  }
-
-  const updatesList: Array<{ ref: FirebaseFirestore.DocumentReference; data: Record<string, unknown> }> = [];
   const primaryRegIds = new Set<string>();
   const affectedCompIds = new Set<string>();
 
-  for (const regDoc of regDocsMap.values()) {
-    const data = regDoc.data();
-    const isPrimary = data.participantId === participantId || data.groupLeaderId === participantId;
-    if (isPrimary) {
-      primaryRegIds.add(regDoc.id);
-    }
-    if (typeof data.competitionId === 'string' && data.competitionId.trim()) {
-      affectedCompIds.add(data.competitionId.trim());
-    }
-    const expectedRegName = data.type === 'GROUP' ? `${newName} & Team` : newName;
+  for (const reg of matchingRegs) {
+    const isPrimary = reg.participant_id === participantId || reg.group_leader_id === participantId;
+    if (isPrimary) primaryRegIds.add(reg.id);
+    if (reg.competition_id) affectedCompIds.add(reg.competition_id);
+
+    const expectedRegName = reg.type === 'GROUP' ? `${newName} & Team` : newName;
     const { changed: snapshotsChanged, nextSnapshots } = updateGroupMemberSnapshotsName(
-      data.groupMemberSnapshots,
+      reg.group_member_snapshots,
       participantId,
       newName
     );
-    const nameNeedsUpdate = isPrimary && data.participantName !== expectedRegName;
+    const nameNeedsUpdate = isPrimary && reg.participant_name !== expectedRegName;
     if (nameNeedsUpdate || snapshotsChanged) {
-      updatesList.push({
-        ref: regDoc.ref,
-        data: {
-          ...(nameNeedsUpdate ? { participantName: expectedRegName } : {}),
-          ...(snapshotsChanged ? { groupMemberSnapshots: nextSnapshots } : {}),
-        },
-      });
+      await admin
+        .from('registrations')
+        .update({
+          ...(nameNeedsUpdate ? { participant_name: expectedRegName } : {}),
+          ...(snapshotsChanged ? { group_member_snapshots: nextSnapshots as NonNullable<Json> } : {}),
+        })
+        .eq('id', reg.id);
     }
   }
 
-  const regIdChunks = chunkItems(Array.from(regDocsMap.keys()), 30);
-  const grQueries = [
-    grCol.where('participantId', '==', participantId).get(),
-    grCol.where('groupLeaderId', '==', participantId).get(),
-    grCol.where('groupMemberIds', 'array-contains', participantId).get(),
-    grCol.where('groupMembers', 'array-contains', participantId).get(),
-    ...regIdChunks.map(chunk => grCol.where('registrationId', 'in', chunk).get()),
-  ];
-  const grSnaps = await Promise.all(grQueries);
-  const grDocsMap = new Map<string, FirebaseFirestore.QueryDocumentSnapshot>();
-  grSnaps.forEach(snap => snap.docs.forEach(doc => grDocsMap.set(doc.id, doc)));
+  const { data: grRows } = await admin.from('green_room_assignments').select('*');
+  for (const gr of grRows || []) {
+    const gIds = Array.isArray(gr.group_member_ids) ? (gr.group_member_ids as string[]) : [];
+    const gLegacy = Array.isArray(gr.group_members) ? (gr.group_members as string[]) : [];
+    const matches =
+      gr.participant_id === participantId ||
+      gr.group_leader_id === participantId ||
+      gIds.includes(participantId) ||
+      gLegacy.includes(participantId) ||
+      primaryRegIds.has(gr.registration_id);
 
-  for (const grDoc of grDocsMap.values()) {
-    const data = grDoc.data();
-    const regId = String(data.registrationId || '').trim();
+    if (!matches) continue;
+
     const isPrimary =
-      data.participantId === participantId ||
-      data.groupLeaderId === participantId ||
-      (Boolean(regId) && primaryRegIds.has(regId));
-    if (isPrimary && regId) {
-      primaryRegIds.add(regId);
+      gr.participant_id === participantId ||
+      gr.group_leader_id === participantId ||
+      primaryRegIds.has(gr.registration_id);
+    if (isPrimary && gr.registration_id) {
+      primaryRegIds.add(gr.registration_id);
     }
-    if (typeof data.competitionId === 'string' && data.competitionId.trim()) {
-      affectedCompIds.add(data.competitionId.trim());
-    }
-    const expectedGrName = data.type === 'GROUP' ? `${newName} & Team` : newName;
+    if (gr.competition_id) affectedCompIds.add(gr.competition_id);
+
+    const expectedGrName = gr.type === 'GROUP' ? `${newName} & Team` : newName;
     const { changed: snapshotsChanged, nextSnapshots } = updateGroupMemberSnapshotsName(
-      data.groupMemberSnapshots,
+      gr.group_member_snapshots,
       participantId,
       newName
     );
     const nameNeedsUpdate =
       isPrimary &&
-      (data.participantName !== expectedGrName || data.participantNameSnapshot !== expectedGrName);
+      (gr.participant_name !== expectedGrName || gr.participant_name_snapshot !== expectedGrName);
+
     if (nameNeedsUpdate || snapshotsChanged) {
-      updatesList.push({
-        ref: grDoc.ref,
-        data: {
+      await admin
+        .from('green_room_assignments')
+        .update({
           ...(nameNeedsUpdate
-            ? { participantName: expectedGrName, participantNameSnapshot: expectedGrName }
+            ? { participant_name: expectedGrName, participant_name_snapshot: expectedGrName }
             : {}),
-          ...(snapshotsChanged ? { groupMemberSnapshots: nextSnapshots } : {}),
-          updatedAt: now,
-        },
-      });
+          ...(snapshotsChanged ? { group_member_snapshots: nextSnapshots as NonNullable<Json> } : {}),
+          updated_at: now,
+        })
+        .eq('id', gr.id);
     }
   }
 
   if (primaryRegIds.size > 0) {
-    const compChunks = chunkItems(Array.from(affectedCompIds), 30);
-    const resultSnaps = compChunks.length > 0
-      ? await Promise.all(compChunks.map(chunk => resultsCol.where('competitionId', 'in', chunk).get()))
-      : [await resultsCol.get()];
+    const compIds = Array.from(affectedCompIds);
+    const { data: resultRows } =
+      compIds.length > 0
+        ? await admin.from('results').select('*').in('competition_id', compIds)
+        : await admin.from('results').select('*');
 
-    const seenResultIds = new Set<string>();
-    for (const snap of resultSnaps) {
-      for (const resultDoc of snap.docs) {
-        if (seenResultIds.has(resultDoc.id)) continue;
-        seenResultIds.add(resultDoc.id);
-        const data = resultDoc.data();
-        const ranks = Array.isArray(data.ranks) ? data.ranks : [];
-        const expectedCandidateName = data.type === 'GROUP' ? `${newName} & Team` : newName;
-        let ranksChanged = false;
-        const nextRanks = ranks.map((rank: Record<string, unknown>) => {
-          const regId = String(rank?.registrationId || '').trim();
-          if (primaryRegIds.has(regId) && rank.candidateName !== expectedCandidateName) {
-            ranksChanged = true;
-            return { ...rank, candidateName: expectedCandidateName };
-          }
-          return rank;
-        });
-        if (ranksChanged) {
-          updatesList.push({
-            ref: resultDoc.ref,
-            data: { ranks: nextRanks, updatedAt: now },
-          });
+    for (const res of resultRows || []) {
+      const ranks = Array.isArray(res.ranks) ? (res.ranks as Array<Record<string, unknown>>) : [];
+      const expectedCandidateName = res.type === 'GROUP' ? `${newName} & Team` : newName;
+      let ranksChanged = false;
+      const nextRanks = ranks.map((rank) => {
+        const regId = String(rank?.registrationId || '').trim();
+        if (primaryRegIds.has(regId) && rank.candidateName !== expectedCandidateName) {
+          ranksChanged = true;
+          return { ...rank, candidateName: expectedCandidateName };
         }
+        return rank;
+      });
+      if (ranksChanged) {
+        await admin
+          .from('results')
+          .update({ ranks: nextRanks as NonNullable<Json>, updated_at: now })
+          .eq('id', res.id);
       }
     }
 
-    const primaryRegChunks = chunkItems(Array.from(primaryRegIds), 30);
-    const ledgerSnaps = await Promise.all(
-      primaryRegChunks.map(chunk => ledgerCol.where('registrationId', 'in', chunk).get())
-    );
-    const seenLedgerIds = new Set<string>();
-    for (const snap of ledgerSnaps) {
-      for (const ledgerDoc of snap.docs) {
-        if (seenLedgerIds.has(ledgerDoc.id)) continue;
-        seenLedgerIds.add(ledgerDoc.id);
-        const data = ledgerDoc.data();
-        const expectedLedgerName = data.competitionType === 'GROUP' ? `${newName} & Team` : newName;
-        if (data.candidateName !== expectedLedgerName) {
-          updatesList.push({
-            ref: ledgerDoc.ref,
-            data: { candidateName: expectedLedgerName },
-          });
-        }
+    const { data: ledgerRows } = await admin
+      .from('points_ledger')
+      .select('id, competition_type, candidate_name')
+      .in('registration_id', Array.from(primaryRegIds));
+
+    for (const row of ledgerRows || []) {
+      const expectedLedgerName = row.competition_type === 'GROUP' ? `${newName} & Team` : newName;
+      if (row.candidate_name !== expectedLedgerName) {
+        await admin
+          .from('points_ledger')
+          .update({ candidate_name: expectedLedgerName })
+          .eq('id', row.id);
       }
     }
-  }
-
-  for (const opChunk of chunkItems(updatesList, 450)) {
-    const batch = db.batch();
-    for (const op of opChunk) {
-      batch.update(op.ref, sanitizeForFirestore(op.data));
-    }
-    await batch.commit();
   }
 }

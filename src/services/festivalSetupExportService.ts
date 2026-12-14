@@ -1,7 +1,11 @@
 import ExcelJS from 'exceljs';
-import { getAdminDb } from '@/lib/firebase/admin';
-import { getAdminFestivalCollection } from '@/lib/firebase/festivalApiScope';
-import type { FestivalScopeTarget } from '@/lib/firebase/festivalScope';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
+import {
+  rowToCategoryRecord,
+  rowToCompetitionRecord,
+  rowToParticipantRecord,
+  rowToTeamRecord,
+} from '@/lib/supabase/mappers';
 import type { Category, Competition, JudgingCriterion, Participant, Team } from '@/types/fest';
 
 export const SETUP_SHEET_NAMES = {
@@ -301,35 +305,36 @@ export class FestivalSetupExportService {
    * into the exact 4-sheet .xlsx format so it can be edited and imported into another festival.
    * Strips out marks, results, registrations, Bib numbers, and Team Manager secrets.
    */
-  static async exportFestivalSetupWorkbook(
-    scope: FestivalScopeTarget
-  ): Promise<{ workbook: ExcelJS.Workbook; counts: SetupExportCounts }> {
-    const db = getAdminDb();
-    if (!db) {
+  static async exportFestivalSetupWorkbook(): Promise<{
+    workbook: ExcelJS.Workbook;
+    counts: SetupExportCounts;
+  }> {
+    const admin = getSupabaseAdmin();
+    if (!admin) {
       throw new Error('Database Service Unavailable: Cannot export festival setup.');
     }
 
-    const [catSnap, teamSnap, compSnap, partSnap] = await Promise.all([
-      getAdminFestivalCollection(db, scope, 'categories').get(),
-      getAdminFestivalCollection(db, scope, 'teams').get(),
-      getAdminFestivalCollection(db, scope, 'competitions').get(),
-      getAdminFestivalCollection(db, scope, 'participants').get(),
+    const [catRes, teamRes, compRes, partRes] = await Promise.all([
+      admin.from('categories').select('*'),
+      admin.from('teams').select('*'),
+      admin.from('competitions').select('*'),
+      admin.from('participants').select('*'),
     ]);
 
-    const categories = catSnap.docs
-      .map((d) => ({ id: d.id, ...(d.data() as Partial<Category>) }))
+    const categories = (catRes.data || [])
+      .map((row) => rowToCategoryRecord(row) as unknown as Partial<Category> & { id: string })
       .sort((a, b) => String(a.code || a.name || '').localeCompare(String(b.code || b.name || '')));
 
-    const teams = teamSnap.docs
-      .map((d) => ({ id: d.id, ...(d.data() as Partial<Team>) }))
+    const teams = (teamRes.data || [])
+      .map((row) => rowToTeamRecord(row) as unknown as Partial<Team> & { id: string })
       .sort((a, b) => String(a.code || a.name || '').localeCompare(String(b.code || b.name || '')));
 
-    const competitions = compSnap.docs
-      .map((d) => ({ id: d.id, ...(d.data() as Partial<Competition>) }))
+    const competitions = (compRes.data || [])
+      .map((row) => rowToCompetitionRecord(row) as unknown as Partial<Competition> & { id: string })
       .sort((a, b) => String(a.code || a.name || '').localeCompare(String(b.code || b.name || '')));
 
-    const participants = partSnap.docs
-      .map((d) => ({ id: d.id, ...(d.data() as Partial<Participant>) }))
+    const participants = (partRes.data || [])
+      .map((row) => rowToParticipantRecord(row) as unknown as Partial<Participant> & { id: string })
       .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
 
     const catById = new Map(categories.map((c) => [c.id, c]));

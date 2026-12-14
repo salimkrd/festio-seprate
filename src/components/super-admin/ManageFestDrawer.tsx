@@ -2,7 +2,9 @@
 
 import React, { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
-import type { User } from 'firebase/auth';
+import type { User } from '@supabase/supabase-js';
+import { getSupabaseAccessToken } from '@/lib/supabase/clientAuth';
+import { SINGLE_FEST_PORTAL_URLS } from '@/lib/festival/scope';
 import {
   AlertCircle,
   AlertTriangle,
@@ -22,7 +24,6 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import { buildFestivalPortalUrls, resolveFestivalScope } from '@/lib/firebase/festivalScope';
 import { FestSetupDataPanel } from '@/components/super-admin/FestSetupDataPanel';
 import { FestErpConnectorPanel } from '@/components/super-admin/FestErpConnectorPanel';
 import type {
@@ -104,11 +105,10 @@ export function ManageFestDrawer({
   useEffect(() => {
     if (!festival || !currentUser) return;
     let mounted = true;
-    currentUser
-      .getIdToken()
+    getSupabaseAccessToken()
       .then((token) =>
         fetch(`/api/super-admin/festivals/${encodeURIComponent(festival.id)}`, {
-          headers: { Authorization: `Bearer ${token}` },
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
           cache: 'no-store',
         })
       )
@@ -150,8 +150,7 @@ export function ManageFestDrawer({
 
   const portalLinks = useMemo(() => {
     if (!activeFest) return [];
-    const scope = resolveFestivalScope(activeFest);
-    const urls = buildFestivalPortalUrls(scope);
+    const urls = SINGLE_FEST_PORTAL_URLS;
     return [
       { key: 'public', label: 'Public Website', href: urls.publicHome },
       { key: 'admin', label: 'Festival Admin', href: urls.adminDashboard },
@@ -172,7 +171,8 @@ export function ManageFestDrawer({
 
   const reloadDetail = async () => {
     if (!currentUser) return;
-    const token = await currentUser.getIdToken();
+    const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Authentication required.');
     const res = await fetch(`/api/super-admin/festivals/${encodeURIComponent(activeFest.id)}`, {
       headers: { Authorization: `Bearer ${token}` },
       cache: 'no-store',
@@ -198,7 +198,8 @@ export function ManageFestDrawer({
     setFeedback(null);
     setSavingDetails(true);
     try {
-      const token = await currentUser.getIdToken();
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Authentication required.');
       const res = await fetch(`/api/super-admin/festivals/${encodeURIComponent(activeFest.id)}`, {
         method: 'PATCH',
         headers: {
@@ -244,7 +245,8 @@ export function ManageFestDrawer({
     setFeedback(null);
     setAdminActionBusy(true);
     try {
-      const token = await currentUser.getIdToken();
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Authentication required.');
       const res = await fetch(
         `/api/super-admin/festivals/${encodeURIComponent(activeFest.id)}/admin`,
         {
@@ -289,7 +291,8 @@ export function ManageFestDrawer({
     setFeedback(null);
     setAdminActionBusy(true);
     try {
-      const token = await currentUser.getIdToken();
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Authentication required.');
       const res = await fetch(
         `/api/super-admin/festivals/${encodeURIComponent(activeFest.id)}/admin`,
         {
@@ -327,7 +330,8 @@ export function ManageFestDrawer({
     setFeedback(null);
     setAdminActionBusy(true);
     try {
-      const token = await currentUser.getIdToken();
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Authentication required.');
       const res = await fetch(
         `/api/super-admin/festivals/${encodeURIComponent(activeFest.id)}/admin`,
         {
@@ -372,7 +376,8 @@ export function ManageFestDrawer({
     setFeedback(null);
     setStatusBusy(true);
     try {
-      const token = await currentUser.getIdToken();
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Authentication required.');
       const res = await fetch(`/api/super-admin/festivals/${encodeURIComponent(activeFest.id)}`, {
         method: 'PATCH',
         headers: {
@@ -432,7 +437,8 @@ export function ManageFestDrawer({
     setFeedback(null);
     setRestoring(true);
     try {
-      const token = await currentUser.getIdToken();
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Authentication required.');
       const res = await fetch('/api/super-admin/restore', {
         method: 'POST',
         headers: {
@@ -467,7 +473,8 @@ export function ManageFestDrawer({
     setFeedback(null);
     setDeleting(true);
     try {
-      const token = await currentUser.getIdToken();
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Authentication required.');
       const res = await fetch(`/api/super-admin/festivals/${encodeURIComponent(activeFest.id)}`, {
         method: 'DELETE',
         headers: {
@@ -548,7 +555,7 @@ export function ManageFestDrawer({
           {(
             [
               { id: 'overview', label: 'Overview & Links' },
-              { id: 'setup', label: 'Import / Clone' },
+              { id: 'setup', label: 'Import / Export' },
               { id: 'erp', label: 'ERP Sync' },
               { id: 'details', label: 'Details & Config' },
               { id: 'admin', label: 'Admin & Staff' },

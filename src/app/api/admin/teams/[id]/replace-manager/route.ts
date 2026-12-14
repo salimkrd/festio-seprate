@@ -1,9 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { TeamService } from '@/services/teamService';
 import { AuthService } from '@/services/authService';
-import { resolveApiFestivalScope } from '@/lib/firebase/festivalApiScope';
-import { assertNotDemoProtectedTeamMutation } from '@/lib/demoGuard';
 import { handleApiError } from '@/lib/apiErrorHelper';
+import { getTrustedAppUrl } from '@/lib/trustedUrl';
 
 function extractToken(req: NextRequest, body?: unknown): string {
   const authHeader = req.headers.get('authorization');
@@ -18,8 +17,6 @@ function extractToken(req: NextRequest, body?: unknown): string {
   }
   return '';
 }
-
-import { getTrustedAppUrl } from '@/lib/trustedUrl';
 
 export async function POST(
   req: NextRequest,
@@ -44,24 +41,24 @@ export async function POST(
       );
     }
 
-    const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = resolveApiFestivalScope(req, adminUser);
-    assertNotDemoProtectedTeamMutation(scope, id, 'Replacing the Team Manager account');
+    await AuthService.assertAdmin(adminIdToken);
 
     const result = await TeamService.replaceTeamManager(adminIdToken, id, {
       newManagerEmail: body.newManagerEmail,
       newManagerName: body.newManagerName,
       newManagerPhone: body.newManagerPhone,
       appUrl: getTrustedAppUrl(req),
-      scope
     });
 
-    return NextResponse.json({
-      success: true,
-      team: result.team,
-      newManagerUid: result.newManagerUid,
-      invitation: result.invitation
-    }, { status: 200 });
+    return NextResponse.json(
+      {
+        success: true,
+        team: result.team,
+        newManagerUid: result.newManagerUid,
+        invitation: result.invitation,
+      },
+      { status: 200 }
+    );
   } catch (err: unknown) {
     return handleApiError(err);
   }

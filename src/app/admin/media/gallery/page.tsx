@@ -2,10 +2,10 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { onAuthStateChanged } from 'firebase/auth';
 import { AdminLayout } from '@/components/layout/AdminLayout';
 import { useFest } from '@/context/FestContext';
-import { auth } from '@/lib/firebase/client';
+import { getSupabaseBrowserClient } from '@/lib/supabase/client';
+import { getSupabaseAccessToken } from '@/lib/supabase/clientAuth';
 import { GALLERY_ALBUMS, type GalleryImage, type GalleryStatus } from '@/domain/gallery';
 import {
   COMPRESSION_PRESETS,
@@ -55,7 +55,7 @@ export default function GalleryManagerPage() {
   useEffect(() => () => pendingRef.current.forEach(item => URL.revokeObjectURL(item.previewUrl)), []);
 
   const getToken = async () => {
-    const token = await auth?.currentUser?.getIdToken();
+    const token = await getSupabaseAccessToken();
     if (!token) throw new Error('Administrator session not found. Please sign in again.');
     return token;
   };
@@ -72,13 +72,28 @@ export default function GalleryManagerPage() {
   }, [scopedHeaders]);
 
   useEffect(() => {
-    if (!auth) {
+    const supabase = getSupabaseBrowserClient();
+    if (!supabase) {
       setLoading(false);
-      setError('Firebase authentication is not available.');
+      setError('Authentication service is not available.');
       return;
     }
-    const unsubscribe = onAuthStateChanged(auth, user => {
-      if (!user) {
+
+    const syncImages = async () => {
+      const token = await getSupabaseAccessToken();
+      if (!token) {
+        setLoading(false);
+        setError('Please sign in as an administrator to manage gallery photos.');
+        return;
+      }
+      void loadImages()
+        .catch(reason => setError(reason instanceof Error ? reason.message : 'Could not load gallery photos.'))
+        .finally(() => setLoading(false));
+    };
+
+    void syncImages();
+    const { data: authSub } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (!session?.user) {
         setLoading(false);
         setError('Please sign in as an administrator to manage gallery photos.');
         return;
@@ -87,7 +102,9 @@ export default function GalleryManagerPage() {
         .catch(reason => setError(reason instanceof Error ? reason.message : 'Could not load gallery photos.'))
         .finally(() => setLoading(false));
     });
-    return () => unsubscribe();
+    return () => {
+      authSub.subscription.unsubscribe();
+    };
   }, [loadImages]);
 
   const chooseFiles = async (files: FileList | null) => {

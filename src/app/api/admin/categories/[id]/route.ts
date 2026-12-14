@@ -1,11 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getAdminDb, syncWorkloadIdentityToken } from '@/lib/firebase/admin';
-import { getAdminFestivalCollection, getAdminFestivalDoc, resolveApiFestivalScope } from '@/lib/firebase/festivalApiScope';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
+import {
+  rowToCategoryRecord,
+  rowToCompetitionRecord,
+  rowToParticipantRecord,
+  rowToRegistrationRecord,
+} from '@/lib/supabase/mappers';
 import { AuthService } from '@/services/authService';
 import { handleApiError } from '@/lib/apiErrorHelper';
 import { resolveCategoryEligibilityPolicy, isParticipantEligibleForCategory } from '@/domain/eligibility';
-import { rebalanceCategoriesInFirestore } from '@/lib/categoryChestSync';
-import { Category, Competition, Participant } from '@/types/fest';
+import { rebalanceCategoriesInSupabase } from '@/lib/categoryChestSync';
+import { Category, Competition, Participant, Registration } from '@/types/fest';
+import type { Database } from '@/types/supabase';
 
 class CategoryConflictError extends Error {
   conflicts: string[];
@@ -35,7 +41,6 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    await syncWorkloadIdentityToken();
     const adminIdToken = extractToken(req);
     if (!adminIdToken) {
       return NextResponse.json(
@@ -44,38 +49,23 @@ export async function GET(
       );
     }
 
-    const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = resolveApiFestivalScope(req, adminUser);
-
+    await AuthService.assertAdmin(adminIdToken);
     const { id } = await params;
     if (!id || typeof id !== 'string') {
-      return NextResponse.json(
-        { error: 'Validation Error: Invalid category ID.' },
-        { status: 400 }
-      );
+      return NextResponse.json({ error: 'Validation Error: Invalid category ID.' }, { status: 400 });
     }
 
-    const db = getAdminDb();
-    if (!db) {
-      return NextResponse.json(
-        { error: 'Database service unavailable.' },
-        { status: 503 }
-      );
+    const admin = getSupabaseAdmin();
+    if (!admin) {
+      return NextResponse.json({ error: 'Database service unavailable.' }, { status: 503 });
     }
 
-    const catRef = getAdminFestivalDoc(db, scope, 'categories', id);
-    const catDoc = await catRef.get();
-    if (!catDoc.exists) {
-      return NextResponse.json(
-        { error: `Category with ID "${id}" was not found.` },
-        { status: 404 }
-      );
+    const { data: catRow } = await admin.from('categories').select('*').eq('id', id).maybeSingle();
+    if (!catRow) {
+      return NextResponse.json({ error: `Category with ID "${id}" was not found.` }, { status: 404 });
     }
 
-    return NextResponse.json({
-      success: true,
-      category: { id: catDoc.id, ...catDoc.data() }
-    }, { status: 200 });
+    return NextResponse.json({ success: true, category: rowToCategoryRecord(catRow) }, { status: 200 });
   } catch (error) {
     return handleApiError(error);
   }
@@ -86,15 +76,11 @@ export async function PATCH(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    await syncWorkloadIdentityToken();
     let body: Record<string, unknown> = {};
     try {
       body = await req.json();
     } catch {
-      return NextResponse.json(
-        { error: 'Validation Error: Invalid JSON request body.' },
-        { status: 400 }
-      );
+      return NextResponse.json({ error: 'Validation Error: Invalid JSON request body.' }, { status: 400 });
     }
 
     const adminIdToken = extractToken(req, body);
@@ -105,203 +91,211 @@ export async function PATCH(
       );
     }
 
-    const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = resolveApiFestivalScope(req, adminUser);
-
+    await AuthService.assertAdmin(adminIdToken);
     const { id } = await params;
     if (!id || typeof id !== 'string') {
-      return NextResponse.json(
-        { error: 'Validation Error: Invalid category ID.' },
-        { status: 400 }
-      );
+      return NextResponse.json({ error: 'Validation Error: Invalid category ID.' }, { status: 400 });
     }
 
-    const db = getAdminDb();
-    if (!db) {
-      return NextResponse.json(
-        { error: 'Database service unavailable.' },
-        { status: 503 }
-      );
+    const admin = getSupabaseAdmin();
+    if (!admin) {
+      return NextResponse.json({ error: 'Database service unavailable.' }, { status: 503 });
     }
 
-    const catRef = getAdminFestivalDoc(db, scope, 'categories', id);
+    const { data: existingRow } = await admin.from('categories').select('*').eq('id', id).maybeSingle();
+    if (!existingRow) {
+      return NextResponse.json({ error: `Category with ID "${id}" was not found.` }, { status: 404 });
+    }
 
-    const updatedCategory = await db.runTransaction(async (transaction) => {
-      const catDoc = await transaction.get(catRef);
-      if (!catDoc.exists) {
-        throw new Error(`Category with ID "${id}" was not found.`);
+    const existingCategory = rowToCategoryRecord(existingRow) as unknown as Category;
+    const now = new Date().toISOString();
+    const updatePatch: Database['public']['Tables']['categories']['Update'] = { updated_at: now };
+
+    if (body.name !== undefined) {
+      if (typeof body.name !== 'string' || !body.name.trim()) {
+        throw new Error('Validation Error: Category title cannot be empty.');
       }
+      updatePatch.name = body.name.trim();
+    }
 
-      const updateData: Record<string, unknown> = {
-        updatedAt: new Date().toISOString()
-      };
-
-      if (body.name !== undefined) {
-        if (typeof body.name !== 'string' || !body.name.trim()) {
-          throw new Error('Validation Error: Category title cannot be empty.');
-        }
-        updateData.name = body.name.trim();
+    if (body.code !== undefined) {
+      if (typeof body.code !== 'string' || !body.code.trim()) {
+        throw new Error('Validation Error: Category code cannot be empty.');
       }
-
-      if (body.code !== undefined) {
-        if (typeof body.code !== 'string' || !body.code.trim()) {
-          throw new Error('Validation Error: Category code cannot be empty.');
-        }
-        const newCode = body.code.trim().toUpperCase();
-        const existingData = catDoc.data();
-        if (newCode !== existingData?.code) {
-          const conflictSnap = await transaction.get(getAdminFestivalCollection(db, scope, 'categories').where('code', '==', newCode));
-          const conflictingDocs = conflictSnap.docs.filter(d => d.id !== id);
-          if (conflictingDocs.length > 0) {
-            throw new Error(`Validation Error: Category code "${newCode}" is already taken.`);
-          }
-        }
-        updateData.code = newCode;
-      }
-
-      if (body.ageRange !== undefined) updateData.ageRange = String(body.ageRange).trim();
-      if (body.classRange !== undefined) updateData.classRange = String(body.classRange).trim();
-      if (body.eligibility !== undefined) updateData.eligibility = String(body.eligibility).trim();
-      if (body.status !== undefined) {
-        if (body.status !== 'ACTIVE' && body.status !== 'INACTIVE') {
-          throw new Error('Validation Error: Status must be ACTIVE or INACTIVE.');
-        }
-        updateData.status = body.status;
-      }
-      if (typeof body.enrolledCount === 'number') updateData.enrolledCount = body.enrolledCount;
-      if (typeof body.competitionsCount === 'number') updateData.competitionsCount = body.competitionsCount;
-
-      if (body.chestNumberMode === 'AUTO' || body.chestNumberMode === 'MANUAL') {
-        updateData.chestNumberMode = body.chestNumberMode;
-      }
-
-      if (body.chestNumberStart !== undefined && body.participantEligibility !== 'OPEN_TO_ALL') {
-        if (body.chestNumberStart === null || body.chestNumberStart === '') {
-          updateData.chestNumberMode = 'AUTO';
-        } else {
-          const parsedStart = Number(body.chestNumberStart);
-          if (!Number.isInteger(parsedStart) || parsedStart < 1) {
-            throw new Error('Validation Error: Chest number start must be a positive whole number (e.g. 1001, 2001).');
-          }
-          const existingStart = Number(catDoc.data()?.chestNumberStart);
-          if (parsedStart !== existingStart || body.chestNumberMode === 'MANUAL') {
-            const allCatsSnap = await transaction.get(getAdminFestivalCollection(db, scope, 'categories'));
-            const conflict = allCatsSnap.docs.find(d => d.id !== id && Number(d.data().chestNumberStart) === parsedStart);
-            if (conflict) {
-              throw new Error(`Validation Error: Chest number start ${parsedStart} is already used by "${String(conflict.data().name || conflict.id)}".`);
-            }
-            updateData.chestNumberStart = parsedStart;
-            if (body.chestNumberMode !== 'AUTO') {
-              updateData.chestNumberMode = 'MANUAL';
-            }
-          }
+      const newCode = body.code.trim().toUpperCase();
+      if (newCode !== existingRow.code) {
+        const { data: conflict } = await admin
+          .from('categories')
+          .select('id')
+          .eq('code', newCode)
+          .neq('id', id)
+          .limit(1);
+        if ((conflict || []).length > 0) {
+          throw new Error(`Validation Error: Category code "${newCode}" is already taken.`);
         }
       }
+      updatePatch.code = newCode;
+    }
 
-      if (body.participantEligibility !== undefined) {
-        if (body.participantEligibility !== 'CATEGORY_ONLY' && body.participantEligibility !== 'OPEN_TO_ALL') {
-          throw new Error('Validation Error: Participant eligibility must be CATEGORY_ONLY or OPEN_TO_ALL.');
+    if (body.ageRange !== undefined) updatePatch.age_range = String(body.ageRange).trim();
+    if (body.classRange !== undefined) updatePatch.class_range = String(body.classRange).trim();
+    if (body.eligibility !== undefined) updatePatch.eligibility = String(body.eligibility).trim();
+    if (body.status !== undefined) {
+      if (body.status !== 'ACTIVE' && body.status !== 'INACTIVE') {
+        throw new Error('Validation Error: Status must be ACTIVE or INACTIVE.');
+      }
+      updatePatch.status = body.status;
+    }
+
+    if (body.chestNumberMode === 'AUTO' || body.chestNumberMode === 'MANUAL') {
+      updatePatch.chest_number_mode = body.chestNumberMode;
+    }
+
+    if (body.chestNumberStart !== undefined && body.participantEligibility !== 'OPEN_TO_ALL') {
+      if (body.chestNumberStart === null || body.chestNumberStart === '') {
+        updatePatch.chest_number_mode = 'AUTO';
+        updatePatch.chest_number_start = null;
+      } else {
+        const parsedStart = Number(body.chestNumberStart);
+        if (!Number.isInteger(parsedStart) || parsedStart < 1) {
+          throw new Error(
+            'Validation Error: Chest number start must be a positive whole number (e.g. 1001, 2001).'
+          );
         }
-
-        const newPolicy = body.participantEligibility as 'CATEGORY_ONLY' | 'OPEN_TO_ALL';
-        const existingCategory = { id: catDoc.id, ...catDoc.data() } as Category;
-        const currentPolicy = resolveCategoryEligibilityPolicy(existingCategory);
-
-        // If switching from OPEN_TO_ALL to CATEGORY_ONLY, inspect all active registrations
-        if (currentPolicy === 'OPEN_TO_ALL' && newPolicy === 'CATEGORY_ONLY') {
-          const compsSnap = await transaction.get(getAdminFestivalCollection(db, scope, 'competitions').where('categoryId', '==', id));
-          if (!compsSnap.empty) {
-            const comps = compsSnap.docs.map(d => ({ id: d.id, ...d.data() } as Competition));
-            const compMap = new Map(comps.map(c => [c.id, c]));
-            const compIds = comps.map(c => c.id);
-
-            // Fetch all registrations for these competitions inside the transaction
-            const regSnaps = await Promise.all(
-              compIds.map(cId => transaction.get(getAdminFestivalCollection(db, scope, 'registrations').where('competitionId', '==', cId)))
+        const existingStart = Number(existingRow.chest_number_start);
+        if (parsedStart !== existingStart || body.chestNumberMode === 'MANUAL') {
+          const { data: allCats } = await admin.from('categories').select('id, name, chest_number_start');
+          const conflict = (allCats || []).find(
+            (c) => c.id !== id && Number(c.chest_number_start) === parsedStart
+          );
+          if (conflict) {
+            throw new Error(
+              `Validation Error: Chest number start ${parsedStart} is already used by "${conflict.name || conflict.id}".`
             );
-            const activeRegDocs = regSnaps
-              .flatMap(s => s.docs)
-              .filter(d => {
-                const st = String(d.data().status || '');
-                return st !== 'REJECTED' && st !== 'CANCELLED';
-              });
+          }
+          updatePatch.chest_number_start = parsedStart;
+          if (body.chestNumberMode !== 'AUTO') {
+            updatePatch.chest_number_mode = 'MANUAL';
+          }
+        }
+      }
+    }
 
-            if (activeRegDocs.length > 0) {
-              // Collect all participants involved in active registrations
-              const partIds = Array.from(new Set(activeRegDocs.flatMap(d => {
-                const data = d.data();
-                return [
-                  data.participantId,
-                  data.groupLeaderId,
-                  ...(Array.isArray(data.groupMembers) ? data.groupMembers : [])
-                ].filter(Boolean);
-              })));
+    if (body.participantEligibility !== undefined) {
+      if (body.participantEligibility !== 'CATEGORY_ONLY' && body.participantEligibility !== 'OPEN_TO_ALL') {
+        throw new Error('Validation Error: Participant eligibility must be CATEGORY_ONLY or OPEN_TO_ALL.');
+      }
+      const newPolicy = body.participantEligibility as 'CATEGORY_ONLY' | 'OPEN_TO_ALL';
+      const currentPolicy = resolveCategoryEligibilityPolicy(existingCategory);
 
-              const partSnaps = await Promise.all(
-                partIds.map(pId => transaction.get(getAdminFestivalDoc(db, scope, 'participants', pId)))
-              );
-              const partMap = new Map(partSnaps.map(s => [s.id, { id: s.id, ...s.data() } as Participant]));
+      if (currentPolicy === 'OPEN_TO_ALL' && newPolicy === 'CATEGORY_ONLY') {
+        const { data: compRows } = await admin.from('competitions').select('*').eq('category_id', id);
+        if ((compRows || []).length > 0) {
+          const comps = (compRows || []).map((row) => rowToCompetitionRecord(row) as unknown as Competition);
+          const compMap = new Map(comps.map((c) => [c.id, c]));
+          const compIds = comps.map((c) => c.id);
 
-              // Simulate the category with restricted CATEGORY_ONLY policy
-              const simulatedCategory: Category = {
-                ...existingCategory,
-                participantEligibility: 'CATEGORY_ONLY'
-              };
+          const { data: regRows } = await admin
+            .from('registrations')
+            .select('*')
+            .in('competition_id', compIds);
 
-              const conflicts: string[] = [];
-              for (const regDoc of activeRegDocs) {
-                const regData = regDoc.data();
-                const comp = compMap.get(regData.competitionId);
-                if (!comp) continue;
+          const activeRegs = (regRows || [])
+            .map((row) => rowToRegistrationRecord(row) as unknown as Registration)
+            .filter((r) => r.status !== 'REJECTED' && r.status !== 'CANCELLED');
 
-                const regPartIds = regData.type === 'GROUP'
-                  ? Array.from(new Set([regData.groupLeaderId, ...(Array.isArray(regData.groupMembers) ? regData.groupMembers : [])].filter(Boolean)))
-                  : [regData.participantId].filter(Boolean);
+          if (activeRegs.length > 0) {
+            const partIds = Array.from(
+              new Set(
+                activeRegs
+                  .flatMap((r) => [
+                    r.participantId,
+                    r.groupLeaderId,
+                    ...(Array.isArray(r.groupMembers) ? r.groupMembers : []),
+                  ])
+                  .filter((p): p is string => Boolean(p))
+              )
+            );
+            const { data: partRows } = await admin
+              .from('participants')
+              .select('*')
+              .in('id', partIds);
+            const partMap = new Map(
+              (partRows || []).map((row) => [row.id, rowToParticipantRecord(row) as unknown as Participant])
+            );
 
-                for (const pId of regPartIds) {
-                  const part = partMap.get(pId);
-                  if (!part) continue;
-                  const isEligible = isParticipantEligibleForCategory(part, simulatedCategory);
-                  if (!isEligible) {
-                    conflicts.push(
-                      `${comp.code || 'CMP'} (${comp.name}) - ${part.name} [Participant Category: ${part.categoryName || 'Different'}]`
-                    );
-                  }
+            const simulatedCategory: Category = {
+              ...existingCategory,
+              participantEligibility: 'CATEGORY_ONLY',
+            };
+
+            const conflicts: string[] = [];
+            for (const reg of activeRegs) {
+              const comp = compMap.get(reg.competitionId);
+              if (!comp) continue;
+
+              const regPartIds =
+                reg.type === 'GROUP'
+                  ? Array.from(
+                      new Set(
+                        [reg.groupLeaderId, ...(Array.isArray(reg.groupMembers) ? reg.groupMembers : [])].filter(
+                          (p): p is string => Boolean(p)
+                        )
+                      )
+                    )
+                  : [reg.participantId].filter((p): p is string => Boolean(p));
+
+              for (const pId of regPartIds) {
+                const part = partMap.get(pId);
+                if (!part) continue;
+                if (!isParticipantEligibleForCategory(part, simulatedCategory)) {
+                  conflicts.push(
+                    `${comp.code || 'CMP'} (${comp.name}) - ${part.name} [Participant Category: ${part.categoryName || 'Different'}]`
+                  );
                 }
               }
+            }
 
-              if (conflicts.length > 0) {
-                throw new CategoryConflictError(
-                  `Validation Error: Cannot change eligibility policy to Restricted. Incompatible active registrations exist in: ${conflicts.join('; ')}. Please resolve conflicting registrations first.`,
-                  conflicts
-                );
-              }
+            if (conflicts.length > 0) {
+              throw new CategoryConflictError(
+                `Validation Error: Cannot change eligibility policy to Restricted. Incompatible active registrations exist in: ${conflicts.join('; ')}. Please resolve conflicting registrations first.`,
+                conflicts
+              );
             }
           }
         }
-
-        updateData.participantEligibility = newPolicy;
       }
 
-      transaction.update(catRef, updateData);
+      updatePatch.participant_eligibility = newPolicy;
+    }
 
-      return { id, ...catDoc.data(), ...updateData };
-    });
+    const { data: updatedRow, error: updErr } = await admin
+      .from('categories')
+      .update(updatePatch)
+      .eq('id', id)
+      .select('*')
+      .single();
+    if (updErr || !updatedRow) {
+      throw new Error(`Database Error updating category: ${updErr?.message || 'unknown error'}`);
+    }
 
-    const categories = await rebalanceCategoriesInFirestore(db, scope);
-    const syncedCategory = categories.find(c => c.id === id) || updatedCategory;
+    const categories = await rebalanceCategoriesInSupabase(admin);
+    const syncedCategory = categories.find((c) => c.id === id) || rowToCategoryRecord(updatedRow);
 
-    return NextResponse.json({
-      success: true,
-      category: syncedCategory,
-      categories,
-    }, { status: 200 });
+    return NextResponse.json(
+      {
+        success: true,
+        category: syncedCategory,
+        categories,
+      },
+      { status: 200 }
+    );
   } catch (error) {
     if (error instanceof CategoryConflictError) {
-      return NextResponse.json({
-        error: error.message,
-        conflicts: error.conflicts
-      }, { status: 400 });
+      return NextResponse.json(
+        { error: error.message, conflicts: error.conflicts },
+        { status: 400 }
+      );
     }
     return handleApiError(error);
   }
@@ -319,9 +313,7 @@ export async function DELETE(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    await syncWorkloadIdentityToken();
     const adminIdToken = extractToken(req);
-
     if (!adminIdToken) {
       return NextResponse.json(
         { error: 'Unauthorized: Missing administrator authentication token.' },
@@ -329,70 +321,57 @@ export async function DELETE(
       );
     }
 
-    const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = resolveApiFestivalScope(req, adminUser);
-
+    await AuthService.assertAdmin(adminIdToken);
     const { id } = await params;
     if (!id || typeof id !== 'string') {
-      return NextResponse.json(
-        { error: 'Validation Error: Invalid category ID.' },
-        { status: 400 }
-      );
+      return NextResponse.json({ error: 'Validation Error: Invalid category ID.' }, { status: 400 });
     }
 
-    const db = getAdminDb();
-    if (!db) {
-      return NextResponse.json(
-        { error: 'Database service unavailable.' },
-        { status: 503 }
-      );
+    const admin = getSupabaseAdmin();
+    if (!admin) {
+      return NextResponse.json({ error: 'Database service unavailable.' }, { status: 503 });
     }
 
-    const catRef = getAdminFestivalDoc(db, scope, 'categories', id);
-    const catDoc = await catRef.get();
-    if (!catDoc.exists) {
-      return NextResponse.json(
-        { error: `Category with ID "${id}" was not found.` },
-        { status: 404 }
-      );
+    const { data: catRow } = await admin.from('categories').select('id').eq('id', id).maybeSingle();
+    if (!catRow) {
+      return NextResponse.json({ error: `Category with ID "${id}" was not found.` }, { status: 404 });
     }
 
-    // Dependency check 1: Check if any competitions are assigned to this category
-    const linkedCompsSnap = await getAdminFestivalCollection(db, scope, 'competitions').where('categoryId', '==', id).get();
-    if (!linkedCompsSnap.empty) {
+    const { data: linkedComps } = await admin
+      .from('competitions')
+      .select('id, code, name')
+      .eq('category_id', id);
+
+    if ((linkedComps || []).length > 0) {
       return NextResponse.json(
         {
-          error: `Cannot delete category: ${linkedCompsSnap.size} active competition(s) are assigned to this division tier. Please reassign or delete the competitions first.`,
-          dependentCompetitionsCount: linkedCompsSnap.size,
-          dependentCompetitions: linkedCompsSnap.docs.map(d => ({
-            id: d.id,
-            code: d.data().code,
-            name: d.data().name
-          }))
+          error: `Cannot delete category: ${(linkedComps || []).length} active competition(s) are assigned to this division tier. Please reassign or delete the competitions first.`,
+          dependentCompetitionsCount: (linkedComps || []).length,
+          dependentCompetitions: linkedComps,
         },
         { status: 400 }
       );
     }
 
-    // Dependency check 2: Check if any participants are enrolled in this category
-    const linkedPartsSnap = await getAdminFestivalCollection(db, scope, 'participants').where('categoryId', '==', id).get();
-    if (!linkedPartsSnap.empty) {
+    const { count: partCount } = await admin
+      .from('participants')
+      .select('*', { count: 'exact', head: true })
+      .eq('category_id', id);
+
+    if ((partCount || 0) > 0) {
       return NextResponse.json(
         {
-          error: `Cannot delete category: ${linkedPartsSnap.size} participant(s) are enrolled in this division tier. Please reassign or remove the participants first.`,
-          dependentParticipantsCount: linkedPartsSnap.size
+          error: `Cannot delete category: ${partCount} participant(s) are enrolled in this division tier. Please reassign or remove the participants first.`,
+          dependentParticipantsCount: partCount,
         },
         { status: 400 }
       );
     }
 
-    // Only delete after dependency checks pass
-    await catRef.delete();
+    const { error: delErr } = await admin.from('categories').delete().eq('id', id);
+    if (delErr) throw new Error(delErr.message);
 
-    return NextResponse.json({
-      success: true,
-      deletedCategoryId: id
-    });
+    return NextResponse.json({ success: true, deletedCategoryId: id });
   } catch (error) {
     return handleApiError(error);
   }

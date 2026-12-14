@@ -9,7 +9,7 @@ import { PUBLIC_I18N, isPublicPageVisible } from '@/domain/publicI18n';
 import { SmartParticipantLoginLink } from '@/components/auth/SmartLoginLink';
 
 export const PublicFooter: React.FC = () => {
-  const { theme, localizedTheme, activeLocale, portalUrls, festivalScope } = useFest();
+  const { theme, localizedTheme, activeLocale, portalUrls } = useFest();
   const t = PUBLIC_I18N[activeLocale];
   const festivalName = localizedTheme.festivalName?.trim() || 'Festival';
   const festivalDates = formatPublicFestivalDates(localizedTheme.festivalStartDate, localizedTheme.festivalEndDate);
@@ -26,7 +26,7 @@ export const PublicFooter: React.FC = () => {
   const showGallery = isPublicPageVisible(theme, 'gallery');
   const showParticipantLogin = isPublicPageVisible(theme, 'participantLogin');
   const footerCustomLinks = theme.footerCustomLinks || [];
-  const activeSocialLinks = resolveActiveSocialLinks(theme.socialLinks, festivalScope.isLegacyRoot);
+  const activeSocialLinks = resolveActiveSocialLinks(theme.socialLinks, true);
 
   return (
     <footer

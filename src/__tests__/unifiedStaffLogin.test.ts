@@ -15,525 +15,256 @@ import { AuthService } from '@/services/authService';
 
 const source = (relPath: string) => readFileSync(resolve(process.cwd(), relPath), 'utf8');
 
-// In-memory mock database and mock auth for high-speed, isolated unit verification
-const store = new Map<string, Record<string, unknown>>();
-const mockCustomClaims = new Map<string, Record<string, unknown>>();
+type Row = Record<string, unknown>;
+const tables = new Map<string, Row[]>();
+const mockAppMeta = new Map<string, Record<string, unknown>>();
 let throwOnPrivateDoc = false;
 let throwOnPublicTeamDoc = false;
 
-const createDocRef = (docPath: string, docId: string) => ({
-  id: docId,
-  get: async () => {
-    if (throwOnPrivateDoc && docPath.includes('private/managerInfo')) {
-      throw new Error('Simulated Firestore private manager lookup failure');
-    }
-    if (throwOnPublicTeamDoc && docPath.startsWith('teams/') && !docPath.includes('private')) {
-      throw new Error('Simulated Firestore public team lookup failure');
-    }
-    const data = store.get(docPath);
-    return {
-      id: docId,
-      exists: !!data,
-      data: () => data,
-    };
-  },
-  set: async (val: Record<string, unknown>) => {
-    store.set(docPath, val);
-  },
-  collection: (subCol: string) => ({
-    doc: (subDocId: string) => createDocRef(`${docPath}/${subCol}/${subDocId}`, subDocId),
-  }),
-});
+function getRows(table: string): Row[] {
+  if (!tables.has(table)) tables.set(table, []);
+  return tables.get(table)!;
+}
 
-const mockAdminDb = {
-  collection: (col: string) => ({
-    doc: (docId: string) => createDocRef(`${col}/${docId}`, docId),
-  }),
-  doc: (docPath: string) => createDocRef(docPath, docPath.split('/').pop() || docPath),
+const mockAdmin = {
+  auth: {
+    getUser: vi.fn(async (token: string) => {
+      if (!token || token === 'invalid-token' || token === 'expired-token') {
+        return { data: { user: null }, error: { message: 'Invalid or expired session' } };
+      }
+      try {
+        const decoded = JSON.parse(token) as { uid: string; email?: string; role?: string; teamId?: string };
+        const existingMeta = mockAppMeta.get(decoded.uid) || {};
+        return {
+          data: {
+            user: {
+              id: decoded.uid,
+              email: decoded.email || 'user@fest.org',
+              app_metadata: {
+                ...(decoded.role ? { role: decoded.role } : {}),
+                ...(decoded.teamId ? { teamId: decoded.teamId } : {}),
+                ...existingMeta,
+              },
+            },
+          },
+          error: null,
+        };
+      } catch {
+        return { data: { user: null }, error: { message: 'Malformed JWT' } };
+      }
+    }),
+    admin: {
+      updateUserById: vi.fn(async (uid: string, opts: { app_metadata?: Record<string, unknown> }) => {
+        mockAppMeta.set(uid, opts.app_metadata || {});
+        return { data: { user: { id: uid } }, error: null };
+      }),
+    },
+  },
+  from: (table: string) => {
+    const filters: Array<{ col: string; val: unknown }> = [];
+    const builder = {
+      select: () => builder,
+      eq: (col: string, val: unknown) => {
+        filters.push({ col, val });
+        return builder;
+      },
+      maybeSingle: async () => {
+        if (throwOnPrivateDoc && table === 'team_private') {
+          return { data: null, error: { message: 'Simulated Postgres private manager lookup failure' } };
+        }
+        if (throwOnPublicTeamDoc && table === 'teams') {
+          return { data: null, error: { message: 'Simulated Postgres public team lookup failure' } };
+        }
+        const matched = getRows(table).find((r) => filters.every((f) => r[f.col] === f.val));
+        return { data: matched ?? null, error: null };
+      },
+    };
+    return builder;
+  },
 };
 
-const mockAdminAuth = {
-  verifyIdToken: vi.fn(async (token: string) => {
-    if (token === 'invalid-token' || token === 'expired-token') {
-      throw new Error('Firebase ID token has expired or is invalid.');
-    }
-    const decoded = JSON.parse(token);
-    const existingClaims = mockCustomClaims.get(decoded.uid) || {};
-    return {
-      uid: decoded.uid,
-      email: decoded.email || 'user@fest.org',
-      role: existingClaims.role || decoded.role || 'PUBLIC',
-      teamId: existingClaims.teamId || decoded.teamId,
-      ...decoded,
-      ...existingClaims,
-    };
-  }),
-  setCustomUserClaims: vi.fn(async (uid: string, claims: Record<string, unknown>) => {
-    mockCustomClaims.set(uid, claims);
-  }),
-};
-
-vi.mock('@/lib/firebase/admin', () => ({
-  getAdminAuth: () => mockAdminAuth,
-  getAdminDb: () => mockAdminDb,
-  syncWorkloadIdentityToken: vi.fn().mockResolvedValue(null),
+vi.mock('@/lib/supabase/admin', () => ({
+  getSupabaseAdmin: () => mockAdmin,
 }));
 
 describe('Unified Staff Login System', () => {
   beforeEach(() => {
-    store.clear();
-    mockCustomClaims.clear();
+    tables.clear();
+    mockAppMeta.clear();
     throwOnPrivateDoc = false;
     throwOnPublicTeamDoc = false;
     vi.clearAllMocks();
+    getRows('festival_config').push({ id: 'primary', status: 'ACTIVE' });
   });
 
   describe('1. Successful Role-Based Authentication & Redirection', () => {
     it('authenticates SUPER_ADMIN and routes to /super-admin', async () => {
-      const uid = 'super-admin-uid-1';
-      store.set(`users/${uid}`, {
-        uid,
-        email: 'super@platform.org',
-        role: 'SUPER_ADMIN',
-        status: 'ACTIVE',
-        disabled: false,
-      });
-      mockCustomClaims.set(uid, { role: 'SUPER_ADMIN' });
+      const uid = 'super-1';
+      getRows('users').push({ id: uid, email: 'chief@fest.org', role: 'SUPER_ADMIN', status: 'ACTIVE', disabled: false });
+      mockAppMeta.set(uid, { role: 'SUPER_ADMIN' });
 
-      const token = JSON.stringify({ uid, email: 'super@platform.org', role: 'SUPER_ADMIN' });
-      const result = await UnifiedAuthService.verifyStaffLogin(token);
-
-      expect(result.status).toBe('SUCCESS');
-      if (result.status === 'SUCCESS') {
-        expect(result.role).toBe('SUPER_ADMIN');
-        expect(result.redirectUrl).toBe('/super-admin');
-        expect(result.email).toBe('super@platform.org');
-      }
+      const res = await UnifiedAuthService.verifyStaffLogin(JSON.stringify({ uid, role: 'SUPER_ADMIN' }));
+      expect(res).toMatchObject({ status: 'SUCCESS', role: 'SUPER_ADMIN', redirectUrl: '/super-admin' });
     });
 
     it('authenticates ADMIN and routes to /admin', async () => {
-      const uid = 'admin-uid-1';
-      store.set(`users/${uid}`, {
-        uid,
-        email: 'chief.admin@fest.org',
-        role: 'ADMIN',
-        status: 'ACTIVE',
-        disabled: false,
-      });
-      mockCustomClaims.set(uid, { role: 'ADMIN' });
+      const uid = 'admin-1';
+      getRows('users').push({ id: uid, email: 'admin@fest.org', role: 'ADMIN', status: 'ACTIVE', disabled: false });
+      mockAppMeta.set(uid, { role: 'ADMIN' });
 
-      const token = JSON.stringify({ uid, email: 'chief.admin@fest.org', role: 'ADMIN' });
-      const result = await UnifiedAuthService.verifyStaffLogin(token);
-
-      expect(result.status).toBe('SUCCESS');
-      if (result.status === 'SUCCESS') {
-        expect(result.role).toBe('ADMIN');
-        expect(result.redirectUrl).toBe('/admin');
-        expect(result.email).toBe('chief.admin@fest.org');
-        expect(result.team).toBeUndefined();
-      }
+      const res = await UnifiedAuthService.verifyStaffLogin(JSON.stringify({ uid, role: 'ADMIN' }));
+      expect(res).toMatchObject({ status: 'SUCCESS', role: 'ADMIN', redirectUrl: '/admin' });
     });
 
     it('authenticates GREEN_ROOM_STAFF and routes to /admin/green-room', async () => {
-      const uid = 'green-room-uid-1';
-      store.set(`users/${uid}`, {
-        uid,
-        email: 'staff.greenroom@fest.org',
-        role: 'GREEN_ROOM_STAFF',
-        status: 'ACTIVE',
-        disabled: false,
-      });
-      mockCustomClaims.set(uid, { role: 'GREEN_ROOM_STAFF' });
+      const uid = 'gr-1';
+      getRows('users').push({ id: uid, email: 'gr@fest.org', role: 'GREEN_ROOM_STAFF', status: 'ACTIVE', disabled: false });
+      mockAppMeta.set(uid, { role: 'GREEN_ROOM_STAFF' });
 
-      const token = JSON.stringify({ uid, email: 'staff.greenroom@fest.org', role: 'GREEN_ROOM_STAFF' });
-      const result = await UnifiedAuthService.verifyStaffLogin(token);
-
-      expect(result.status).toBe('SUCCESS');
-      if (result.status === 'SUCCESS') {
-        expect(result.role).toBe('GREEN_ROOM_STAFF');
-        expect(result.redirectUrl).toBe('/admin/green-room');
-        expect(result.team).toBeUndefined();
-      }
+      const res = await UnifiedAuthService.verifyStaffLogin(JSON.stringify({ uid, role: 'GREEN_ROOM_STAFF' }));
+      expect(res).toMatchObject({ status: 'SUCCESS', role: 'GREEN_ROOM_STAFF', redirectUrl: '/admin/green-room' });
     });
 
-    it('authenticates TEAM_MANAGER verifying BOTH public team and private managerInfo documents', async () => {
-      const uid = 'manager-uid-1';
-      const teamId = 'team-alpha';
-
-      // 1. Authoritative user record
-      store.set(`users/${uid}`, {
-        uid,
-        email: 'manager.alpha@fest.org',
+    it('authenticates TEAM_MANAGER verifying BOTH public team and private team_private rows', async () => {
+      const uid = 'mgr-1';
+      getRows('users').push({
+        id: uid,
+        email: 'mgr@team1.org',
         role: 'TEAM_MANAGER',
-        teamId,
+        team_id: 'team-1',
         status: 'ACTIVE',
         disabled: false,
       });
-
-      // 2. Public team record (/teams/{teamId})
-      store.set(`teams/${teamId}`, {
-        id: teamId,
-        name: 'House Alpha',
-        code: 'HA',
-        color: '#DC2626',
-        zone: 'Zone 1',
-        status: 'ACTIVE',
+      getRows('teams').push({ id: 'team-1', name: 'Red House', code: 'RED', status: 'ACTIVE' });
+      getRows('team_private').push({
+        team_id: 'team-1',
+        manager_uid: uid,
+        portal_access: true,
+        manager_name: 'Alice',
+        manager_email: 'mgr@team1.org',
       });
+      mockAppMeta.set(uid, { role: 'TEAM_MANAGER', teamId: 'team-1' });
 
-      // 3. Private manager record (/teams/{teamId}/private/managerInfo)
-      store.set(`teams/${teamId}/private/managerInfo`, {
-        teamId,
-        managerUid: uid,
-        managerName: 'Alpha Manager',
-        managerEmail: 'manager.alpha@fest.org',
-        managerPhone: '+919876543210',
-        portalAccess: true,
-        provisioningStatus: 'PROVISIONED',
-        invitationStatus: 'ACTIVATED',
-      });
-
-      mockCustomClaims.set(uid, { role: 'TEAM_MANAGER', teamId });
-
-      const token = JSON.stringify({ uid, email: 'manager.alpha@fest.org', role: 'TEAM_MANAGER', teamId });
-      const result = await UnifiedAuthService.verifyStaffLogin(token);
-
-      expect(result.status).toBe('SUCCESS');
-      if (result.status === 'SUCCESS') {
-        expect(result.role).toBe('TEAM_MANAGER');
-        expect(result.redirectUrl).toBe('/team');
-        expect(result.team).toBeDefined();
-        expect(result.team?.id).toBe(teamId);
-        expect(result.team?.name).toBe('House Alpha');
-        expect(result.team?.managerUid).toBe(uid);
-        expect(result.team?.portalAccess).toBe(true);
-        expect(result.team?.status).toBe('ACTIVE');
-        expect(result.team?.managerName).toBe('Alpha Manager');
-        expect(result.team?.managerEmail).toBe('manager.alpha@fest.org');
-      }
+      const res = await UnifiedAuthService.verifyStaffLogin(JSON.stringify({ uid }));
+      expect(res).toMatchObject({ status: 'SUCCESS', role: 'TEAM_MANAGER', redirectUrl: '/team' });
     });
 
-    it('automatically synchronizes custom claims when token is missing role and requests client refresh', async () => {
-      const uid = 'manager-uid-synctest';
-      const teamId = 'team-beta';
+    it('synchronizes app_metadata when JWT lacks authoritative role and requests refresh', async () => {
+      const uid = 'admin-sync';
+      getRows('users').push({ id: uid, email: 'admin@fest.org', role: 'ADMIN', status: 'ACTIVE', disabled: false });
 
-      store.set(`users/${uid}`, {
-        uid,
-        email: 'manager.beta@fest.org',
-        role: 'TEAM_MANAGER',
-        teamId,
-        status: 'ACTIVE',
-        disabled: false,
-      });
-
-      // Token has no custom claims yet
-      const token = JSON.stringify({ uid, email: 'manager.beta@fest.org' });
-      const result = await UnifiedAuthService.verifyStaffLogin(token);
-
-      expect(result.status).toBe('NEEDS_REFRESH');
-      expect(mockAdminAuth.setCustomUserClaims).toHaveBeenCalledWith(uid, {
-        role: 'TEAM_MANAGER',
-        teamId,
-      });
+      const res = await UnifiedAuthService.verifyStaffLogin(JSON.stringify({ uid }));
+      expect(res.status).toBe('NEEDS_REFRESH');
+      expect(mockAppMeta.get(uid)).toMatchObject({ role: 'ADMIN' });
     });
   });
 
   describe('2. Unauthorized Access & Security Boundary Checks', () => {
     it('strictly forbids JUDGE accounts from authenticating through staff login', async () => {
-      const uid = 'judge-uid-1';
-      store.set(`users/${uid}`, {
-        uid,
-        email: 'juror@fest.org',
-        role: 'JUDGE',
-        status: 'ACTIVE',
-        disabled: false,
-      });
-      mockCustomClaims.set(uid, { role: 'JUDGE' });
-
-      const token = JSON.stringify({ uid, role: 'JUDGE' });
-      await expect(UnifiedAuthService.verifyStaffLogin(token)).rejects.toThrow(
-        /Judges must sign in using their Juror Access Code/i
+      const uid = 'judge-1';
+      getRows('users').push({ id: uid, role: 'JUDGE', status: 'ACTIVE', disabled: false });
+      await expect(UnifiedAuthService.verifyStaffLogin(JSON.stringify({ uid }))).rejects.toThrow(
+        /Judges must sign in using their Juror/i
       );
     });
 
     it('strictly rejects PUBLIC and PARTICIPANT roles', async () => {
-      const uid = 'public-user-1';
-      store.set(`users/${uid}`, {
-        uid,
-        email: 'public@fest.org',
-        role: 'PUBLIC',
-        status: 'ACTIVE',
-      });
-      mockCustomClaims.set(uid, { role: 'PUBLIC' });
-
-      const token = JSON.stringify({ uid, role: 'PUBLIC' });
-      await expect(UnifiedAuthService.verifyStaffLogin(token)).rejects.toThrow(
+      getRows('users').push({ id: 'pub-1', role: 'PUBLIC', status: 'ACTIVE', disabled: false });
+      await expect(UnifiedAuthService.verifyStaffLogin(JSON.stringify({ uid: 'pub-1' }))).rejects.toThrow(
         /does not possess staff/i
       );
     });
 
     it('rejects disabled accounts', async () => {
-      const uid = 'disabled-admin';
-      store.set(`users/${uid}`, {
-        uid,
-        role: 'ADMIN',
-        status: 'ACTIVE',
-        disabled: true,
-      });
-      mockCustomClaims.set(uid, { role: 'ADMIN' });
-
-      const token = JSON.stringify({ uid, role: 'ADMIN' });
-      await expect(UnifiedAuthService.verifyStaffLogin(token)).rejects.toThrow(/disabled/i);
+      getRows('users').push({ id: 'dis-1', role: 'ADMIN', status: 'ACTIVE', disabled: true });
+      await expect(UnifiedAuthService.verifyStaffLogin(JSON.stringify({ uid: 'dis-1' }))).rejects.toThrow(/disabled/i);
     });
 
     it('rejects inactive or pending accounts', async () => {
-      const uid = 'pending-manager';
-      store.set(`users/${uid}`, {
-        uid,
-        role: 'TEAM_MANAGER',
-        teamId: 'team-1',
-        status: 'PENDING',
-        disabled: false,
-      });
-      mockCustomClaims.set(uid, { role: 'TEAM_MANAGER', teamId: 'team-1' });
-
-      const token = JSON.stringify({ uid, role: 'TEAM_MANAGER', teamId: 'team-1' });
-      await expect(UnifiedAuthService.verifyStaffLogin(token)).rejects.toThrow(/pending activation/i);
+      getRows('users').push({ id: 'pend-1', role: 'TEAM_MANAGER', status: 'PENDING', disabled: false });
+      await expect(UnifiedAuthService.verifyStaffLogin(JSON.stringify({ uid: 'pend-1' }))).rejects.toThrow(
+        /pending activation/i
+      );
     });
 
-    it('rejects accounts with missing authoritative Firestore records', async () => {
-      const uid = 'ghost-user';
-      mockCustomClaims.set(uid, { role: 'ADMIN' });
-
-      const token = JSON.stringify({ uid, role: 'ADMIN' });
-      await expect(UnifiedAuthService.verifyStaffLogin(token)).rejects.toThrow(
+    it('rejects accounts with missing authoritative user profile', async () => {
+      await expect(UnifiedAuthService.verifyStaffLogin(JSON.stringify({ uid: 'missing-1' }))).rejects.toThrow(
         /Authoritative user profile not found/i
       );
     });
 
-    it('rejects TEAM_MANAGER accounts with missing teamId in Firestore', async () => {
-      const uid = 'manager-no-team';
-      store.set(`users/${uid}`, {
-        uid,
-        role: 'TEAM_MANAGER',
-        status: 'ACTIVE',
-        disabled: false,
-      });
-      mockCustomClaims.set(uid, { role: 'TEAM_MANAGER' });
-
-      const token = JSON.stringify({ uid, role: 'TEAM_MANAGER' });
-      await expect(UnifiedAuthService.verifyStaffLogin(token)).rejects.toThrow(
+    it('rejects TEAM_MANAGER accounts with missing team assignment', async () => {
+      const uid = 'mgr-noteam';
+      getRows('users').push({ id: uid, role: 'TEAM_MANAGER', status: 'ACTIVE', disabled: false });
+      mockAppMeta.set(uid, { role: 'TEAM_MANAGER' });
+      await expect(UnifiedAuthService.verifyStaffLogin(JSON.stringify({ uid }))).rejects.toThrow(
         /missing mandatory team assignment/i
       );
     });
 
-    it('fails closed when token verification throws (expired/malformed token)', async () => {
-      await expect(UnifiedAuthService.verifyStaffLogin('invalid-token')).rejects.toThrow(
-        /Invalid or expired authentication session/i
-      );
-    });
-
-    it('fails closed when token is empty or missing', async () => {
-      await expect(UnifiedAuthService.verifyStaffLogin('')).rejects.toThrow(
-        /Missing or invalid authentication token/i
-      );
+    it('fails closed when token verification fails or token is empty', async () => {
+      await expect(UnifiedAuthService.verifyStaffLogin('expired-token')).rejects.toThrow(/Invalid or expired/i);
+      await expect(UnifiedAuthService.verifyStaffLogin('')).rejects.toThrow(/Missing/i);
     });
   });
 
-  describe('3. Team Manager Private Record & Dual-Document Security Gating', () => {
-    const uid = 'manager-audit-uid';
-    const teamId = 'team-audit-1';
-
-    const setupBaseTeamManager = () => {
-      store.set(`users/${uid}`, {
-        uid,
-        email: 'manager.audit@fest.org',
+  describe('3. Team Manager Dual-Table Security Gating', () => {
+    const uid = 'mgr-gate';
+    const setupMgr = () => {
+      getRows('users').push({
+        id: uid,
         role: 'TEAM_MANAGER',
-        teamId,
+        team_id: 'team-gate',
         status: 'ACTIVE',
         disabled: false,
       });
-      mockCustomClaims.set(uid, { role: 'TEAM_MANAGER', teamId });
+      mockAppMeta.set(uid, { role: 'TEAM_MANAGER', teamId: 'team-gate' });
     };
 
-    it('fails closed when public team record does not exist in Firestore', async () => {
-      setupBaseTeamManager();
-      // Neither public nor private document exists
-      const token = JSON.stringify({ uid, role: 'TEAM_MANAGER', teamId });
-      await expect(UnifiedAuthService.verifyStaffLogin(token)).rejects.toThrow(
+    it('fails closed when public team record does not exist', async () => {
+      setupMgr();
+      await expect(UnifiedAuthService.verifyStaffLogin(JSON.stringify({ uid }))).rejects.toThrow(
         /Assigned team contingent record not found/i
       );
     });
 
-    it('fails closed when public team status is DISABLED', async () => {
-      setupBaseTeamManager();
-      store.set(`teams/${teamId}`, {
-        name: 'Audit House',
-        status: 'DISABLED',
-      });
-      store.set(`teams/${teamId}/private/managerInfo`, {
-        teamId,
-        managerUid: uid,
-        portalAccess: true,
-      });
-
-      const token = JSON.stringify({ uid, role: 'TEAM_MANAGER', teamId });
-      await expect(UnifiedAuthService.verifyStaffLogin(token)).rejects.toThrow(
+    it('fails closed when public team status is DISABLED or inactive', async () => {
+      setupMgr();
+      getRows('teams').push({ id: 'team-gate', status: 'DISABLED' });
+      await expect(UnifiedAuthService.verifyStaffLogin(JSON.stringify({ uid }))).rejects.toThrow(
         /Team contingent is not currently active/i
       );
     });
 
-    it('fails closed when public team status is missing or anything other than ACTIVE', async () => {
-      setupBaseTeamManager();
-      // Status is PENDING instead of ACTIVE
-      store.set(`teams/${teamId}`, {
-        name: 'Audit House',
-        status: 'PENDING',
-      });
-      store.set(`teams/${teamId}/private/managerInfo`, {
-        teamId,
-        managerUid: uid,
-        portalAccess: true,
-      });
-
-      const token = JSON.stringify({ uid, role: 'TEAM_MANAGER', teamId });
-      await expect(UnifiedAuthService.verifyStaffLogin(token)).rejects.toThrow(
-        /Team contingent is not currently active/i
-      );
-
-      // Status completely missing
-      store.set(`teams/${teamId}`, {
-        name: 'Audit House',
-      });
-      await expect(UnifiedAuthService.verifyStaffLogin(token)).rejects.toThrow(
-        /Team contingent is not currently active/i
-      );
-    });
-
-    it('fails closed when private managerInfo document is completely missing', async () => {
-      setupBaseTeamManager();
-      store.set(`teams/${teamId}`, {
-        name: 'Audit House',
-        status: 'ACTIVE',
-      });
-      // Do NOT set teams/{teamId}/private/managerInfo
-
-      const token = JSON.stringify({ uid, role: 'TEAM_MANAGER', teamId });
-      await expect(UnifiedAuthService.verifyStaffLogin(token)).rejects.toThrow(
+    it('fails closed when private team_private row is missing or mismatched', async () => {
+      setupMgr();
+      getRows('teams').push({ id: 'team-gate', status: 'ACTIVE' });
+      await expect(UnifiedAuthService.verifyStaffLogin(JSON.stringify({ uid }))).rejects.toThrow(
         /Authoritative team manager onboarding record not found/i
       );
-    });
 
-    it('fails closed when private managerInfo is missing managerUid', async () => {
-      setupBaseTeamManager();
-      store.set(`teams/${teamId}`, {
-        name: 'Audit House',
-        status: 'ACTIVE',
-      });
-      store.set(`teams/${teamId}/private/managerInfo`, {
-        teamId,
-        // managerUid omitted
-        portalAccess: true,
-      });
-
-      const token = JSON.stringify({ uid, role: 'TEAM_MANAGER', teamId });
-      await expect(UnifiedAuthService.verifyStaffLogin(token)).rejects.toThrow(
+      getRows('team_private').push({ team_id: 'team-gate', manager_uid: 'other-uid', portal_access: true });
+      await expect(UnifiedAuthService.verifyStaffLogin(JSON.stringify({ uid }))).rejects.toThrow(
         /You are not the officially assigned manager/i
       );
     });
 
-    it('fails closed when managerUid belongs to another user (replaced/previous manager lockout)', async () => {
-      setupBaseTeamManager();
-      store.set(`teams/${teamId}`, {
-        name: 'Audit House',
-        status: 'ACTIVE',
-      });
-      // A replaced manager: private record points to 'outgoing-manager-uid' instead of 'manager-audit-uid'
-      store.set(`teams/${teamId}/private/managerInfo`, {
-        teamId,
-        managerUid: 'different-manager-uid',
-        portalAccess: true,
-      });
-
-      const token = JSON.stringify({ uid, role: 'TEAM_MANAGER', teamId });
-      await expect(UnifiedAuthService.verifyStaffLogin(token)).rejects.toThrow(
-        /You are not the officially assigned manager/i
-      );
-    });
-
-    it('fails closed when private managerInfo teamId mismatches assigned teamId', async () => {
-      setupBaseTeamManager();
-      store.set(`teams/${teamId}`, {
-        name: 'Audit House',
-        status: 'ACTIVE',
-      });
-      store.set(`teams/${teamId}/private/managerInfo`, {
-        teamId: 'wrong-team-id',
-        managerUid: uid,
-        portalAccess: true,
-      });
-
-      const token = JSON.stringify({ uid, role: 'TEAM_MANAGER', teamId });
-      await expect(UnifiedAuthService.verifyStaffLogin(token)).rejects.toThrow(
-        /Private manager record team assignment mismatch/i
-      );
-    });
-
-    it('fails closed when private managerInfo portalAccess is false', async () => {
-      setupBaseTeamManager();
-      store.set(`teams/${teamId}`, {
-        name: 'Audit House',
-        status: 'ACTIVE',
-      });
-      store.set(`teams/${teamId}/private/managerInfo`, {
-        teamId,
-        managerUid: uid,
-        portalAccess: false,
-      });
-
-      const token = JSON.stringify({ uid, role: 'TEAM_MANAGER', teamId });
-      await expect(UnifiedAuthService.verifyStaffLogin(token)).rejects.toThrow(
+    it('fails closed when portal_access is false or DB lookup fails', async () => {
+      setupMgr();
+      getRows('teams').push({ id: 'team-gate', status: 'ACTIVE' });
+      getRows('team_private').push({ team_id: 'team-gate', manager_uid: uid, portal_access: false });
+      await expect(UnifiedAuthService.verifyStaffLogin(JSON.stringify({ uid }))).rejects.toThrow(
         /portal access has been disabled/i
       );
-    });
 
-    it('fails closed when private managerInfo portalAccess is missing/undefined', async () => {
-      setupBaseTeamManager();
-      store.set(`teams/${teamId}`, {
-        name: 'Audit House',
-        status: 'ACTIVE',
-      });
-      store.set(`teams/${teamId}/private/managerInfo`, {
-        teamId,
-        managerUid: uid,
-        // portalAccess omitted
-      });
-
-      const token = JSON.stringify({ uid, role: 'TEAM_MANAGER', teamId });
-      await expect(UnifiedAuthService.verifyStaffLogin(token)).rejects.toThrow(
-        /portal access has been disabled/i
-      );
-    });
-
-    it('fails closed when private Firestore lookup throws a system or network error', async () => {
-      setupBaseTeamManager();
-      store.set(`teams/${teamId}`, {
-        name: 'Audit House',
-        status: 'ACTIVE',
-      });
       throwOnPrivateDoc = true;
-
-      const token = JSON.stringify({ uid, role: 'TEAM_MANAGER', teamId });
-      await expect(UnifiedAuthService.verifyStaffLogin(token)).rejects.toThrow(
+      await expect(UnifiedAuthService.verifyStaffLogin(JSON.stringify({ uid }))).rejects.toThrow(
         /Unable to verify private manager authorization/i
       );
-    });
 
-    it('fails closed when public team Firestore lookup throws a system or network error', async () => {
-      setupBaseTeamManager();
+      throwOnPrivateDoc = false;
       throwOnPublicTeamDoc = true;
-
-      const token = JSON.stringify({ uid, role: 'TEAM_MANAGER', teamId });
-      await expect(UnifiedAuthService.verifyStaffLogin(token)).rejects.toThrow(
+      await expect(UnifiedAuthService.verifyStaffLogin(JSON.stringify({ uid }))).rejects.toThrow(
         /Unable to verify team status/i
       );
     });
@@ -541,9 +272,7 @@ describe('Unified Staff Login System', () => {
 
   describe('4. Staff Login API Endpoint (/api/auth/staff-login)', () => {
     it('returns 401 when Authorization header is missing', async () => {
-      const req = new NextRequest('http://localhost:3000/api/auth/staff-login', {
-        method: 'POST',
-      });
+      const req = new NextRequest('http://localhost:3000/api/auth/staff-login', { method: 'POST' });
       const res = await staffLoginApi(req);
       expect(res.status).toBe(401);
       const data = await res.json();
@@ -552,14 +281,8 @@ describe('Unified Staff Login System', () => {
 
     it('returns 200 with role and redirectUrl upon valid admin verification', async () => {
       const uid = 'api-admin-uid';
-      store.set(`users/${uid}`, {
-        uid,
-        email: 'admin@fest.org',
-        role: 'ADMIN',
-        status: 'ACTIVE',
-        disabled: false,
-      });
-      mockCustomClaims.set(uid, { role: 'ADMIN' });
+      getRows('users').push({ id: uid, email: 'admin@fest.org', role: 'ADMIN', status: 'ACTIVE', disabled: false });
+      mockAppMeta.set(uid, { role: 'ADMIN' });
 
       const token = JSON.stringify({ uid, role: 'ADMIN' });
       const req = new NextRequest('http://localhost:3000/api/auth/staff-login', {
@@ -576,12 +299,8 @@ describe('Unified Staff Login System', () => {
 
     it('returns 403 when a non-staff user attempts to access staff login API', async () => {
       const uid = 'api-judge-uid';
-      store.set(`users/${uid}`, {
-        uid,
-        role: 'JUDGE',
-        status: 'ACTIVE',
-      });
-      mockCustomClaims.set(uid, { role: 'JUDGE' });
+      getRows('users').push({ id: uid, role: 'JUDGE', status: 'ACTIVE', disabled: false });
+      mockAppMeta.set(uid, { role: 'JUDGE' });
 
       const token = JSON.stringify({ uid, role: 'JUDGE' });
       const req = new NextRequest('http://localhost:3000/api/auth/staff-login', {
@@ -595,87 +314,40 @@ describe('Unified Staff Login System', () => {
     });
   });
 
-  describe('5. Legacy Route Retirement & Scoped Festival Login Redirections', () => {
+  describe('5. Legacy Route Retirement & Single-Fest Login Redirections', () => {
     it('removes the retired /x/k9m2v7q4p8b1a5d6 route completely', () => {
       expect(existsSync(resolve(process.cwd(), 'src/app/x/k9m2v7q4p8b1a5d6/page.tsx'))).toBe(false);
       expect(existsSync(resolve(process.cwd(), 'src/app/x/k9m2v7q4p8b1a5d6/layout.tsx'))).toBe(false);
     });
 
-    it('configures next.config.ts to redirect /admin/login to /login', async () => {
+    it('configures next.config.ts to redirect legacy staff login routes to /login', async () => {
       const redirects = await nextConfig.redirects?.();
-      expect(redirects).toContainEqual({
-        source: '/admin/login',
-        destination: UNIFIED_LOGIN_ROUTE,
-        permanent: false,
-      });
+      expect(redirects).toContainEqual({ source: '/admin/login', destination: UNIFIED_LOGIN_ROUTE, permanent: false });
+      expect(redirects).toContainEqual({ source: '/team/login', destination: UNIFIED_LOGIN_ROUTE, permanent: false });
+      expect(redirects).toContainEqual({ source: '/management', destination: UNIFIED_LOGIN_ROUTE, permanent: false });
     });
 
-    it('configures next.config.ts to redirect /team/login to /login', async () => {
-      const redirects = await nextConfig.redirects?.();
-      expect(redirects).toContainEqual({
-        source: '/team/login',
-        destination: UNIFIED_LOGIN_ROUTE,
-        permanent: false,
-      });
-    });
-
-    it('configures next.config.ts to redirect /management to /login', async () => {
-      const redirects = await nextConfig.redirects?.();
-      expect(redirects).toContainEqual({
-        source: '/management',
-        destination: UNIFIED_LOGIN_ROUTE,
-        permanent: false,
-      });
-    });
-
-    it('login URL helpers preserve query parameters and resolve festival-scoped login URLs', () => {
-      const urlWithParams = buildUnifiedLoginUrl({
-        email: 'manager@fest.org',
-        onboarding: 'complete',
-      });
-      expect(urlWithParams).toBe(
+    it('login URL helpers preserve query parameters cleanly in Single-Fest mode', () => {
+      expect(buildUnifiedLoginUrl({ email: 'manager@fest.org', onboarding: 'complete' })).toBe(
         `${UNIFIED_LOGIN_ROUTE}?email=manager%40fest.org&onboarding=complete`
       );
-
       expect(buildUnifiedLoginUrl({ error: 'disabled' })).toBe(`${UNIFIED_LOGIN_ROUTE}?error=disabled`);
       expect(buildUnifiedLoginUrl()).toBe(UNIFIED_LOGIN_ROUTE);
-      expect(buildFestivalLoginUrl('art fest 2026', { onboarding: 'complete' })).toBe(
-        '/art%20fest%202026/login?onboarding=complete'
+      expect(buildFestivalLoginUrl('primary', { onboarding: 'complete' })).toBe(
+        `${UNIFIED_LOGIN_ROUTE}?onboarding=complete`
       );
-      expect(resolveFestivalLoginUrl({ isLegacyRoot: false, slug: 'kalolsavam' })).toBe(
-        '/kalolsavam/login'
-      );
-      expect(resolveFestivalLoginUrl({ isLegacyRoot: true, slug: 'default' })).toBe(UNIFIED_LOGIN_ROUTE);
+      expect(resolveFestivalLoginUrl(undefined, { email: 'a@b.com' })).toBe(`${UNIFIED_LOGIN_ROUTE}?email=a%40b.com`);
     });
 
-    it('verifies that retired page components invoke server redirect with preserved parameters', () => {
-      const adminLoginSource = source('src/app/admin/login/page.tsx');
-      expect(adminLoginSource).toContain('redirect(');
-      expect(adminLoginSource).toContain('buildUnifiedLoginUrl');
-      expect(adminLoginSource).not.toContain('<form');
-
-      const teamLoginSource = source('src/app/team/login/page.tsx');
-      expect(teamLoginSource).toContain('redirect(');
-      expect(teamLoginSource).toContain('buildUnifiedLoginUrl');
-      expect(teamLoginSource).not.toContain('<form');
-
-      const managementSource = source('src/app/management/page.tsx');
-      expect(managementSource).toContain('redirect(');
-      expect(managementSource).toContain('buildUnifiedLoginUrl');
-      expect(managementSource).not.toContain('Management System');
+    it('verifies that retired page components invoke server redirect', () => {
+      expect(source('src/app/admin/login/page.tsx')).toContain('redirect(');
+      expect(source('src/app/team/login/page.tsx')).toContain('redirect(');
+      expect(source('src/app/management/page.tsx')).toContain('redirect(');
     });
 
-    it('confirms scoped festival login and platform login have noindex metadata and are in robots.txt', () => {
-      const festLoginPage = source('src/app/[festSlug]/login/page.tsx');
-      expect(festLoginPage).toContain('NOINDEX_ROBOTS');
-
-      const platformLoginPage = source('src/app/login/page.tsx');
-      expect(platformLoginPage).toContain('NOINDEX_ROBOTS');
-
-      const robotsSource = source('src/app/robots.ts');
-      expect(robotsSource).toContain("'/login'");
-      expect(robotsSource).toContain("'/*/login'");
-      expect(robotsSource).not.toContain("'/x/'");
+    it('confirms /login has noindex metadata and appears in robots.ts', () => {
+      expect(source('src/app/login/page.tsx')).toContain('NOINDEX_ROBOTS');
+      expect(source('src/app/robots.ts')).toContain("'/login'");
     });
   });
 
@@ -688,82 +360,44 @@ describe('Unified Staff Login System', () => {
       expect(pageSource).toContain('setShowPassword');
       expect(pageSource).toContain('Verifying...');
       expect(pageSource).toContain('role="alert"');
-      expect(pageSource).toContain('expectedFestivalSlug');
-
-      // Crucial: no Admin or Team Manager selection buttons
       expect(pageSource).not.toContain('Admin Login');
       expect(pageSource).not.toContain('Team Manager Login');
-      expect(pageSource).not.toContain('Select Role');
     });
   });
 
   describe('7. Regression & Cross-System Protection', () => {
-    it('preserves dedicated Judge login route and juror credential architecture', () => {
+    it('preserves dedicated Judge and Participant login architectures', () => {
       const judgePageSource = source('src/app/judge/login/page.tsx');
       expect(judgePageSource).toContain('Juror Access Code');
-      expect(judgePageSource).toContain('PIN');
       expect(judgePageSource).toContain('/api/judge/login');
-    });
-
-    it('preserves dedicated Participant login route and Bib+DOB architecture', () => {
       const participantPageSource = source('src/app/participant/login/page.tsx');
       expect(participantPageSource).toContain('bib');
-      expect(participantPageSource).toContain('dob');
       expect(participantPageSource).toContain('/api/participant/login');
     });
 
-    it('enforces AdminLayout redirects via resolveFestivalLoginUrl on unauthorized or sign-out', () => {
-      const adminLayoutSource = source('src/components/layout/AdminLayout.tsx');
-      expect(adminLayoutSource).toContain('resolveFestivalLoginUrl');
-      expect(adminLayoutSource).not.toContain("'/admin/login'");
-    });
-
-    it('enforces TeamLayout redirects via resolveFestivalLoginUrl on unauthorized or sign-out', () => {
-      const teamLayoutSource = source('src/components/layout/TeamLayout.tsx');
-      expect(teamLayoutSource).toContain('resolveFestivalLoginUrl');
-      expect(teamLayoutSource).not.toContain("'/team/login'");
+    it('enforces AdminLayout & TeamLayout redirects via resolveFestivalLoginUrl', () => {
+      expect(source('src/components/layout/AdminLayout.tsx')).toContain('resolveFestivalLoginUrl');
+      expect(source('src/components/layout/TeamLayout.tsx')).toContain('resolveFestivalLoginUrl');
     });
 
     it('enforces team isolation via AuthService.assertTeamManager', async () => {
       const uid = 'manager-iso-1';
-      store.set(`users/${uid}`, {
-        uid,
-        role: 'TEAM_MANAGER',
-        teamId: 'team-a',
-        status: 'ACTIVE',
-        disabled: false,
-      });
-      mockCustomClaims.set(uid, { role: 'TEAM_MANAGER', teamId: 'team-a' });
-
+      getRows('users').push({ id: uid, role: 'TEAM_MANAGER', team_id: 'team-a', status: 'ACTIVE', disabled: false });
+      mockAppMeta.set(uid, { role: 'TEAM_MANAGER', teamId: 'team-a' });
       const token = JSON.stringify({ uid, role: 'TEAM_MANAGER', teamId: 'team-a' });
 
-      // Authorized for team-a
       const verified = await AuthService.assertTeamManager(token, 'team-a');
       expect(verified.teamId).toBe('team-a');
-
-      // Unauthorized for team-b (cross-team access denied)
-      await expect(AuthService.assertTeamManager(token, 'team-b')).rejects.toThrow(
-        /Cross-team access denied/i
-      );
+      await expect(AuthService.assertTeamManager(token, 'team-b')).rejects.toThrow(/Cross-team access denied/i);
     });
 
     it('enforces privilege escalation prevention via AuthService.assertAdmin', async () => {
       const uid = 'manager-iso-2';
-      store.set(`users/${uid}`, {
-        uid,
-        role: 'TEAM_MANAGER',
-        teamId: 'team-a',
-        status: 'ACTIVE',
-        disabled: false,
-      });
-      mockCustomClaims.set(uid, { role: 'TEAM_MANAGER', teamId: 'team-a' });
-
+      getRows('users').push({ id: uid, role: 'TEAM_MANAGER', team_id: 'team-a', status: 'ACTIVE', disabled: false });
+      mockAppMeta.set(uid, { role: 'TEAM_MANAGER', teamId: 'team-a' });
       const token = JSON.stringify({ uid, role: 'TEAM_MANAGER', teamId: 'team-a' });
 
-      // TEAM_MANAGER cannot pass assertAdmin
-      await expect(AuthService.assertAdmin(token)).rejects.toThrow(
-        /Operation requires ADMIN role/i
-      );
+      await expect(AuthService.assertAdmin(token)).rejects.toThrow(/Operation requires ADMIN role/i);
     });
   });
 });

@@ -15,8 +15,8 @@ export const PublicPageDisabledState: React.FC<PublicPageDisabledStateProps> = (
   title,
   description = 'This page is currently turned off by the festival administrator.',
 }) => {
-  const { portalUrls, festivalScope } = useFest();
-  const homeHref = festivalScope.isLegacyRoot ? '/public' : portalUrls.publicHome;
+  const { portalUrls } = useFest();
+  const homeHref = portalUrls.publicHome || '/public';
 
   return (
     <div className="max-w-2xl mx-auto py-16 sm:py-24 px-4 text-center">

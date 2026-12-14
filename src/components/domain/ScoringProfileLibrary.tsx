@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { auth } from '@/lib/firebase/client';
+import { getSupabaseAccessToken } from '@/lib/supabase/clientAuth';
 import { useFest } from '@/context/FestContext';
 import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
@@ -37,14 +37,13 @@ export function ScoringProfileLibrary() {
   const [draft, setDraft] = useState<ScoringProfileSettings>(() => buildNeutralBlankScoringProfile());
 
   const loadProfiles = useCallback(async () => {
-    const user = auth?.currentUser;
-    if (!user) {
+    const token = await getSupabaseAccessToken();
+    if (!token) {
       setLoading(false);
       return;
     }
     setLoading(true);
     try {
-      const token = await user.getIdToken();
       const res = await fetch('/api/admin/scoring-profiles', {
         headers: scopedHeaders({ Authorization: `Bearer ${token}` }),
         cache: 'no-store',
@@ -68,12 +67,12 @@ export function ScoringProfileLibrary() {
   }, [loadProfiles, festivalId]);
 
   const handleActivateSahithyolsav = async () => {
-    const user = auth?.currentUser;
-    if (!user || saving) return;
+    if (saving) return;
+    const token = await getSupabaseAccessToken();
+    if (!token) return;
     setSaving(true);
     setFeedback(null);
     try {
-      const token = await user.getIdToken();
       const res = await fetch('/api/admin/scoring-profiles', {
         method: 'POST',
         headers: scopedHeaders({
@@ -101,12 +100,12 @@ export function ScoringProfileLibrary() {
   };
 
   const handleActivateProfile = async (profileId: string) => {
-    const user = auth?.currentUser;
-    if (!user || saving) return;
+    if (saving) return;
+    const token = await getSupabaseAccessToken();
+    if (!token) return;
     setSaving(true);
     setFeedback(null);
     try {
-      const token = await user.getIdToken();
       const res = await fetch('/api/admin/scoring-profiles', {
         method: 'POST',
         headers: scopedHeaders({
@@ -187,12 +186,12 @@ export function ScoringProfileLibrary() {
 
   const handleSaveCustomProfile = async (e: React.FormEvent) => {
     e.preventDefault();
-    const user = auth?.currentUser;
-    if (!user || saving) return;
+    if (saving) return;
+    const token = await getSupabaseAccessToken();
+    if (!token) return;
     setSaving(true);
     setFeedback(null);
     try {
-      const token = await user.getIdToken();
       const res = await fetch('/api/admin/scoring-profiles', {
         method: 'POST',
         headers: scopedHeaders({

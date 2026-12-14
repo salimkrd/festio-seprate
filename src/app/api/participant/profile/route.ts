@@ -2,10 +2,10 @@ import { NextRequest, NextResponse } from 'next/server';
 import { isAllowedSameOrigin } from '@/lib/requestOrigin';
 import { getParticipantSession } from '@/services/participantPortalAuth';
 import { syncParticipantNameAcrossFestival } from '@/services/participantService';
-import { getAdminFestivalDoc } from '@/lib/firebase/festivalApiScope';
+import type { Database } from '@/types/supabase';
 
 const EDITABLE_FIELDS = ['name', 'place', 'classGrade', 'email', 'phone', 'photoUrl', 'remarks'] as const;
-type EditableField = typeof EDITABLE_FIELDS[number];
+type EditableField = (typeof EDITABLE_FIELDS)[number];
 
 function cleanText(value: unknown, maxLength: number): string | null {
   if (typeof value !== 'string') return null;
@@ -21,9 +21,10 @@ export async function PATCH(req: NextRequest) {
 
     const session = await getParticipantSession(req);
     if (!session) {
-      return NextResponse.json({ error: 'Authentication required.' }, {
-        status: 401, headers: { 'Cache-Control': 'no-store' }
-      });
+      return NextResponse.json(
+        { error: 'Authentication required.' },
+        { status: 401, headers: { 'Cache-Control': 'no-store' } }
+      );
     }
 
     const body = await req.json().catch(() => null);
@@ -31,19 +32,24 @@ export async function PATCH(req: NextRequest) {
       return NextResponse.json({ error: 'Invalid profile data.' }, { status: 400 });
     }
 
-    // Explicit allowlist: reject every field outside the participant self-service editable fields.
     const suppliedKeys = Object.keys(body);
-    if (suppliedKeys.some(key => !EDITABLE_FIELDS.includes(key as EditableField))) {
+    if (suppliedKeys.some((key) => !EDITABLE_FIELDS.includes(key as EditableField))) {
       return NextResponse.json({ error: 'One or more fields cannot be edited.' }, { status: 400 });
     }
 
     const limits: Record<EditableField, number> = {
-      name: 120, place: 100, classGrade: 40, email: 254, phone: 25, photoUrl: 2048, remarks: 1000
+      name: 120,
+      place: 100,
+      classGrade: 40,
+      email: 254,
+      phone: 25,
+      photoUrl: 2048,
+      remarks: 1000,
     };
     const updates: Partial<Record<EditableField, string>> = {};
     for (const field of EDITABLE_FIELDS) {
       if (!(field in body)) continue;
-      const value = cleanText(body[field], limits[field]);
+      const value = cleanText((body as Record<string, unknown>)[field], limits[field]);
       if (value === null) {
         return NextResponse.json({ error: `Invalid ${field} value.` }, { status: 400 });
       }
@@ -62,29 +68,49 @@ export async function PATCH(req: NextRequest) {
     if (updates.photoUrl) {
       try {
         const url = new URL(updates.photoUrl);
-        if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error('Invalid protocol');
+        if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+          throw new Error('Invalid protocol');
+        }
       } catch {
-        return NextResponse.json({ error: 'Participant Photo URL must be a valid HTTP or HTTPS URL.' }, { status: 400 });
+        return NextResponse.json(
+          { error: 'Participant Photo URL must be a valid HTTP or HTTPS URL.' },
+          { status: 400 }
+        );
       }
     }
 
-    // Participant-entered accommodation notes are stored separately from the
-    // legacy administrative "remarks" field, which may contain confidential staff notes.
-    const { remarks: participantRemarks, ...profileUpdates } = updates;
-    await getAdminFestivalDoc(session.db, session.scope, 'participants', session.id).update({
-      ...profileUpdates,
-      ...(participantRemarks !== undefined ? { participantRemarks } : {}),
-      profileUpdatedAt: new Date().toISOString(),
-      profileUpdatedBy: 'PARTICIPANT'
-    });
+    const patch: Database['public']['Tables']['participants']['Update'] = {
+      updated_at: new Date().toISOString(),
+    };
+    if (updates.name !== undefined) patch.name = updates.name;
+    if (updates.place !== undefined) patch.place = updates.place;
+    if (updates.classGrade !== undefined) patch.class_grade = updates.classGrade;
+    if (updates.email !== undefined) patch.email = updates.email;
+    if (updates.phone !== undefined) patch.phone = updates.phone;
+    if (updates.photoUrl !== undefined) patch.photo_url = updates.photoUrl;
+    if (updates.remarks !== undefined) patch.participant_remarks = updates.remarks;
 
-    if (profileUpdates.name) {
-      await syncParticipantNameAcrossFestival(session.db, session.scope, session.id, profileUpdates.name);
+    const { error } = await session.admin
+      .from('participants')
+      .update(patch)
+      .eq('id', session.id);
+    if (error) {
+      throw new Error(error.message);
+    }
+
+    if (updates.name) {
+      await syncParticipantNameAcrossFestival(session.id, updates.name);
     }
 
     return NextResponse.json({ success: true }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (err) {
-    console.error('[ParticipantPortal] Profile update error:', err instanceof Error ? err.message : 'unknown');
-    return NextResponse.json({ error: 'Could not update your profile right now.' }, { status: 503 });
+    console.error(
+      '[ParticipantPortal] Profile update error:',
+      err instanceof Error ? err.message : 'unknown'
+    );
+    return NextResponse.json(
+      { error: 'Could not update your profile right now.' },
+      { status: 503 }
+    );
   }
 }

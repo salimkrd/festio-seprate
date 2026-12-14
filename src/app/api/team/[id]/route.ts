@@ -1,14 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { TeamService } from '@/services/teamService';
-import { resolveApiFestivalScope } from '@/lib/firebase/festivalApiScope';
 
-/**
- * Public & Authenticated Team Contingent Metadata Endpoint
- * Allows resolving public team information (name, code, color, status, zone, portalAccess)
- * without requiring administrator credentials.
- */
 export async function GET(
-  req: NextRequest,
+  _req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
@@ -20,8 +14,7 @@ export async function GET(
       );
     }
 
-    const scope = resolveApiFestivalScope(req);
-    const team = await TeamService.getTeam(id.trim(), undefined, scope);
+    const team = await TeamService.getTeam(id.trim());
     if (!team) {
       return NextResponse.json(
         { error: `Team contingent "${id}" not found.` },
@@ -29,21 +22,23 @@ export async function GET(
       );
     }
 
-    // Return safe public metadata
-    return NextResponse.json({
-      success: true,
-      team: {
-        id: team.id,
-        name: team.name,
-        code: team.code,
-        color: team.color || '#2563EB',
-        zone: team.zone || '',
-        status: team.status || 'ACTIVE',
-        portalAccess: team.portalAccess !== false && team.status !== 'DISABLED',
-        managerName: team.managerName || '',
-        managerEmail: team.managerEmail || ''
-      }
-    }, { status: 200 });
+    return NextResponse.json(
+      {
+        success: true,
+        team: {
+          id: team.id,
+          name: team.name,
+          code: team.code,
+          color: team.color || '#2563EB',
+          zone: team.zone || '',
+          status: team.status || 'ACTIVE',
+          portalAccess: team.portalAccess !== false && team.status !== 'DISABLED',
+          managerName: team.managerName || '',
+          managerEmail: team.managerEmail || '',
+        },
+      },
+      { status: 200 }
+    );
   } catch (err: unknown) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : 'Internal Server Error' },

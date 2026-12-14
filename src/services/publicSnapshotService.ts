@@ -1,6 +1,13 @@
-import { getAdminDb, syncWorkloadIdentityToken } from '@/lib/firebase/admin';
-import { getAdminFestivalCollection } from '@/lib/firebase/festivalApiScope';
-import { resolveFestivalScope, type FestivalScopeTarget } from '@/lib/firebase/festivalScope';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
+import { PRIMARY_FESTIVAL_ID } from '@/lib/festival/scope';
+import {
+  rowToCategoryRecord,
+  rowToCompetitionRecord,
+  rowToResultRecord,
+  rowToScheduleRecord,
+  rowToStageRecord,
+  rowToTeamRecord,
+} from '@/lib/supabase/mappers';
 import {
   mapStoredCategory,
   mapStoredCompetition,
@@ -35,54 +42,59 @@ export interface PublicFestivalSnapshot {
 }
 
 export class PublicSnapshotService {
-  /**
-   * Builds a single sanitized public festival payload intended to be shared across
-   * unauthenticated visitors via Vercel Edge CDN (`s-maxage`) so public browsing
-   * does not open N × 8 live Firestore listeners.
-   */
-  static async getSnapshot(
-    scope: FestivalScopeTarget = resolveFestivalScope(null)
-  ): Promise<PublicFestivalSnapshot> {
-    await syncWorkloadIdentityToken().catch(() => {});
-    const db = getAdminDb();
-    if (!db) {
+  static async getSnapshot(_scope?: unknown): Promise<PublicFestivalSnapshot> {
+    const admin = getSupabaseAdmin();
+    if (!admin) {
       throw new Error('Database service unavailable.');
     }
 
     const [
       theme,
-      teamsSnap,
-      categoriesSnap,
-      competitionsSnap,
-      stagesSnap,
-      schedulesSnap,
-      resultsSnap,
+      teamsRes,
+      leaderboardRes,
+      categoriesRes,
+      competitionsRes,
+      stagesRes,
+      schedulesRes,
+      resultsRes,
     ] = await Promise.all([
-      ThemeService.getPublishedTheme(scope).catch(() => null),
-      getAdminFestivalCollection(db, scope, 'teams').get(),
-      getAdminFestivalCollection(db, scope, 'categories').get(),
-      getAdminFestivalCollection(db, scope, 'competitions').get(),
-      getAdminFestivalCollection(db, scope, 'stages').get(),
-      getAdminFestivalCollection(db, scope, 'schedules').get(),
-      getAdminFestivalCollection(db, scope, 'results')
-        .where('resultStatus', '==', 'PUBLISHED')
-        .get(),
+      ThemeService.getPublishedTheme().catch(() => null),
+      admin.from('teams').select('*'),
+      admin.from('leaderboard').select('*'),
+      admin.from('categories').select('*'),
+      admin.from('competitions').select('*'),
+      admin.from('stages').select('*'),
+      admin.from('schedules').select('*'),
+      admin.from('results').select('*').eq('result_status', 'PUBLISHED'),
     ]);
 
-    const posters = await PosterService.listReleased(scope, resultsSnap.docs).catch(() => []);
+    const lbByTeamId = new Map((leaderboardRes.data || []).map((row) => [row.team_id, row]));
+    const resultRows = resultsRes.data || [];
+    const posters = await PosterService.listReleased(undefined, resultRows).catch(() => []);
 
     return {
-      festivalId: scope.festivalId,
+      festivalId: PRIMARY_FESTIVAL_ID,
       generatedAt: new Date().toISOString(),
       theme,
-      teams: teamsSnap.docs.map((d, idx) =>
-        mapStoredTeam(d.id, d.data(), idx + 1, { sanitizePublic: true })
+      teams: (teamsRes.data || []).map((row, idx) =>
+        mapStoredTeam(
+          row.id,
+          rowToTeamRecord(row, lbByTeamId.get(row.id)),
+          idx + 1,
+          { sanitizePublic: true }
+        )
       ),
-      categories: categoriesSnap.docs.map((d) => mapStoredCategory(d.id, d.data())),
-      competitions: competitionsSnap.docs.map((d) => mapStoredCompetition(d.id, d.data())),
-      stages: stagesSnap.docs.map((d) => mapStoredStage(d.id, d.data())),
-      schedules: schedulesSnap.docs.map((d) => mapStoredSchedule(d.id, d.data())),
-      results: resultsSnap.docs.map((d) => mapStoredResult(d.id, d.data())),
+      categories: (categoriesRes.data || []).map((row) =>
+        mapStoredCategory(row.id, rowToCategoryRecord(row))
+      ),
+      competitions: (competitionsRes.data || []).map((row) =>
+        mapStoredCompetition(row.id, rowToCompetitionRecord(row))
+      ),
+      stages: (stagesRes.data || []).map((row) => mapStoredStage(row.id, rowToStageRecord(row))),
+      schedules: (schedulesRes.data || []).map((row) =>
+        mapStoredSchedule(row.id, rowToScheduleRecord(row))
+      ),
+      results: resultRows.map((row) => mapStoredResult(row.id, rowToResultRecord(row))),
       posters,
     };
   }

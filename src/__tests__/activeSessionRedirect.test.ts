@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { auth } from '@/lib/firebase/client';
-import { signOut } from 'firebase/auth';
+import { getSupabaseBrowserClient } from '@/lib/supabase/client';
+import { getSupabaseAccessToken, signOutSupabase } from '@/lib/supabase/clientAuth';
 import {
   clearJudgeSession,
   resolveActiveJudgeDestination,
@@ -8,16 +8,13 @@ import {
   resolveActiveStaffDestination,
 } from '@/lib/activeSessionRedirect';
 
-vi.mock('@/lib/firebase/client', () => ({
-  auth: {
-    currentUser: null as unknown,
-    authStateReady: vi.fn().mockResolvedValue(undefined),
-  },
+vi.mock('@/lib/supabase/client', () => ({
+  getSupabaseBrowserClient: vi.fn(() => ({})),
 }));
 
-vi.mock('firebase/auth', () => ({
-  onAuthStateChanged: vi.fn(),
-  signOut: vi.fn().mockResolvedValue(undefined),
+vi.mock('@/lib/supabase/clientAuth', () => ({
+  getSupabaseAccessToken: vi.fn().mockResolvedValue(null),
+  signOutSupabase: vi.fn().mockResolvedValue(undefined),
 }));
 
 describe('Active Session Redirect Helpers', () => {
@@ -26,7 +23,9 @@ describe('Active Session Redirect Helpers', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    (auth as unknown as { currentUser: unknown }).currentUser = null;
+    vi.mocked(getSupabaseBrowserClient).mockReturnValue({} as ReturnType<typeof getSupabaseBrowserClient>);
+    vi.mocked(getSupabaseAccessToken).mockResolvedValue(null);
+
     const sessionStore = new Map<string, string>();
     const localStore = new Map<string, string>();
     Object.defineProperty(globalThis, 'window', {
@@ -68,8 +67,7 @@ describe('Active Session Redirect Helpers', () => {
   });
 
   it('returns portal redirectUrl for an active staff/admin/team session and syncs team storage', async () => {
-    const getIdToken = vi.fn().mockResolvedValue('tok-1');
-    (auth as unknown as { currentUser: unknown }).currentUser = { getIdToken };
+    vi.mocked(getSupabaseAccessToken).mockResolvedValue('tok-1');
 
     globalThis.fetch = vi.fn().mockResolvedValue({
       ok: true,
@@ -77,19 +75,18 @@ describe('Active Session Redirect Helpers', () => {
       json: async () => ({
         success: true,
         role: 'TEAM_MANAGER',
-        redirectUrl: '/alpha-fest/team',
+        redirectUrl: '/team',
         team: { id: 'team-1', name: 'Red House' },
       }),
     }) as unknown as typeof fetch;
 
     const dest = await resolveActiveStaffDestination();
-    expect(dest).toBe('/alpha-fest/team');
+    expect(dest).toBe('/team');
     expect(localStorage.getItem('fest_current_team_user_v2')).toContain('Red House');
   });
 
   it('signs out stale staff user and returns null when session timed out or expired (401)', async () => {
-    const getIdToken = vi.fn().mockResolvedValue('expired-tok');
-    (auth as unknown as { currentUser: unknown }).currentUser = { getIdToken };
+    vi.mocked(getSupabaseAccessToken).mockResolvedValue('expired-tok');
     localStorage.setItem('fest_current_team_user_v2', '{"id":"team-1"}');
 
     globalThis.fetch = vi.fn().mockResolvedValue({
@@ -100,16 +97,17 @@ describe('Active Session Redirect Helpers', () => {
 
     const dest = await resolveActiveStaffDestination();
     expect(dest).toBeNull();
-    expect(signOut).toHaveBeenCalled();
+    expect(signOutSupabase).toHaveBeenCalled();
     expect(localStorage.getItem('fest_current_team_user_v2')).toBeNull();
   });
 
   it('returns true for active participant session and false when expired/logged out', async () => {
-    globalThis.fetch = vi.fn().mockResolvedValueOnce({ ok: true, status: 200 })
+    globalThis.fetch = vi.fn()
+      .mockResolvedValueOnce({ ok: true, status: 200 })
       .mockResolvedValueOnce({ ok: false, status: 401 }) as unknown as typeof fetch;
 
-    expect(await resolveActiveParticipantDestination({ 'x-festival-id': 'fest-1' })).toBe(true);
-    expect(await resolveActiveParticipantDestination({ 'x-festival-id': 'fest-1' })).toBe(false);
+    expect(await resolveActiveParticipantDestination()).toBe(true);
+    expect(await resolveActiveParticipantDestination()).toBe(false);
   });
 
   it('validates active judge session and clears expired/revoked judge_session', async () => {

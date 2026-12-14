@@ -6,12 +6,12 @@ import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { ArrowLeft, Eye, EyeOff, LogIn } from 'lucide-react';
-import { signInWithEmailAndPassword, signOut } from 'firebase/auth';
 import { useFest } from '@/context/FestContext';
 import { PublicLayout } from '@/components/layout/PublicLayout';
 import { FestivalLogo, FestivalStatusBadge } from '@/components/domain/FestivalBrand';
 import { FestioPlatformBadge } from '@/components/brand/FestioLogo';
-import { auth } from '@/lib/firebase/client';
+import { getSupabaseBrowserClient } from '@/lib/supabase/client';
+import { getSupabaseAccessToken, signOutSupabase } from '@/lib/supabase/clientAuth';
 import { resolveActiveStaffDestination } from '@/lib/activeSessionRedirect';
 
 export function FestivalThemedLoginPage() {
@@ -22,7 +22,6 @@ export function FestivalThemedLoginPage() {
     localizedTheme,
     themeSyncState,
     portalUrls,
-    festivalScope,
     setCurrentTeamUser,
   } = useFest();
 
@@ -56,9 +55,7 @@ export function FestivalThemedLoginPage() {
   useEffect(() => {
     if (searchParams.get('error')) return;
     let active = true;
-    resolveActiveStaffDestination({
-      expectedFestivalSlug: festivalScope.isLegacyRoot ? undefined : festivalScope.slug,
-    }).then((destination) => {
+    resolveActiveStaffDestination().then((destination) => {
       if (active && destination) {
         router.replace(destination);
       }
@@ -66,7 +63,7 @@ export function FestivalThemedLoginPage() {
     return () => {
       active = false;
     };
-  }, [router, searchParams, festivalScope.isLegacyRoot, festivalScope.slug]);
+  }, [router, searchParams]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -78,19 +75,33 @@ export function FestivalThemedLoginPage() {
       return;
     }
 
-    if (!auth) {
+    const supabase = getSupabaseBrowserClient();
+    if (!supabase) {
       setError('Authentication service is currently unavailable.');
       return;
     }
 
     setSubmitting(true);
     try {
-      const userCred = await signInWithEmailAndPassword(auth, trimmedEmail, password);
-      const user = userCred.user;
-      const initialIdToken = await user.getIdToken();
+      const { data: signInData, error: signInError } = await supabase.auth.signInWithPassword({
+        email: trimmedEmail,
+        password,
+      });
+      if (signInError || !signInData.session) {
+        const msg = signInError?.message || 'Sign-in failed. Please try again.';
+        setError(
+          msg.toLowerCase().includes('invalid')
+            ? 'Invalid email or password.'
+            : msg.toLowerCase().includes('banned') || msg.toLowerCase().includes('disabled')
+              ? 'This account has been disabled by administration.'
+              : msg
+        );
+        setSubmitting(false);
+        return;
+      }
 
-      const scopedSlug =
-        !festivalScope.isLegacyRoot && festivalScope.slug ? festivalScope.slug : undefined;
+      const initialAccessToken = signInData.session.access_token;
+
       const verifyRequest = async (token: string) =>
         fetch('/api/auth/staff-login', {
           method: 'POST',
@@ -98,20 +109,22 @@ export function FestivalThemedLoginPage() {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`,
           },
-          body: JSON.stringify(scopedSlug ? { expectedFestivalSlug: scopedSlug } : {}),
+          body: JSON.stringify({}),
         });
 
-      let res = await verifyRequest(initialIdToken);
+      let res = await verifyRequest(initialAccessToken);
       let data = await res.json().catch(() => ({}));
 
       if (res.ok && data.needsTokenRefresh) {
-        const refreshedToken = await user.getIdToken(true);
-        res = await verifyRequest(refreshedToken);
-        data = await res.json().catch(() => ({}));
+        const refreshedToken = await getSupabaseAccessToken(true);
+        if (refreshedToken) {
+          res = await verifyRequest(refreshedToken);
+          data = await res.json().catch(() => ({}));
+        }
       }
 
       if (!res.ok || !data.success || typeof data.redirectUrl !== 'string') {
-        await signOut(auth);
+        await signOutSupabase();
         setCurrentTeamUser(null);
         setError(data.error || 'Access denied: Unable to verify authorization.');
         setSubmitting(false);
@@ -137,23 +150,8 @@ export function FestivalThemedLoginPage() {
       router.replace(data.redirectUrl);
       router.refresh();
     } catch (authErr: unknown) {
-      if (auth) await signOut(auth).catch(() => {});
-      const code =
-        authErr && typeof authErr === 'object' && 'code' in authErr
-          ? String((authErr as { code?: unknown }).code)
-          : '';
-      if (
-        code === 'auth/invalid-credential' ||
-        code === 'auth/wrong-password' ||
-        code === 'auth/user-not-found' ||
-        code === 'auth/invalid-email'
-      ) {
-        setError('Invalid email or password.');
-      } else if (code === 'auth/user-disabled') {
-        setError('This account has been disabled by administration.');
-      } else {
-        setError(authErr instanceof Error ? authErr.message : 'Sign-in failed. Please try again.');
-      }
+      await signOutSupabase().catch(() => {});
+      setError(authErr instanceof Error ? authErr.message : 'Sign-in failed. Please try again.');
       setSubmitting(false);
     }
   };

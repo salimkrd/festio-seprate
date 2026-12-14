@@ -1,18 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { JudgeService } from '@/services/judgeService';
 import { AuthService } from '@/services/authService';
-import { syncWorkloadIdentityToken } from '@/lib/firebase/admin';
-import { resolveApiFestivalScope } from '@/lib/firebase/festivalApiScope';
 import { handleApiError } from '@/lib/apiErrorHelper';
 
-/**
- * Admin-only endpoint to bulk-revoke expired unsubmitted judge assignments
- * while preserving the at-least-one-active/submitted-judge invariant per competition.
- */
 export async function POST(req: NextRequest) {
   try {
-    await syncWorkloadIdentityToken();
-
     const authorization = req.headers.get('authorization') || '';
     const adminIdToken = authorization.startsWith('Bearer ')
       ? authorization.slice(7).trim()
@@ -28,18 +20,20 @@ export async function POST(req: NextRequest) {
     const body = await req.json().catch(() => ({}));
     const competitionId = typeof body.competitionId === 'string' ? body.competitionId.trim() : '';
 
-    const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = resolveApiFestivalScope(req, adminUser);
+    await AuthService.assertAdmin(adminIdToken);
     const result = await JudgeService.revokeAllExpiredAssignments(
       adminIdToken,
-      scope,
+      undefined,
       competitionId ? { competitionId } : undefined
     );
 
-    return NextResponse.json({
-      success: true,
-      ...result
-    }, { status: 200 });
+    return NextResponse.json(
+      {
+        success: true,
+        ...result,
+      },
+      { status: 200 }
+    );
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : 'Internal Server Error';
     if (message.includes('Validation Error')) {

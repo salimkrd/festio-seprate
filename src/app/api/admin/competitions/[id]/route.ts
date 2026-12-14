@@ -1,16 +1,110 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getAdminDb, syncWorkloadIdentityToken } from '@/lib/firebase/admin';
-import { getAdminFestivalCollection, getAdminFestivalDoc, resolveApiFestivalScope } from '@/lib/firebase/festivalApiScope';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
+import { rowToCompetitionRecord } from '@/lib/supabase/mappers';
 import { AuthService } from '@/services/authService';
 import { handleApiError } from '@/lib/apiErrorHelper';
 import { PointsLedgerService } from '@/services/pointsLedgerService';
+import { findDuplicateCompetitionCode, normalizeCompetitionCode } from '@/domain/competitionCode';
+import type { Database, Json } from '@/types/supabase';
+
+export async function PATCH(
+  req: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
+  try {
+    const authorization = req.headers.get('authorization') || '';
+    const adminIdToken = authorization.startsWith('Bearer ')
+      ? authorization.slice(7).trim()
+      : '';
+    if (!adminIdToken) {
+      return NextResponse.json(
+        { error: 'Unauthorized: Missing administrator authentication token.' },
+        { status: 401 }
+      );
+    }
+
+    await AuthService.assertAdmin(adminIdToken);
+    const { id } = await params;
+    const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+
+    const admin = getSupabaseAdmin();
+    if (!admin) {
+      return NextResponse.json({ error: 'Database service unavailable.' }, { status: 503 });
+    }
+
+    const { data: existing } = await admin.from('competitions').select('*').eq('id', id).maybeSingle();
+    if (!existing) {
+      return NextResponse.json({ error: `Competition "${id}" not found.` }, { status: 404 });
+    }
+
+    const patch: Database['public']['Tables']['competitions']['Update'] = {
+      updated_at: new Date().toISOString(),
+    };
+    if (body.code !== undefined) {
+      const normalizedCode = normalizeCompetitionCode(String(body.code || ''));
+      if (!normalizedCode) {
+        return NextResponse.json({ error: 'Validation Error: Competition code is required.' }, { status: 400 });
+      }
+      const { data: allComps } = await admin.from('competitions').select('id, code, name');
+      const duplicate = findDuplicateCompetitionCode(allComps || [], normalizedCode, id);
+      if (duplicate) {
+        return NextResponse.json(
+          { error: `Duplicate Competition Code: "${normalizedCode}" is already assigned to "${duplicate.name}".` },
+          { status: 409 }
+        );
+      }
+      patch.code = normalizedCode;
+    }
+
+    if (body.name !== undefined) patch.name = String(body.name).trim();
+    if (body.categoryId !== undefined) patch.category_id = String(body.categoryId);
+    if (body.categoryName !== undefined) patch.category_name = String(body.categoryName);
+    if (body.type !== undefined) patch.type = body.type === 'GROUP' ? 'GROUP' : 'SOLO';
+    if (body.performanceMode !== undefined) {
+      patch.performance_mode = body.performanceMode === 'OFF_STAGE' ? 'OFF_STAGE' : 'STAGE';
+    }
+    if (body.groupSize !== undefined) {
+      patch.group_size = Number.isFinite(Number(body.groupSize)) ? Number(body.groupSize) : null;
+    }
+    if (body.stageId !== undefined) {
+      patch.stage_id = typeof body.stageId === 'string' && body.stageId.trim() ? body.stageId.trim() : null;
+    }
+    if (body.stageName !== undefined) patch.stage_name = String(body.stageName || '');
+    if (body.assignedJudges !== undefined) patch.assigned_judges = body.assignedJudges as NonNullable<Json>;
+    if (body.status !== undefined) patch.status = String(body.status);
+    if (body.scheduleStatus !== undefined) patch.schedule_status = String(body.scheduleStatus);
+    if (body.date !== undefined) patch.date = String(body.date || '');
+    if (body.timeSlot !== undefined) patch.time_slot = String(body.timeSlot || '');
+    if (body.durationMinutes !== undefined) {
+      patch.duration_minutes = Math.max(5, Number(body.durationMinutes) || 60);
+    }
+    if (body.maxEntriesPerTeam !== undefined) {
+      patch.max_entries_per_team = Math.max(1, Number(body.maxEntriesPerTeam) || 1);
+    }
+    if (body.criteria !== undefined) patch.criteria = body.criteria as NonNullable<Json>;
+
+    const { data: updated, error } = await admin
+      .from('competitions')
+      .update(patch)
+      .eq('id', id)
+      .select('*')
+      .single();
+
+    if (error || !updated) {
+      throw new Error(`Database Error updating competition: ${error?.message || 'unknown error'}`);
+    }
+
+    return NextResponse.json({ success: true, competition: rowToCompetitionRecord(updated) }, { status: 200 });
+  } catch (error) {
+    return handleApiError(error);
+  }
+}
 
 export async function DELETE(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    await syncWorkloadIdentityToken();
     const authorization = req.headers.get('authorization') || '';
     const adminIdToken = authorization.startsWith('Bearer ')
       ? authorization.slice(7).trim()
@@ -23,116 +117,63 @@ export async function DELETE(
       );
     }
 
-    const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = resolveApiFestivalScope(req, adminUser);
-
+    await AuthService.assertAdmin(adminIdToken);
     const { id } = await params;
     if (!id || typeof id !== 'string') {
-      return NextResponse.json(
-        { error: 'Validation Error: Invalid competition ID.' },
-        { status: 400 }
-      );
+      return NextResponse.json({ error: 'Validation Error: Invalid competition ID.' }, { status: 400 });
     }
 
-    const db = getAdminDb();
-    if (!db) {
-      return NextResponse.json(
-        { error: 'Database service unavailable.' },
-        { status: 503 }
-      );
+    const admin = getSupabaseAdmin();
+    if (!admin) {
+      return NextResponse.json({ error: 'Database service unavailable.' }, { status: 503 });
     }
 
-    // 1. Verify parent competition document exists before doing any deletion
-    const compRef = getAdminFestivalDoc(db, scope, 'competitions', id);
-    const compDoc = await compRef.get();
-    if (!compDoc.exists) {
-      return NextResponse.json(
-        { error: `Competition with ID "${id}" was not found.` },
-        { status: 404 }
-      );
+    const { data: compRow } = await admin.from('competitions').select('id').eq('id', id).maybeSingle();
+    if (!compRow) {
+      return NextResponse.json({ error: `Competition with ID "${id}" was not found.` }, { status: 404 });
     }
 
-    // 2. Fetch all dependent child collections
     const [
-      judgeAssignSnap,
-      markEntriesSnap,
-      registrationsSnap,
-      schedulesSnap,
-      resultsSnap,
-      resultDocDirect,
-      pointsSnap,
-      greenRoomSnap,
-      greenRoomCounterDoc,
-      markingLockDoc
+      { count: judgeAssignCount },
+      { count: markEntryCount },
+      { count: regCount },
+      { count: scheduleCount },
+      { count: resultCount },
+      { count: pointsCount },
+      { count: greenRoomCount },
     ] = await Promise.all([
-      getAdminFestivalCollection(db, scope, 'judgeAssignments').where('competitionId', '==', id).get(),
-      getAdminFestivalCollection(db, scope, 'markEntries').where('competitionId', '==', id).get(),
-      getAdminFestivalCollection(db, scope, 'registrations').where('competitionId', '==', id).get(),
-      getAdminFestivalCollection(db, scope, 'schedules').where('competitionId', '==', id).get(),
-      getAdminFestivalCollection(db, scope, 'results').where('competitionId', '==', id).get(),
-      getAdminFestivalDoc(db, scope, 'results', `res-${id}`).get(),
-      getAdminFestivalCollection(db, scope, 'pointsLedger').where('competitionId', '==', id).get(),
-      getAdminFestivalCollection(db, scope, 'greenRoomAssignments').where('competitionId', '==', id).get(),
-      getAdminFestivalDoc(db, scope, 'greenRoomCounters', id).get(),
-      getAdminFestivalDoc(db, scope, 'competitionMarkingLocks', id).get()
+      admin.from('judge_assignments').select('*', { count: 'exact', head: true }).eq('competition_id', id),
+      admin.from('mark_entries').select('*', { count: 'exact', head: true }).eq('competition_id', id),
+      admin.from('registrations').select('*', { count: 'exact', head: true }).eq('competition_id', id),
+      admin.from('schedules').select('*', { count: 'exact', head: true }).eq('competition_id', id),
+      admin.from('results').select('*', { count: 'exact', head: true }).eq('competition_id', id),
+      admin.from('points_ledger').select('*', { count: 'exact', head: true }).eq('competition_id', id),
+      admin.from('green_room_assignments').select('*', { count: 'exact', head: true }).eq('competition_id', id),
     ]);
 
-    // 3. Assemble and deduplicate all child document references
-    const rawChildDocs: FirebaseFirestore.DocumentReference[] = [
-      ...judgeAssignSnap.docs.map(doc => doc.ref),
-      ...markEntriesSnap.docs.map(doc => doc.ref),
-      ...registrationsSnap.docs.map(doc => doc.ref),
-      ...schedulesSnap.docs.map(doc => doc.ref),
-      ...resultsSnap.docs.map(doc => doc.ref),
-      ...(resultDocDirect.exists ? [resultDocDirect.ref] : []),
-      ...pointsSnap.docs.map(doc => doc.ref),
-      ...greenRoomSnap.docs.map(doc => doc.ref),
-      ...(greenRoomCounterDoc.exists ? [greenRoomCounterDoc.ref] : []),
-      ...(markingLockDoc.exists ? [markingLockDoc.ref] : [])
-    ];
+    // Clean points_ledger explicitly (it doesn't have FK cascade to competitions)
+    await admin.from('points_ledger').delete().eq('competition_id', id);
 
-    const seenDocPaths = new Set<string>();
-    const childDocsToDelete: FirebaseFirestore.DocumentReference[] = [];
-    for (const ref of rawChildDocs) {
-      if (!seenDocPaths.has(ref.path)) {
-        seenDocPaths.add(ref.path);
-        childDocsToDelete.push(ref);
-      }
-    }
+    // Deleting competition cascades to schedules, registrations, judge_assignments,
+    // mark_entries, green_room_assignments, green_room_counters, competition_marking_locks, results.
+    const { error: delErr } = await admin.from('competitions').delete().eq('id', id);
+    if (delErr) throw new Error(delErr.message);
 
-    // 4. Safely delete all child records in batches of 400 (handles large collections without exceeding 500 ops limit)
-    const BATCH_SIZE = 400;
-    for (let i = 0; i < childDocsToDelete.length; i += BATCH_SIZE) {
-      const batch = db.batch();
-      const chunk = childDocsToDelete.slice(i, i + BATCH_SIZE);
-      chunk.forEach(ref => batch.delete(ref));
-      await batch.commit();
-    }
-
-    // 5. Always synchronize and recalculate championship leaderboard and team totals.
-    // This makes recovery completely idempotent: if child records or points were deleted
-    // on a prior attempt that failed during recalculation or parent deletion,
-    // retrying will always reconcile the festival ledger and restore exact championship totals.
-    await PointsLedgerService.syncLeaderboardFromLedger(scope);
-
-    // 6. ONLY AFTER all child records and points are safely handled and leaderboard reconciled, delete the parent competition document
-    await compRef.delete();
+    await PointsLedgerService.syncLeaderboardFromLedger();
 
     return NextResponse.json({
       success: true,
       deletedCompetitionId: id,
       recalculatedLeaderboard: true,
       cascadeDeleted: {
-        judgeAssignments: judgeAssignSnap.size,
-        markEntries: markEntriesSnap.size,
-        registrations: registrationsSnap.size,
-        schedules: schedulesSnap.size,
-        results: resultsSnap.size + (resultDocDirect.exists ? 1 : 0),
-        pointsLedger: pointsSnap.size,
-        greenRoomAssignments: greenRoomSnap.size,
-        greenRoomCounters: greenRoomCounterDoc.exists ? 1 : 0,
-        competitionMarkingLocks: markingLockDoc.exists ? 1 : 0
-      }
+        judgeAssignments: judgeAssignCount || 0,
+        markEntries: markEntryCount || 0,
+        registrations: regCount || 0,
+        schedules: scheduleCount || 0,
+        results: resultCount || 0,
+        pointsLedger: pointsCount || 0,
+        greenRoomAssignments: greenRoomCount || 0,
+      },
     });
   } catch (error) {
     return handleApiError(error);

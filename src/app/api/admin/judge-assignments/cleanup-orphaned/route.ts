@@ -1,12 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getAdminDb, syncWorkloadIdentityToken } from '@/lib/firebase/admin';
-import { getAdminFestivalCollection, resolveApiFestivalScope } from '@/lib/firebase/festivalApiScope';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { AuthService } from '@/services/authService';
 import { handleApiError } from '@/lib/apiErrorHelper';
 
 export async function POST(req: NextRequest) {
   try {
-    await syncWorkloadIdentityToken();
     const authorization = req.headers.get('authorization') || '';
     const adminIdToken = authorization.startsWith('Bearer ')
       ? authorization.slice(7).trim()
@@ -19,92 +17,77 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = resolveApiFestivalScope(req, adminUser);
-
-    const db = getAdminDb();
-    if (!db) {
-      return NextResponse.json(
-        { error: 'Database service unavailable.' },
-        { status: 503 }
-      );
+    await AuthService.assertAdmin(adminIdToken);
+    const admin = getSupabaseAdmin();
+    if (!admin) {
+      return NextResponse.json({ error: 'Database service unavailable.' }, { status: 503 });
     }
 
-    // Parse options from body and query parameters
     const body = await req.json().catch(() => ({}));
     const url = new URL(req.url);
     const isDryRun = body.dryRun === true || url.searchParams.get('dryRun') === 'true';
     const isConfirmed = body.confirm === true || url.searchParams.get('confirm') === 'true';
 
-    // 1. Fetch all existing competition IDs from Firestore
-    const competitionsSnap = await getAdminFestivalCollection(db, scope, 'competitions').get();
-    const existingCompetitionIds = new Set(competitionsSnap.docs.map(d => d.id));
+    const [{ data: compRows }, { data: assignRows }, { data: markRows }] = await Promise.all([
+      admin.from('competitions').select('id'),
+      admin.from('judge_assignments').select('id, competition_id, judge_name'),
+      admin.from('mark_entries').select('id, competition_id'),
+    ]);
 
-    // 2. Query all judge assignments and detect orphaned entries
-    const judgeAssignSnap = await getAdminFestivalCollection(db, scope, 'judgeAssignments').get();
-    const orphanedJudgeAssignments: FirebaseFirestore.DocumentReference[] = [];
-    const orphanedJudgeDetails: Array<{ id: string; competitionId: string; judgeName: string }> = [];
+    const existingCompetitionIds = new Set((compRows || []).map((c) => c.id));
 
-    judgeAssignSnap.docs.forEach(doc => {
-      const data = doc.data();
-      const compId = data.competitionId;
-      if (!compId || !existingCompetitionIds.has(compId)) {
-        orphanedJudgeAssignments.push(doc.ref);
-        orphanedJudgeDetails.push({
-          id: doc.id,
-          competitionId: compId || 'UNKNOWN',
-          judgeName: data.judgeName || 'Unassigned'
-        });
-      }
-    });
+    const orphanedJudgeDetails = (assignRows || [])
+      .filter((a) => !a.competition_id || !existingCompetitionIds.has(a.competition_id))
+      .map((a) => ({
+        id: a.id,
+        competitionId: a.competition_id || 'UNKNOWN',
+        judgeName: a.judge_name || 'Unassigned',
+      }));
 
-    // 3. Query all mark entries and detect orphaned entries
-    const markEntriesSnap = await getAdminFestivalCollection(db, scope, 'markEntries').get();
-    const orphanedMarkEntries: FirebaseFirestore.DocumentReference[] = [];
-    const orphanedMarkDetails: Array<{ id: string; competitionId: string }> = [];
+    const orphanedMarkDetails = (markRows || [])
+      .filter((m) => !m.competition_id || !existingCompetitionIds.has(m.competition_id))
+      .map((m) => ({
+        id: m.id,
+        competitionId: m.competition_id || 'UNKNOWN',
+      }));
 
-    markEntriesSnap.docs.forEach(doc => {
-      const data = doc.data();
-      const compId = data.competitionId || data.metadata?.competitionId;
-      if (!compId || !existingCompetitionIds.has(compId)) {
-        orphanedMarkEntries.push(doc.ref);
-        orphanedMarkDetails.push({
-          id: doc.id,
-          competitionId: compId || 'UNKNOWN'
-        });
-      }
-    });
+    const totalOrphaned = orphanedJudgeDetails.length + orphanedMarkDetails.length;
 
-    const totalOrphaned = orphanedJudgeAssignments.length + orphanedMarkEntries.length;
-
-    // 4. Dry-run mode: Return preview without modifying any records
     if (isDryRun || !isConfirmed) {
       return NextResponse.json({
         success: true,
         dryRun: true,
         requiresConfirmation: true,
         existingCompetitionsCount: existingCompetitionIds.size,
-        orphanedJudgeAssignmentsCount: orphanedJudgeAssignments.length,
-        orphanedMarkEntriesCount: orphanedMarkEntries.length,
+        orphanedJudgeAssignmentsCount: orphanedJudgeDetails.length,
+        orphanedMarkEntriesCount: orphanedMarkDetails.length,
         totalOrphaned,
         orphanedJudgeDetails,
         orphanedMarkDetails,
-        message: totalOrphaned > 0
-          ? `Dry-run preview: ${totalOrphaned} orphaned records detected (${orphanedJudgeAssignments.length} judge assignments, ${orphanedMarkEntries.length} mark entries). Provide confirm=true to execute permanent cleanup.`
-          : 'Dry-run preview: No orphaned judge assignments or mark entries detected. Database is clean.'
+        message:
+          totalOrphaned > 0
+            ? `Dry-run preview: ${totalOrphaned} orphaned records detected (${orphanedJudgeDetails.length} judge assignments, ${orphanedMarkDetails.length} mark entries). Provide confirm=true to execute permanent cleanup.`
+            : 'Dry-run preview: No orphaned judge assignments or mark entries detected. Database is clean.',
       });
     }
 
-    // 5. Confirmed cleanup execution: Batch delete chunked by 400
-    const allOrphaned = [...orphanedJudgeAssignments, ...orphanedMarkEntries];
-    if (allOrphaned.length > 0) {
-      const BATCH_SIZE = 400;
-      for (let i = 0; i < allOrphaned.length; i += BATCH_SIZE) {
-        const batch = db.batch();
-        const chunk = allOrphaned.slice(i, i + BATCH_SIZE);
-        chunk.forEach(ref => batch.delete(ref));
-        await batch.commit();
-      }
+    if (orphanedMarkDetails.length > 0) {
+      await admin
+        .from('mark_entries')
+        .delete()
+        .in(
+          'id',
+          orphanedMarkDetails.map((m) => m.id)
+        );
+    }
+    if (orphanedJudgeDetails.length > 0) {
+      await admin
+        .from('judge_assignments')
+        .delete()
+        .in(
+          'id',
+          orphanedJudgeDetails.map((a) => a.id)
+        );
     }
 
     return NextResponse.json({
@@ -112,9 +95,9 @@ export async function POST(req: NextRequest) {
       dryRun: false,
       confirmed: true,
       existingCompetitionsCount: existingCompetitionIds.size,
-      removedJudgeAssignments: orphanedJudgeAssignments.length,
-      removedMarkEntries: orphanedMarkEntries.length,
-      message: `Permanently cleaned up ${orphanedJudgeAssignments.length} orphaned judge assignments and ${orphanedMarkEntries.length} orphaned mark entries.`
+      removedJudgeAssignments: orphanedJudgeDetails.length,
+      removedMarkEntries: orphanedMarkDetails.length,
+      message: `Permanently cleaned up ${orphanedJudgeDetails.length} orphaned judge assignments and ${orphanedMarkDetails.length} orphaned mark entries.`,
     });
   } catch (error) {
     return handleApiError(error);

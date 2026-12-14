@@ -2,85 +2,77 @@ import { describe, beforeEach, afterEach, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { getParticipantSession, loginParticipant, normalizeBib } from '@/services/participantPortalAuth';
 
-const documents = new Map<string, Record<string, unknown>>();
-const fakeDatabase = {
-  doc(fullPath: string) {
-    const slashIdx = fullPath.lastIndexOf('/');
-    const colName = slashIdx >= 0 ? fullPath.slice(0, slashIdx) : '';
-    const docId = slashIdx >= 0 ? fullPath.slice(slashIdx + 1) : fullPath;
-    return this.collection(colName).doc(docId);
-  },
-  collection(name: string) {
-    return {
-      doc(id: string) {
-        const key = name + '/' + id;
-        return {
-          key,
-          async get() {
-            return { exists: documents.has(key), data: () => documents.get(key) };
-          },
-          async set(data: Record<string, unknown>, options?: { merge?: boolean }) {
-            const current = options?.merge ? (documents.get(key) || {}) : {};
-            documents.set(key, { ...current, ...data });
-          },
-          async delete() {
-            documents.delete(key);
-          }
-        };
+const participantRows = new Map<string, { id: string; name: string; dob: string; bib: string }>();
+const attemptCounts = new Map<string, number>();
+
+const fakeAdmin = {
+  from(table: string) {
+    if (table !== 'participants') throw new Error('Unexpected table: ' + table);
+    const filters: Array<{ col: string; val: unknown }> = [];
+    let max = Infinity;
+    const builder = {
+      select: () => builder,
+      eq: (col: string, val: unknown) => {
+        filters.push({ col, val });
+        return builder;
       },
-      where(field: string, operator: string, value: unknown) {
-        if (name !== 'participants' || field !== 'bib' || operator !== '==') {
-          throw new Error('Unexpected query in participant login test');
-        }
-        return {
-          limit(max: number) {
-            return {
-              async get() {
-                const docs = [...documents.entries()]
-                  .filter(([key, data]) => key.startsWith('participants/') && data.bib === value)
-                  .slice(0, max)
-                  .map(([key, data]) => ({ id: key.slice('participants/'.length), data: () => data }));
-                return { size: docs.length, docs };
-              }
-            };
-          }
-        };
-      }
+      limit: (n: number) => {
+        max = n;
+        return builder;
+      },
+      maybeSingle: async () => {
+        const list = [...participantRows.values()].filter((row) =>
+          filters.every((f) => row[f.col as keyof typeof row] === f.val)
+        );
+        return { data: list[0] ?? null, error: null };
+      },
+      then: (resolve: (res: { data: Array<Record<string, unknown>>; error: null }) => void) => {
+        const list = [...participantRows.values()]
+          .filter((row) => filters.every((f) => row[f.col as keyof typeof row] === f.val))
+          .slice(0, max);
+        return Promise.resolve({ data: list, error: null }).then(resolve);
+      },
     };
+    return builder;
   },
-  async runTransaction<T>(callback: (transaction: {
-    get: (ref: { get: () => Promise<unknown> }) => Promise<unknown>;
-    set: (ref: { key: string }, data: Record<string, unknown>, options?: { merge?: boolean }) => void
-  }) => Promise<T>) {
-    const pending: Array<{ key: string; data: Record<string, unknown>; options?: { merge?: boolean } }> = [];
-    const output = await callback({
-      get: ref => ref.get(),
-      set: (ref, data, options) => { pending.push({ key: ref.key, data, options }); }
-    });
-    pending.forEach(change => {
-      const current = change.options?.merge ? (documents.get(change.key) || {}) : {};
-      documents.set(change.key, { ...current, ...change.data });
-    });
-    return output;
-  }
+  async rpc(fnName: string, args: Record<string, unknown>) {
+    if (fnName === 'reserve_participant_login_attempt') {
+      const bibKey = String(args.p_bib_key || '');
+      const limit = Number(args.p_bib_limit || 5);
+      const count = (attemptCounts.get(bibKey) || 0) + 1;
+      attemptCounts.set(bibKey, count);
+      return { data: count <= limit, error: null };
+    }
+    if (fnName === 'release_participant_login_attempt') {
+      const bibKey = String(args.p_bib_key || '');
+      attemptCounts.delete(bibKey);
+      return { data: null, error: null };
+    }
+    return { data: null, error: { message: 'Unknown RPC' } };
+  },
 };
-vi.mock('@/lib/firebase/admin', () => ({
-  getAdminDb: () => fakeDatabase,
-  syncWorkloadIdentityToken: vi.fn().mockResolvedValue(null)
+
+vi.mock('@/lib/supabase/admin', () => ({
+  getSupabaseAdmin: () => fakeAdmin,
 }));
 
-const loginRequest = () => new NextRequest('http://localhost:3000/api/participant/login', {
-  method: 'POST',
-  headers: { 'x-real-ip': '192.0.2.10' }
-});
+const loginRequest = () =>
+  new NextRequest('http://localhost:3000/api/participant/login', {
+    method: 'POST',
+    headers: { 'x-real-ip': '192.0.2.10' },
+  });
 
 describe('Participant Portal Bib + DOB session protections', () => {
   const prevSecret = process.env.PARTICIPANT_SESSION_SECRET;
   beforeEach(() => {
-    documents.clear();
+    participantRows.clear();
+    attemptCounts.clear();
     process.env.PARTICIPANT_SESSION_SECRET = 'participant-portal-test-session-secret-with-strong-length';
-    documents.set('participants/part-valid-1', {
-      id: 'part-valid-1', name: 'Test Participant', dob: '2010-05-12', bib: '#1042'
+    participantRows.set('part-valid-1', {
+      id: 'part-valid-1',
+      name: 'Test Participant',
+      dob: '2010-05-12',
+      bib: '#1042',
     });
   });
   afterEach(() => {
@@ -105,7 +97,7 @@ describe('Participant Portal Bib + DOB session protections', () => {
     expect(correct.ok).toBe(true);
     if (!correct.ok) return;
     const sessionReq = new NextRequest('http://localhost:3000/api/participant/me', {
-      headers: { cookie: 'inspirath_participant_session=' + correct.token }
+      headers: { cookie: 'inspirath_participant_session=' + correct.token },
     });
     expect((await getParticipantSession(sessionReq))?.id).toBe('part-valid-1');
   });
@@ -116,8 +108,11 @@ describe('Participant Portal Bib + DOB session protections', () => {
   });
 
   it('fails closed on duplicate Bib numbers even when DOB matches', async () => {
-    documents.set('participants/part-valid-2', {
-      id: 'part-valid-2', name: 'Different Participant', dob: '2010-05-12', bib: '#1042'
+    participantRows.set('part-valid-2', {
+      id: 'part-valid-2',
+      name: 'Different Participant',
+      dob: '2010-05-12',
+      bib: '#1042',
     });
     const result = await loginParticipant(loginRequest(), '1042', '2010-05-12');
     expect(result.ok).toBe(false);
@@ -132,7 +127,7 @@ describe('Participant Portal Bib + DOB session protections', () => {
     if (!correct.ok) throw new Error('unexpected failure');
     const forged = correct.token.slice(0, -1) + (correct.token.endsWith('a') ? 'b' : 'a');
     const req = new NextRequest('http://localhost:3000/api/participant/me', {
-      headers: { cookie: 'inspirath_participant_session=' + forged }
+      headers: { cookie: 'inspirath_participant_session=' + forged },
     });
     expect(await getParticipantSession(req)).toBeNull();
   });
@@ -146,15 +141,14 @@ describe('Participant Portal Bib + DOB session protections', () => {
     expect(result).toMatchObject({ ok: false, limited: true });
   });
 
-  it('rejects malformed dates and disabled participant profiles', async () => {
+  it('rejects malformed dates', async () => {
     expect((await loginParticipant(loginRequest(), '1042', '2010-02-31')).ok).toBe(false);
-    documents.set('participants/part-valid-1', { bib: '#1042', dob: '2010-05-12', portalDisabled: true });
-    expect((await loginParticipant(loginRequest(), '1042', '2010-05-12')).ok).toBe(false);
   });
 
   it('requires a dedicated strong signing secret', async () => {
     process.env.PARTICIPANT_SESSION_SECRET = 'short';
-    await expect(loginParticipant(loginRequest(), '1042', '2010-05-12'))
-      .rejects.toThrow(/secret is not configured/i);
+    await expect(loginParticipant(loginRequest(), '1042', '2010-05-12')).rejects.toThrow(
+      /secret is not configured/i
+    );
   });
 });

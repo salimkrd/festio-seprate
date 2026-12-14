@@ -1,6 +1,5 @@
 /**
- * Canonical configuration for staff authentication routes.
- * Unified staff authentication replaces legacy /admin/login, /team/login, and /management routes.
+ * Canonical configuration for staff authentication routes (Single-Fest Edition).
  */
 
 export const SUPER_ADMIN_ROUTE = '/super-admin';
@@ -36,20 +35,13 @@ export function buildUnifiedLoginUrl(params?: LoginQueryParams): string {
   return appendLoginQuery(UNIFIED_LOGIN_ROUTE, params);
 }
 
-export function buildFestivalLoginUrl(slug: string, params?: LoginQueryParams): string {
-  return appendLoginQuery(`/${encodeURIComponent(slug)}/login`, params);
+export function buildFestivalLoginUrl(_slug: string, params?: LoginQueryParams): string {
+  return appendLoginQuery(UNIFIED_LOGIN_ROUTE, params);
 }
 
-/**
- * Resolves the canonical login URL for a festival scope (`/{slug}/login`),
- * falling back to `/login` when outside a scoped client festival.
- */
 export function resolveFestivalLoginUrl(
-  scope?: { isLegacyRoot?: boolean; slug?: string | null } | null,
+  _scope?: unknown,
   params?: LoginQueryParams
 ): string {
-  if (scope && !scope.isLegacyRoot && scope.slug) {
-    return buildFestivalLoginUrl(scope.slug, params);
-  }
   return buildUnifiedLoginUrl(params);
 }

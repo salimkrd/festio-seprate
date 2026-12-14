@@ -18,8 +18,8 @@ import {
 import { useFest } from '@/context/FestContext';
 import { FestioLogo } from '@/components/brand/FestioLogo';
 import { WhatsAppEnquiryButton } from '@/components/brand/WhatsAppEnquiryButton';
-import { auth } from '@/lib/firebase/client';
-import { signInWithEmailAndPassword, signOut } from 'firebase/auth';
+import { getSupabaseBrowserClient } from '@/lib/supabase/client';
+import { getSupabaseAccessToken, signOutSupabase } from '@/lib/supabase/clientAuth';
 import { resolveActiveStaffDestination } from '@/lib/activeSessionRedirect';
 import styles from '@/components/landing/landing.module.css';
 
@@ -98,16 +98,30 @@ export function PlatformLoginForm() {
       return;
     }
 
-    if (!auth) {
+    const supabase = getSupabaseBrowserClient();
+    if (!supabase) {
       setError('Authentication service is currently unavailable.');
       return;
     }
 
     setSubmitting(true);
     try {
-      const userCred = await signInWithEmailAndPassword(auth, trimmedEmail, password);
-      const user = userCred.user;
-      const initialIdToken = await user.getIdToken();
+      const { data: signInData, error: signInErr } = await supabase.auth.signInWithPassword({
+        email: trimmedEmail,
+        password,
+      });
+      if (signInErr || !signInData.session?.access_token) {
+        const msg = signInErr?.message || 'Sign-in failed. Please try again.';
+        if (msg.toLowerCase().includes('invalid login credentials')) {
+          setError('Invalid email or password.');
+        } else if (msg.toLowerCase().includes('disabled') || msg.toLowerCase().includes('banned')) {
+          setError('This account has been disabled by administration.');
+        } else {
+          setError(msg);
+        }
+        setSubmitting(false);
+        return;
+      }
 
       const verifyRequest = async (token: string) =>
         fetch('/api/auth/staff-login', {
@@ -119,17 +133,19 @@ export function PlatformLoginForm() {
           body: JSON.stringify({}),
         });
 
-      let res = await verifyRequest(initialIdToken);
+      let res = await verifyRequest(signInData.session.access_token);
       let data = await res.json().catch(() => ({}));
 
       if (res.ok && data.needsTokenRefresh) {
-        const refreshedToken = await user.getIdToken(true);
-        res = await verifyRequest(refreshedToken);
-        data = await res.json().catch(() => ({}));
+        const refreshedToken = await getSupabaseAccessToken(true);
+        if (refreshedToken) {
+          res = await verifyRequest(refreshedToken);
+          data = await res.json().catch(() => ({}));
+        }
       }
 
       if (!res.ok || !data.success || typeof data.redirectUrl !== 'string') {
-        await signOut(auth);
+        await signOutSupabase();
         setCurrentTeamUser(null);
         setError(data.error || 'Access denied: Unable to verify authorization.');
         setSubmitting(false);
@@ -155,23 +171,8 @@ export function PlatformLoginForm() {
       router.replace(data.redirectUrl);
       router.refresh();
     } catch (authErr: unknown) {
-      if (auth) await signOut(auth).catch(() => {});
-      const code =
-        authErr && typeof authErr === 'object' && 'code' in authErr
-          ? String((authErr as { code?: unknown }).code)
-          : '';
-      if (
-        code === 'auth/invalid-credential' ||
-        code === 'auth/wrong-password' ||
-        code === 'auth/user-not-found' ||
-        code === 'auth/invalid-email'
-      ) {
-        setError('Invalid email or password.');
-      } else if (code === 'auth/user-disabled') {
-        setError('This account has been disabled by administration.');
-      } else {
-        setError(authErr instanceof Error ? authErr.message : 'Sign-in failed. Please try again.');
-      }
+      await signOutSupabase();
+      setError(authErr instanceof Error ? authErr.message : 'Sign-in failed. Please try again.');
       setSubmitting(false);
     }
   };

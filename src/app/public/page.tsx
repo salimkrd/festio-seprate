@@ -62,12 +62,11 @@ export default function FestivalPublicHomePage() {
     teamsSyncState,
     resultsSyncState,
     portalUrls,
-    festivalScope,
     scopedHeaders,
   } = useFest();
 
   const t = PUBLIC_I18N[activeLocale];
-  const isLegacy = festivalScope.isLegacyRoot;
+  const isLegacy = true;
 
   // Home page section visibility toggles (theme.publicSections)
   const showHero = isPublicSectionVisible(theme, 'hero');
@@ -91,7 +90,6 @@ export default function FestivalPublicHomePage() {
     if (!showGallery) return;
     let active = true;
     const params = new URLSearchParams({ offset: '0', limit: '8' });
-    if (!festivalScope.isLegacyRoot) params.set('festivalId', festivalScope.festivalId);
     fetch(`/api/gallery?${params.toString()}`, { headers: scopedHeaders(), cache: 'no-store' })
       .then(res => (res.ok ? res.json() : null))
       .then((payload: { images?: PublicGalleryImage[] } | null) => {
@@ -103,7 +101,7 @@ export default function FestivalPublicHomePage() {
     return () => {
       active = false;
     };
-  }, [showGallery, festivalScope.isLegacyRoot, festivalScope.festivalId, scopedHeaders]);
+  }, [showGallery, scopedHeaders]);
 
   // Active Division Tab for Latest Results Gazette
   const [activeDivisionTab, setActiveDivisionTab] = useState<string>('ALL');

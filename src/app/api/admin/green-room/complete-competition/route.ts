@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { AuthService } from '@/services/authService';
 import { CompetitionScheduleService } from '@/services/competitionScheduleService';
-import { resolveApiFestivalScope } from '@/lib/firebase/festivalApiScope';
 import { handleApiError } from '@/lib/apiErrorHelper';
 
 export const runtime = 'nodejs';
@@ -15,14 +14,13 @@ export async function POST(req: NextRequest) {
     }
 
     const operator = await AuthService.assertAdminOrGreenRoom(idToken);
-    const scope = resolveApiFestivalScope(req, operator);
     const body = await req.json().catch(() => ({}));
     const competitionId = typeof body.competitionId === 'string' ? body.competitionId.trim() : '';
     if (!competitionId) {
       return NextResponse.json({ error: 'Validation Error: competitionId is required.' }, { status: 400 });
     }
 
-    const result = await CompetitionScheduleService.completeCompetition(competitionId, operator, scope);
+    const result = await CompetitionScheduleService.completeCompetition(competitionId, operator);
     return NextResponse.json({ success: true, ...result }, { status: 200 });
   } catch (error: unknown) {
     return handleApiError(error);

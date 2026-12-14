@@ -1,18 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { JudgeService } from '@/services/judgeService';
 import { AuthService } from '@/services/authService';
-import { syncWorkloadIdentityToken } from '@/lib/firebase/admin';
-import { resolveApiFestivalScope } from '@/lib/firebase/festivalApiScope';
 import { handleApiError } from '@/lib/apiErrorHelper';
 
-/**
- * Admin-only endpoint to revoke an unsubmitted judge assignment.
- * The service re-verifies the Admin identity and applies the change transactionally.
- */
 export async function POST(req: NextRequest) {
   try {
-    await syncWorkloadIdentityToken();
-
     const authorization = req.headers.get('authorization') || '';
     const adminIdToken = authorization.startsWith('Bearer ')
       ? authorization.slice(7).trim()
@@ -35,14 +27,16 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = resolveApiFestivalScope(req, adminUser);
-    const result = await JudgeService.revokeAssignment(assignmentId, adminIdToken, scope);
+    await AuthService.assertAdmin(adminIdToken);
+    const result = await JudgeService.revokeAssignment(assignmentId, adminIdToken);
 
-    return NextResponse.json({
-      success: true,
-      ...result
-    }, { status: 200 });
+    return NextResponse.json(
+      {
+        success: true,
+        ...result,
+      },
+      { status: 200 }
+    );
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : 'Internal Server Error';
     if (message.includes('Conflict Error')) {

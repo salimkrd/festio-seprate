@@ -1,14 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { AuthService } from '@/services/authService';
 import { PointsLedgerService } from '@/services/pointsLedgerService';
-import { getAdminDb, syncWorkloadIdentityToken } from '@/lib/firebase/admin';
-import { getAdminFestivalDoc, resolveApiFestivalScope } from '@/lib/firebase/festivalApiScope';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import type { CompetitionRankInput } from '@/domain/ledger';
 import type { CompetitionType } from '@/domain/scoring';
 
 export async function POST(req: NextRequest) {
   try {
-    await syncWorkloadIdentityToken();
     const authorization = req.headers.get('authorization') || '';
     const adminIdToken = authorization.startsWith('Bearer ')
       ? authorization.slice(7).trim()
@@ -20,8 +18,9 @@ export async function POST(req: NextRequest) {
     const body: unknown = await req.json();
     const resultIds =
       body && typeof body === 'object' && 'resultIds' in body ? body.resultIds : undefined;
-    const markAnnounced =
-      Boolean(body && typeof body === 'object' && 'markAnnounced' in body && body.markAnnounced === true);
+    const markAnnounced = Boolean(
+      body && typeof body === 'object' && 'markAnnounced' in body && body.markAnnounced === true
+    );
     if (
       !Array.isArray(resultIds) ||
       resultIds.length === 0 ||
@@ -32,44 +31,53 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Validation Error: Provide 1–100 unique result IDs.' }, { status: 400 });
     }
 
-    const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = resolveApiFestivalScope(req, adminUser);
-    const db = getAdminDb();
-    if (!db) {
+    await AuthService.assertAdmin(adminIdToken);
+    const admin = getSupabaseAdmin();
+    if (!admin) {
       return NextResponse.json({ error: 'Database service unavailable.' }, { status: 503 });
     }
 
     const ids = resultIds as string[];
-    const snapshots = await Promise.all(ids.map(id => getAdminFestivalDoc(db, scope, 'results', id).get()));
-    const results = snapshots.map((snapshot, index) => {
-      if (!snapshot.exists) throw new Error(`Validation Error: Result "${ids[index]}" was not found.`);
-      const result = snapshot.data()!;
-      if (!['READY_TO_PUBLISH', 'READY_FOR_REVIEW'].includes(result.resultStatus)) {
-        throw new Error(`Validation Error: Result "${snapshot.id}" is not ready for publication.`);
+    const { data: resultRows } = await admin.from('results').select('*').in('id', ids);
+    const byId = new Map((resultRows || []).map((row) => [row.id, row]));
+
+    const results = ids.map((id) => {
+      const row = byId.get(id);
+      if (!row) throw new Error(`Validation Error: Result "${id}" was not found.`);
+      if (!['READY_TO_PUBLISH', 'READY_FOR_REVIEW'].includes(row.result_status)) {
+        throw new Error(`Validation Error: Result "${row.id}" is not ready for publication.`);
       }
-      if (!Array.isArray(result.ranks) || !result.competitionId || !['SOLO', 'GROUP'].includes(result.type)) {
-        throw new Error(`Validation Error: Result "${snapshot.id}" is incomplete.`);
+      if (!Array.isArray(row.ranks) || !row.competition_id || !['SOLO', 'GROUP'].includes(row.type)) {
+        throw new Error(`Validation Error: Result "${row.id}" is incomplete.`);
       }
       return {
-        resultId: snapshot.id,
+        resultId: row.id,
         competition: {
-          id: result.competitionId as string,
-          code: result.competitionCode || '',
-          name: result.competitionName || '',
-          type: result.type as CompetitionType
+          id: row.competition_id,
+          code: row.competition_code || '',
+          name: row.competition_name || '',
+          type: row.type as CompetitionType,
         },
-        ranks: result.ranks as CompetitionRankInput[],
-        scoringProfileId: typeof result.scoringProfileId === 'string' ? result.scoringProfileId : undefined,
-        scoringProfileVersion: typeof result.scoringProfileVersion === 'number' ? result.scoringProfileVersion : undefined,
+        ranks: row.ranks as unknown as CompetitionRankInput[],
+        scoringProfileId: row.scoring_profile_id || undefined,
+        scoringProfileVersion:
+          typeof row.scoring_profile_version === 'number' ? row.scoring_profile_version : undefined,
       };
     });
 
-    const outcome = await PointsLedgerService.publishResultsPoints({ results, adminIdToken, scope, markAnnounced });
+    const outcome = await PointsLedgerService.publishResultsPoints({
+      results,
+      adminIdToken,
+      markAnnounced,
+    });
     return NextResponse.json(outcome, { status: 200 });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Internal Server Error';
-    const status = message.toLowerCase().includes('unauthorized') ? 401 :
-      message.toLowerCase().includes('validation error') ? 400 : 500;
+    const status = message.toLowerCase().includes('unauthorized')
+      ? 401
+      : message.toLowerCase().includes('validation error')
+        ? 400
+        : 500;
     return NextResponse.json({ error: message }, { status });
   }
 }

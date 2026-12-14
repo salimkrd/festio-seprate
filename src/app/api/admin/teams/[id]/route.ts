@@ -1,8 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { TeamService } from '@/services/teamService';
 import { AuthService } from '@/services/authService';
-import { resolveApiFestivalScope } from '@/lib/firebase/festivalApiScope';
-import { assertNotDemoProtectedTeamMutation } from '@/lib/demoGuard';
 import { handleApiError } from '@/lib/apiErrorHelper';
 
 function extractToken(req: NextRequest, body?: unknown): string {
@@ -34,9 +32,8 @@ export async function GET(
       );
     }
 
-    const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = resolveApiFestivalScope(req, adminUser);
-    const team = await TeamService.getTeam(id, adminIdToken, scope);
+    await AuthService.assertAdmin(adminIdToken);
+    const team = await TeamService.getTeam(id, adminIdToken);
     if (!team) {
       return NextResponse.json({ error: 'Team not found' }, { status: 404 });
     }
@@ -62,19 +59,44 @@ export async function PATCH(
       );
     }
 
-    const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = resolveApiFestivalScope(req, adminUser);
+    await AuthService.assertAdmin(adminIdToken);
 
     if (body.action === 'SET_STATUS') {
-      if (!body.enabled) {
-        assertNotDemoProtectedTeamMutation(scope, id, 'Disabling portal access');
-      }
-      const updated = await TeamService.setTeamStatus(adminIdToken, id, Boolean(body.enabled), scope);
+      const updated = await TeamService.setTeamStatus(adminIdToken, id, Boolean(body.enabled));
       return NextResponse.json({ success: true, team: updated }, { status: 200 });
     }
 
-    const updated = await TeamService.updateTeamInfo(adminIdToken, id, body, scope);
+    const updated = await TeamService.updateTeamInfo(adminIdToken, id, body);
     return NextResponse.json({ success: true, team: updated }, { status: 200 });
+  } catch (err: unknown) {
+    return handleApiError(err);
+  }
+}
+
+export async function DELETE(
+  req: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
+  try {
+    const { id } = await params;
+    const adminIdToken = extractToken(req);
+    if (!adminIdToken) {
+      return NextResponse.json(
+        { error: 'Unauthorized: Missing administrator authentication token.' },
+        { status: 401 }
+      );
+    }
+
+    await AuthService.assertAdmin(adminIdToken);
+    const { getSupabaseAdmin } = await import('@/lib/supabase/admin');
+    const admin = getSupabaseAdmin();
+    if (!admin) {
+      return NextResponse.json({ error: 'Database service unavailable.' }, { status: 503 });
+    }
+
+    const { error } = await admin.from('teams').delete().eq('id', id);
+    if (error) throw new Error(error.message);
+    return NextResponse.json({ success: true, deletedTeamId: id }, { status: 200 });
   } catch (err: unknown) {
     return handleApiError(err);
   }

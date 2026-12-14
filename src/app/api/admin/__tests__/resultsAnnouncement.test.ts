@@ -4,7 +4,7 @@ import { POST as resultActionHandler } from '../results/[id]/route';
 import { POST as bulkPublishHandler } from '../results/publish/route';
 import { AuthService } from '@/services/authService';
 import { PointsLedgerService } from '@/services/pointsLedgerService';
-import { getAdminDb } from '@/lib/firebase/admin';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
 
 vi.mock('@/services/authService', () => ({
   AuthService: {
@@ -26,25 +26,28 @@ vi.mock('@/services/judgeService', () => ({
   },
 }));
 
-vi.mock('@/lib/firebase/admin', () => ({
-  syncWorkloadIdentityToken: vi.fn().mockResolvedValue(null),
-  getAdminDb: vi.fn(),
+vi.mock('@/lib/supabase/admin', () => ({
+  getSupabaseAdmin: vi.fn(),
 }));
 
-function buildMockDb(resultRecord: Record<string, unknown> | null) {
-  const update = vi.fn().mockResolvedValue(undefined);
-  const get = vi.fn().mockResolvedValue(
-    resultRecord
-      ? { exists: true, id: 'res-1', data: () => resultRecord }
-      : { exists: false, id: 'res-1', data: () => undefined }
-  );
-  const docRef = { get, update };
-  const collectionRef = { doc: vi.fn().mockReturnValue(docRef) };
-  const db = {
-    doc: vi.fn().mockReturnValue(docRef),
-    collection: vi.fn().mockReturnValue(collectionRef),
+function buildMockSupabase(resultRow: Record<string, unknown> | null) {
+  const update = vi.fn().mockImplementation((payload: Record<string, unknown>) => ({
+    eq: vi.fn().mockResolvedValue({ data: payload, error: null }),
+  }));
+
+  const maybeSingle = vi.fn().mockResolvedValue({ data: resultRow, error: null });
+  const selectIn = vi.fn().mockResolvedValue({ data: resultRow ? [resultRow] : [], error: null });
+  const selectEq = vi.fn().mockReturnValue({ maybeSingle });
+  const select = vi.fn().mockReturnValue({ eq: selectEq, in: selectIn });
+
+  const admin = {
+    from: vi.fn().mockReturnValue({
+      select,
+      update,
+    }),
   };
-  return { db, update, get };
+
+  return { admin, update };
 }
 
 describe('Admin Results Announcement Tracking API', () => {
@@ -54,8 +57,8 @@ describe('Admin Results Announcement Tracking API', () => {
       uid: 'admin-1',
       email: 'admin@test.com',
       role: 'ADMIN',
-      festivalId: 'fest-1',
-      festivalSlug: 'fest-1',
+      festivalId: 'primary',
+      festivalSlug: 'primary',
     });
   });
 
@@ -69,13 +72,14 @@ describe('Admin Results Announcement Tracking API', () => {
   });
 
   it('rejects ANNOUNCE when result is still READY_FOR_REVIEW', async () => {
-    const { db, update } = buildMockDb({
-      resultStatus: 'READY_FOR_REVIEW',
-      competitionId: 'cmp-1',
+    const { admin, update } = buildMockSupabase({
+      id: 'res-1',
+      result_status: 'READY_FOR_REVIEW',
+      competition_id: 'cmp-1',
       type: 'SOLO',
       ranks: [],
     });
-    vi.mocked(getAdminDb).mockReturnValue(db as unknown as ReturnType<typeof getAdminDb>);
+    vi.mocked(getSupabaseAdmin).mockReturnValue(admin as unknown as ReturnType<typeof getSupabaseAdmin>);
 
     const req = new NextRequest('http://localhost/api/admin/results/res-1', {
       method: 'POST',
@@ -89,13 +93,14 @@ describe('Admin Results Announcement Tracking API', () => {
 
   it('marks READY_TO_PUBLISH and PUBLISHED results as announced with timestamp and actor', async () => {
     for (const status of ['READY_TO_PUBLISH', 'PUBLISHED'] as const) {
-      const { db, update } = buildMockDb({
-        resultStatus: status,
-        competitionId: 'cmp-1',
+      const { admin, update } = buildMockSupabase({
+        id: 'res-1',
+        result_status: status,
+        competition_id: 'cmp-1',
         type: 'SOLO',
         ranks: [],
       });
-      vi.mocked(getAdminDb).mockReturnValue(db as unknown as ReturnType<typeof getAdminDb>);
+      vi.mocked(getSupabaseAdmin).mockReturnValue(admin as unknown as ReturnType<typeof getSupabaseAdmin>);
 
       const req = new NextRequest('http://localhost/api/admin/results/res-1', {
         method: 'POST',
@@ -112,22 +117,23 @@ describe('Admin Results Announcement Tracking API', () => {
       expect(update).toHaveBeenCalledWith(
         expect.objectContaining({
           announced: true,
-          announcedBy: 'admin-1',
-          announcedAt: body.announcedAt,
+          announced_by: 'admin-1',
+          announced_at: body.announcedAt,
         })
       );
     }
   });
 
   it('clears announcement fields on UNANNOUNCE', async () => {
-    const { db, update } = buildMockDb({
-      resultStatus: 'PUBLISHED',
+    const { admin, update } = buildMockSupabase({
+      id: 'res-1',
+      result_status: 'PUBLISHED',
       announced: true,
-      competitionId: 'cmp-1',
+      competition_id: 'cmp-1',
       type: 'SOLO',
       ranks: [],
     });
-    vi.mocked(getAdminDb).mockReturnValue(db as unknown as ReturnType<typeof getAdminDb>);
+    vi.mocked(getSupabaseAdmin).mockReturnValue(admin as unknown as ReturnType<typeof getSupabaseAdmin>);
 
     const req = new NextRequest('http://localhost/api/admin/results/res-1', {
       method: 'POST',
@@ -141,22 +147,23 @@ describe('Admin Results Announcement Tracking API', () => {
     expect(update).toHaveBeenCalledWith(
       expect.objectContaining({
         announced: false,
-        announcedAt: null,
-        announcedBy: null,
+        announced_at: null,
+        announced_by: null,
       })
     );
   });
 
   it('forwards markAnnounced flag during single PUBLISH and bulk publish', async () => {
-    const { db } = buildMockDb({
-      resultStatus: 'READY_TO_PUBLISH',
-      competitionId: 'cmp-1',
-      competitionCode: 'C1',
-      competitionName: 'Speech',
+    const { admin } = buildMockSupabase({
+      id: 'res-1',
+      result_status: 'READY_TO_PUBLISH',
+      competition_id: 'cmp-1',
+      competition_code: 'C1',
+      competition_name: 'Speech',
       type: 'SOLO',
       ranks: [{ registrationId: 'r1', rank: 1, grade: 'A', score: 90 }],
     });
-    vi.mocked(getAdminDb).mockReturnValue(db as unknown as ReturnType<typeof getAdminDb>);
+    vi.mocked(getSupabaseAdmin).mockReturnValue(admin as unknown as ReturnType<typeof getSupabaseAdmin>);
     vi.mocked(PointsLedgerService.publishResultPoints).mockResolvedValue({ success: true, entriesCommitted: 1 });
     vi.mocked(PointsLedgerService.publishResultsPoints).mockResolvedValue({
       success: true,

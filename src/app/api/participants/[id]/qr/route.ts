@@ -1,25 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { AuthService } from '@/services/authService';
 import { QrSignerService } from '@/services/qrSignerService';
-import { getAdminDb, syncWorkloadIdentityToken } from '@/lib/firebase/admin';
-import { getAdminFestivalCollection, getAdminFestivalDoc, resolveApiFestivalScope } from '@/lib/firebase/festivalApiScope';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
+import { rowToRegistrationRecord } from '@/lib/supabase/mappers';
 import { handleApiError } from '@/lib/apiErrorHelper';
 import { countParticipantRegisteredCompetitions } from '@/domain/registrationCounts';
 
-/**
- * Server-Authoritative Cryptographic Participant QR Issuance Endpoint
- * 
- * Enforces:
- * 1. Multi-factor session verification via Firebase ID Token.
- * 2. Strict RBAC & Ownership: ONLY Chief Admin or the participant's assigned Team Manager can issue/retrieve QR credentials.
- * 3. Never leaks cryptographic signing secrets to client or network.
- */
 export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    await syncWorkloadIdentityToken();
     const authHeader = req.headers.get('authorization') || '';
     const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
 
@@ -38,29 +29,27 @@ export async function GET(
       );
     }
 
-    const caller = await AuthService.verifySession(idToken);
-    const scope = resolveApiFestivalScope(req, caller);
-
-    const db = getAdminDb();
-    if (!db) {
+    await AuthService.verifySession(idToken);
+    const admin = getSupabaseAdmin();
+    if (!admin) {
       return NextResponse.json(
-        { error: 'Database Unavailable: Could not connect to authoritative Firestore.' },
+        { error: 'Database Unavailable: Could not connect to database.' },
         { status: 503 }
       );
     }
 
-    // 1. Fetch participant document to determine team ownership
-    const partDoc = await getAdminFestivalDoc(db, scope, 'participants', participantId).get();
-    if (!partDoc.exists) {
-      return NextResponse.json(
-        { error: `Participant "${participantId}" not found.` },
-        { status: 404 }
-      );
+    const { data: partRow } = await admin
+      .from('participants')
+      .select('id, team_id, bib')
+      .eq('id', participantId)
+      .maybeSingle();
+
+    if (!partRow) {
+      return NextResponse.json({ error: `Participant "${participantId}" not found.` }, { status: 404 });
     }
 
-    const partData = partDoc.data()!;
-    const teamId = partData.teamId || '';
-    const bib = partData.bib || '';
+    const teamId = partRow.team_id || '';
+    const bib = partRow.bib || '';
 
     if (!bib) {
       return NextResponse.json(
@@ -69,39 +58,28 @@ export async function GET(
       );
     }
 
-    // 2. Strict Authorization Guard: Admin or matching Team Manager only
-    await AuthService.assertTeamManager(idToken, teamId, scope);
+    await AuthService.assertTeamManager(idToken, teamId);
 
-    // 3. Count unique active competition registrations from the authoritative registration records.
-    const regsCol = getAdminFestivalCollection(db, scope, 'registrations');
-    const [soloRegistrations, leaderRegistrations, groupMemberRegistrations, legacyGroupRegistrations] = await Promise.all([
-      regsCol.where('participantId', '==', participantId).get(),
-      regsCol.where('groupLeaderId', '==', participantId).get(),
-      regsCol.where('groupMemberIds', 'array-contains', participantId).get(),
-      regsCol.where('groupMembers', 'array-contains', participantId).get()
-    ]);
-    const registrationDocs = new Map<string, FirebaseFirestore.QueryDocumentSnapshot>();
-    [...soloRegistrations.docs, ...leaderRegistrations.docs, ...groupMemberRegistrations.docs, ...legacyGroupRegistrations.docs]
-      .forEach(registration => registrationDocs.set(registration.id, registration));
-    const registeredCompetitionsCount = countParticipantRegisteredCompetitions(
-      Array.from(registrationDocs.values(), registration => registration.data()),
-      participantId
-    );
+    const { data: regRows } = await admin.from('registrations').select('*');
+    const mappedRegs = (regRows || []).map((row) => rowToRegistrationRecord(row));
+    const registeredCompetitionsCount = countParticipantRegisteredCompetitions(mappedRegs, participantId);
 
-    // 4. Cryptographically sign QR credentials using the private server secret
     const { token, payload, compactPayload } = QrSignerService.signParticipantQr(participantId, bib);
 
-    return NextResponse.json({
-      success: true,
-      participantId,
-      bib,
-      token,
-      payload,
-      compactPayload,
-      qrPayload: payload,
-      registeredCompetitionsCount
-    });
-  } catch (error) {
-    return handleApiError(error);
+    return NextResponse.json(
+      {
+        success: true,
+        participantId,
+        bib,
+        token,
+        payload,
+        compactPayload,
+        qrPayload: payload,
+        registeredCompetitionsCount,
+      },
+      { status: 200 }
+    );
+  } catch (err: unknown) {
+    return handleApiError(err);
   }
 }

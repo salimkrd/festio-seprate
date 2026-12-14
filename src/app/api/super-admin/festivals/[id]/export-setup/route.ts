@@ -4,19 +4,15 @@ import { mapSuperAdminRouteError, requireSuperAdminFestivalContext } from '../_h
 
 export const runtime = 'nodejs';
 
-/**
- * GET: Exports any festival's setup (Categories, Teams, Competitions, Participants)
- * as an import-ready 4-sheet .xlsx workbook without marks, results, or manager credentials.
- */
 export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
     const { id } = await params;
-    const { festival, scope } = await requireSuperAdminFestivalContext(req, id);
+    const { festival } = await requireSuperAdminFestivalContext(req, id);
 
-    const { workbook } = await FestivalSetupExportService.exportFestivalSetupWorkbook(scope);
+    const { workbook } = await FestivalSetupExportService.exportFestivalSetupWorkbook();
     const buffer = await FestivalSetupExportService.workbookToBuffer(workbook);
 
     const safeSlug = (festival.slug || festival.id).replace(/[^a-zA-Z0-9_-]+/g, '-');

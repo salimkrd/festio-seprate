@@ -1,6 +1,4 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { syncWorkloadIdentityToken } from '@/lib/firebase/admin';
-import { resolveFestivalScope, type FestivalScopeTarget } from '@/lib/firebase/festivalScope';
 import { AuthService, type VerifiedUserContext } from '@/services/authService';
 import { FestivalService } from '@/services/festivalService';
 import type { FestivalRecord } from '@/types/fest';
@@ -24,9 +22,7 @@ export async function requireSuperAdminFestivalContext(
 ): Promise<{
   superAdmin: VerifiedUserContext;
   festival: FestivalRecord;
-  scope: FestivalScopeTarget;
 }> {
-  await syncWorkloadIdentityToken().catch(() => {});
   const idToken = extractBearerToken(req);
   if (!idToken) {
     throw new RouteHttpError(401, 'Unauthorized: Missing Super Admin authentication token.');
@@ -46,7 +42,6 @@ export async function requireSuperAdminFestivalContext(
   return {
     superAdmin,
     festival,
-    scope: resolveFestivalScope(festival),
   };
 }
 

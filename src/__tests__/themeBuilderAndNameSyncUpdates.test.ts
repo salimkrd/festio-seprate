@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   validatePublicThemePatch,
   validateThemeBuilderSections,
@@ -16,7 +16,6 @@ import {
   resolveResponsivePosition,
 } from '@/domain/publicI18n';
 import { syncParticipantNameAcrossFestival } from '@/services/participantService';
-import type { FestivalScopeTarget } from '@/lib/firebase/festivalScope';
 
 describe('Theme Builder & Mobile Gallery Icon Updates', () => {
   it('validates and clamps ribbon X/Y position offsets globally and per strip', () => {
@@ -468,172 +467,182 @@ describe('Theme Builder & Mobile Gallery Icon Updates', () => {
 });
 
 describe('Participant Name Propagation Across Fest', () => {
-  it('propagates updated participant name to registrations, greenRoomAssignments, results, and pointsLedger', async () => {
-    type DocStore = Record<string, Record<string, Record<string, unknown>>>;
-    const store: DocStore = {
-      registrations: {
-        'reg-solo': {
-          participantId: 'part-1',
-          participantName: 'Old Name',
-          competitionId: 'comp-solo',
+  it('propagates updated participant name across registrations, green_room_assignments, results, and points_ledger', async () => {
+    const { getSupabaseAdmin } = await import('@/lib/supabase/admin');
+    type TableStore = Record<string, Array<Record<string, unknown>>>;
+    const store: TableStore = {
+      registrations: [
+        {
+          id: 'reg-solo',
+          participant_id: 'part-1',
+          group_leader_id: null,
+          participant_name: 'Old Name',
+          competition_id: 'comp-solo',
           type: 'SOLO',
+          group_member_ids: [],
+          group_member_snapshots: [],
         },
-        'reg-group-leader': {
-          groupLeaderId: 'part-1',
-          participantName: 'Old Name & Team',
-          competitionId: 'comp-group',
+        {
+          id: 'reg-group-leader',
+          participant_id: null,
+          group_leader_id: 'part-1',
+          participant_name: 'Old Name & Team',
+          competition_id: 'comp-group',
           type: 'GROUP',
-          groupMemberIds: ['part-2'],
-          groupMemberSnapshots: [{ id: 'part-2', name: 'Teammate', bib: '#102' }],
+          group_member_ids: ['part-2'],
+          group_member_snapshots: [{ id: 'part-2', name: 'Teammate', bib: '#102' }],
         },
-        'reg-group-member': {
-          groupLeaderId: 'part-2',
-          participantName: 'Teammate & Team',
-          competitionId: 'comp-group-2',
+        {
+          id: 'reg-group-member',
+          participant_id: null,
+          group_leader_id: 'part-2',
+          participant_name: 'Teammate & Team',
+          competition_id: 'comp-group-2',
           type: 'GROUP',
-          groupMemberIds: ['part-1'],
-          groupMemberSnapshots: [{ id: 'part-1', name: 'Old Name', bib: '#101' }],
+          group_member_ids: ['part-1'],
+          group_member_snapshots: [{ id: 'part-1', name: 'Old Name', bib: '#101' }],
         },
-      },
-      greenRoomAssignments: {
-        'comp-solo_reg-solo': {
-          competitionId: 'comp-solo',
-          registrationId: 'reg-solo',
-          participantId: 'part-1',
-          participantName: 'Old Name',
-          participantNameSnapshot: 'Old Name',
+      ],
+      green_room_assignments: [
+        {
+          id: 'comp-solo_reg-solo',
+          competition_id: 'comp-solo',
+          registration_id: 'reg-solo',
+          participant_id: 'part-1',
+          group_leader_id: null,
+          participant_name: 'Old Name',
+          participant_name_snapshot: 'Old Name',
           type: 'SOLO',
+          group_member_ids: [],
+          group_members: [],
+          group_member_snapshots: [],
         },
-        'comp-group_reg-group-leader': {
-          competitionId: 'comp-group',
-          registrationId: 'reg-group-leader',
-          groupLeaderId: 'part-1',
-          participantName: 'Old Name & Team',
-          participantNameSnapshot: 'Old Name & Team',
+        {
+          id: 'comp-group_reg-group-leader',
+          competition_id: 'comp-group',
+          registration_id: 'reg-group-leader',
+          participant_id: null,
+          group_leader_id: 'part-1',
+          participant_name: 'Old Name & Team',
+          participant_name_snapshot: 'Old Name & Team',
           type: 'GROUP',
+          group_member_ids: [],
+          group_members: [],
+          group_member_snapshots: [],
         },
-        'comp-group-2_reg-group-member': {
-          competitionId: 'comp-group-2',
-          registrationId: 'reg-group-member',
-          groupLeaderId: 'part-2',
-          participantName: 'Teammate & Team',
-          participantNameSnapshot: 'Teammate & Team',
+        {
+          id: 'comp-group-2_reg-group-member',
+          competition_id: 'comp-group-2',
+          registration_id: 'reg-group-member',
+          participant_id: null,
+          group_leader_id: 'part-2',
+          participant_name: 'Teammate & Team',
+          participant_name_snapshot: 'Teammate & Team',
           type: 'GROUP',
-          groupMemberIds: ['part-1'],
-          groupMemberSnapshots: [{ id: 'part-1', name: 'Old Name', bib: '#101' }],
+          group_member_ids: ['part-1'],
+          group_members: [],
+          group_member_snapshots: [{ id: 'part-1', name: 'Old Name', bib: '#101' }],
         },
-      },
-      results: {
-        'res-comp-solo': {
-          competitionId: 'comp-solo',
+      ],
+      results: [
+        {
+          id: 'res-comp-solo',
+          competition_id: 'comp-solo',
           type: 'SOLO',
           ranks: [
             { registrationId: 'reg-solo', candidateName: 'Old Name', rank: 1 },
             { registrationId: 'reg-other', candidateName: 'Other Person', rank: 2 },
           ],
         },
-        'res-comp-group': {
-          competitionId: 'comp-group',
+        {
+          id: 'res-comp-group',
+          competition_id: 'comp-group',
           type: 'GROUP',
           ranks: [
             { registrationId: 'reg-group-leader', candidateName: 'Old Name & Team', rank: 1 },
           ],
         },
-      },
-      pointsLedger: {
-        'res-comp-solo_reg-solo': {
-          registrationId: 'reg-solo',
-          competitionType: 'SOLO',
-          candidateName: 'Old Name',
+      ],
+      points_ledger: [
+        {
+          id: 'res-comp-solo_reg-solo',
+          registration_id: 'reg-solo',
+          competition_type: 'SOLO',
+          candidate_name: 'Old Name',
         },
-        'res-comp-group_reg-group-leader': {
-          registrationId: 'reg-group-leader',
-          competitionType: 'GROUP',
-          candidateName: 'Old Name & Team',
+        {
+          id: 'res-comp-group_reg-group-leader',
+          registration_id: 'reg-group-leader',
+          competition_type: 'GROUP',
+          candidate_name: 'Old Name & Team',
         },
-      },
+      ],
     };
 
-    const makeDocRef = (colName: string, docId: string) => ({
-      id: docId,
-      path: `${colName}/${docId}`,
-    });
-
-    const matchesFilter = (doc: Record<string, unknown>, field: string, op: string, val: unknown): boolean => {
-      const current = doc[field];
-      if (op === '==') return current === val;
-      if (op === 'array-contains') return Array.isArray(current) && current.includes(val);
-      if (op === 'in') return Array.isArray(val) && val.includes(current);
-      return false;
-    };
-
-    const mockDb = {
-      collection: (colName: string) => ({
-        where: (field: string, op: string, val: unknown) => ({
-          get: async () => {
-            const col = store[colName] || {};
-            const docs = Object.entries(col)
-              .filter(([, data]) => matchesFilter(data, field, op, val))
-              .map(([id, data]) => ({
-                id,
-                ref: makeDocRef(colName, id),
-                data: () => data,
-              }));
-            return { docs };
-          },
-        }),
-        get: async () => {
-          const col = store[colName] || {};
-          const docs = Object.entries(col).map(([id, data]) => ({
-            id,
-            ref: makeDocRef(colName, id),
-            data: () => data,
-          }));
-          return { docs };
+    const makeBuilder = (tableName: string) => {
+      let pendingUpdate: Record<string, unknown> | null = null;
+      let filtered = [...(store[tableName] || [])];
+      const builder = {
+        select: () => builder,
+        in: (col: string, vals: unknown[]) => {
+          filtered = filtered.filter((r) => vals.includes(r[col]));
+          return builder;
         },
-      }),
-      batch: () => {
-        const ops: Array<{ col: string; id: string; data: Record<string, unknown> }> = [];
-        return {
-          update: (ref: { path: string }, data: Record<string, unknown>) => {
-            const [col, id] = ref.path.split('/');
-            ops.push({ col, id, data });
-          },
-          commit: async () => {
-            for (const op of ops) {
-              store[op.col][op.id] = { ...store[op.col][op.id], ...op.data };
+        update: (patch: Record<string, unknown>) => {
+          pendingUpdate = patch;
+          return builder;
+        },
+        eq: (col: string, val: unknown) => {
+          if (pendingUpdate) {
+            for (const row of store[tableName] || []) {
+              if (row[col] === val) Object.assign(row, pendingUpdate);
             }
-          },
-        };
-      },
-    } as unknown as FirebaseFirestore.Firestore;
+            return Promise.resolve({ error: null });
+          }
+          filtered = filtered.filter((r) => r[col] === val);
+          return builder;
+        },
+        then: (resolve: (val: { data: Array<Record<string, unknown>>; error: null }) => void) =>
+          Promise.resolve({ data: filtered, error: null }).then(resolve),
+      };
+      return builder;
+    };
 
-    const scope: FestivalScopeTarget = { festivalId: 'default', isLegacyRoot: true };
+    const spy = vi.spyOn({ getSupabaseAdmin }, 'getSupabaseAdmin');
+    void spy;
 
-    await syncParticipantNameAcrossFestival(mockDb, scope, 'part-1', 'Updated New Name');
+    const adminMod = await import('@/lib/supabase/admin');
+    vi.spyOn(adminMod, 'getSupabaseAdmin').mockReturnValue({
+      from: (table: string) => makeBuilder(table),
+    } as unknown as ReturnType<typeof getSupabaseAdmin>);
 
-    expect(store.registrations['reg-solo'].participantName).toBe('Updated New Name');
-    expect(store.registrations['reg-group-leader'].participantName).toBe('Updated New Name & Team');
-    expect(
-      (store.registrations['reg-group-member'].groupMemberSnapshots as Array<{ id: string; name: string }>)[0].name
-    ).toBe('Updated New Name');
+    await syncParticipantNameAcrossFestival('part-1', 'Updated New Name');
 
-    expect(store.greenRoomAssignments['comp-solo_reg-solo'].participantName).toBe('Updated New Name');
-    expect(store.greenRoomAssignments['comp-solo_reg-solo'].participantNameSnapshot).toBe('Updated New Name');
-    expect(store.greenRoomAssignments['comp-group_reg-group-leader'].participantName).toBe('Updated New Name & Team');
-    expect(store.greenRoomAssignments['comp-group_reg-group-leader'].participantNameSnapshot).toBe('Updated New Name & Team');
-    expect(
-      (store.greenRoomAssignments['comp-group-2_reg-group-member'].groupMemberSnapshots as Array<{ id: string; name: string }>)[0].name
-    ).toBe('Updated New Name');
+    const regSolo = store.registrations.find((r) => r.id === 'reg-solo')!;
+    const regGroupLeader = store.registrations.find((r) => r.id === 'reg-group-leader')!;
+    const regGroupMember = store.registrations.find((r) => r.id === 'reg-group-member')!;
+    expect(regSolo.participant_name).toBe('Updated New Name');
+    expect(regGroupLeader.participant_name).toBe('Updated New Name & Team');
+    expect((regGroupMember.group_member_snapshots as Array<{ id: string; name: string }>)[0].name).toBe('Updated New Name');
 
-    const soloRanks = store.results['res-comp-solo'].ranks as Array<{ registrationId: string; candidateName: string }>;
-    expect(soloRanks[0].candidateName).toBe('Updated New Name');
-    expect(soloRanks[1].candidateName).toBe('Other Person');
+    const grSolo = store.green_room_assignments.find((r) => r.id === 'comp-solo_reg-solo')!;
+    const grLeader = store.green_room_assignments.find((r) => r.id === 'comp-group_reg-group-leader')!;
+    const grMember = store.green_room_assignments.find((r) => r.id === 'comp-group-2_reg-group-member')!;
+    expect(grSolo.participant_name).toBe('Updated New Name');
+    expect(grSolo.participant_name_snapshot).toBe('Updated New Name');
+    expect(grLeader.participant_name).toBe('Updated New Name & Team');
+    expect(grLeader.participant_name_snapshot).toBe('Updated New Name & Team');
+    expect((grMember.group_member_snapshots as Array<{ id: string; name: string }>)[0].name).toBe('Updated New Name');
 
-    const groupRanks = store.results['res-comp-group'].ranks as Array<{ registrationId: string; candidateName: string }>;
-    expect(groupRanks[0].candidateName).toBe('Updated New Name & Team');
+    const resSolo = store.results.find((r) => r.id === 'res-comp-solo')!;
+    const resGroup = store.results.find((r) => r.id === 'res-comp-group')!;
+    expect((resSolo.ranks as Array<{ candidateName: string }>)[0].candidateName).toBe('Updated New Name');
+    expect((resSolo.ranks as Array<{ candidateName: string }>)[1].candidateName).toBe('Other Person');
+    expect((resGroup.ranks as Array<{ candidateName: string }>)[0].candidateName).toBe('Updated New Name & Team');
 
-    expect(store.pointsLedger['res-comp-solo_reg-solo'].candidateName).toBe('Updated New Name');
-    expect(store.pointsLedger['res-comp-group_reg-group-leader'].candidateName).toBe('Updated New Name & Team');
+    const ledgerSolo = store.points_ledger.find((r) => r.id === 'res-comp-solo_reg-solo')!;
+    const ledgerGroup = store.points_ledger.find((r) => r.id === 'res-comp-group_reg-group-leader')!;
+    expect(ledgerSolo.candidate_name).toBe('Updated New Name');
+    expect(ledgerGroup.candidate_name).toBe('Updated New Name & Team');
   });
 });

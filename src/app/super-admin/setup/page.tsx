@@ -5,8 +5,7 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { ShieldCheck, Mail, Lock, User, KeyRound, Loader2, AlertCircle, CheckCircle2, ArrowLeft } from 'lucide-react';
 import { FestioLogo } from '@/components/brand/FestioLogo';
-import { auth } from '@/lib/firebase/client';
-import { signInWithEmailAndPassword } from 'firebase/auth';
+import { getSupabaseBrowserClient } from '@/lib/supabase/client';
 import styles from '@/components/landing/landing.module.css';
 
 export default function SuperAdminSetupPage() {
@@ -64,8 +63,12 @@ export default function SuperAdminSetupPage() {
         throw new Error(data.error || 'Super Admin setup failed.');
       }
 
-      if (auth) {
-        await signInWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
+      const supabase = getSupabaseBrowserClient();
+      if (supabase) {
+        await supabase.auth.signInWithPassword({
+          email: email.trim().toLowerCase(),
+          password,
+        });
       }
 
       setSuccess(`Super Admin "${data.email}" created! Redirecting to /super-admin...`);

@@ -1,11 +1,10 @@
 'use client';
 
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { AdminLayout } from '@/components/layout/AdminLayout';
 import { useFest } from '@/context/FestContext';
-import { db, auth } from '@/lib/firebase/client';
-import { onAuthStateChanged } from 'firebase/auth';
-import { query, where, onSnapshot } from 'firebase/firestore';
+import { getSupabaseBrowserClient } from '@/lib/supabase/client';
+import { getSupabaseAccessToken } from '@/lib/supabase/clientAuth';
 import { GreenRoomScanner } from '@/components/domain/GreenRoomScanner';
 import { GreenRoomCodeSlip } from '@/components/domain/GreenRoomCodeSlip';
 import { GreenRoomCodeReveal } from '@/components/domain/GreenRoomCodeReveal';
@@ -27,7 +26,7 @@ import {
 } from 'lucide-react';
 
 export default function GreenRoomPage() {
-  const { competitions, registrations, registrationsSyncState, participants, schedules, festCol, scopedHeaders } = useFest();
+  const { competitions, registrations, registrationsSyncState, participants, schedules, scopedHeaders } = useFest();
 
   const [selectedCompId, setSelectedCompId] = useState<string>('');
   const [competitionSearch, setCompetitionSearch] = useState<string>('');
@@ -80,23 +79,44 @@ export default function GreenRoomPage() {
   }, [competitionPickerOpen]);
 
   // Restrict staff provisioning UI to Chief Administrator. The API separately
-  // enforces this permission using authoritative Firestore role validation.
+  // enforces this permission using authoritative Postgres role validation.
   useEffect(() => {
-    if (!auth) return;
+    const supabase = getSupabaseBrowserClient();
+    if (!supabase) return;
     let active = true;
-    const unsubscribe = onAuthStateChanged(auth, async user => {
-      if (!user) {
+
+    const checkStaffRole = async (token?: string | null) => {
+      if (!token) {
         if (active) setCanProvisionStaff(false);
         return;
       }
       try {
-        const token = await user.getIdTokenResult();
-        if (active) setCanProvisionStaff(token.claims.role === 'ADMIN' || token.claims.role === 'SUPER_ADMIN');
+        const res = await fetch('/api/auth/staff-login', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({}),
+          cache: 'no-store',
+        });
+        const data = await res.json().catch(() => ({}));
+        if (active) {
+          setCanProvisionStaff(data?.role === 'ADMIN' || data?.role === 'SUPER_ADMIN');
+        }
       } catch {
         if (active) setCanProvisionStaff(false);
       }
+    };
+
+    void getSupabaseAccessToken().then(checkStaffRole);
+    const { data: authSub } = supabase.auth.onAuthStateChange((_event, session) => {
+      void checkStaffRole(session?.access_token ?? null);
     });
-    return () => { active = false; unsubscribe(); };
+    return () => {
+      active = false;
+      authSub.subscription.unsubscribe();
+    };
   }, []);
 
   const effectiveCompId = useMemo(() => {
@@ -126,33 +146,62 @@ export default function GreenRoomPage() {
     return registrations.filter(r => r.competitionId === selectedCompetition.id && r.status === 'APPROVED');
   }, [registrations, selectedCompetition]);
 
-  // Realtime subscription to greenRoomAssignments for selected competition
-  useEffect(() => {
-    if (!effectiveCompId || !db) return;
-
-    const q = query(
-      festCol(db, 'greenRoomAssignments'),
-      where('competitionId', '==', effectiveCompId)
-    );
-
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        const items = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as FirestoreGreenRoomAssignment));
-        items.sort((a, b) => (a.codeIndex ?? 0) - (b.codeIndex ?? 0));
-        setRoster(items);
-        setLoadingRoster(false);
-      },
-      (error) => {
-        console.warn('[GreenRoomPage] onSnapshot error:', error);
-        setRoster([]);
-        setLoadingRoster(false);
-        setFeedbackMessage({ type: 'error', text: `Could not load the Green Room lineup: ${error.message}` });
+  const loadRoster = useCallback(async (compId: string) => {
+    const token = await getSupabaseAccessToken();
+    if (!token) return;
+    try {
+      const res = await fetch(`/api/admin/green-room/roster?competitionId=${encodeURIComponent(compId)}`, {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: 'no-store',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Could not load Green Room lineup.');
       }
-    );
+      const items = Array.isArray(data.roster) ? (data.roster as FirestoreGreenRoomAssignment[]) : [];
+      items.sort((a, b) => (a.codeIndex ?? 0) - (b.codeIndex ?? 0));
+      setRoster(items);
+      setLoadingRoster(false);
+    } catch (error) {
+      console.warn('[GreenRoomPage] loadRoster error:', error);
+      setRoster([]);
+      setLoadingRoster(false);
+      setFeedbackMessage({
+        type: 'error',
+        text: `Could not load the Green Room lineup: ${error instanceof Error ? error.message : 'Unknown error'}`,
+      });
+    }
+  }, []);
 
-    return () => unsubscribe();
-  }, [effectiveCompId, festCol]);
+  // Realtime subscription to green_room_assignments for selected competition
+  useEffect(() => {
+    if (!effectiveCompId) return;
+    setLoadingRoster(true);
+    void loadRoster(effectiveCompId);
+
+    const supabase = getSupabaseBrowserClient();
+    if (!supabase) return;
+
+    const channel = supabase
+      .channel(`green-room-roster-${effectiveCompId}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'green_room_assignments',
+          filter: `competition_id=eq.${effectiveCompId}`,
+        },
+        () => {
+          void loadRoster(effectiveCompId);
+        }
+      )
+      .subscribe();
+
+    return () => {
+      void supabase.removeChannel(channel);
+    };
+  }, [effectiveCompId, loadRoster]);
 
   // Candidate matches for manual search (supports solo contestants as well as group leaders & members)
   const searchResults = useMemo(() => {
@@ -221,8 +270,9 @@ export default function GreenRoomPage() {
 
   // Helper to get auth ID token
   const getIdToken = async (): Promise<string> => {
-    if (!auth?.currentUser) throw new Error('Not authenticated.');
-    return auth.currentUser.getIdToken();
+    const token = await getSupabaseAccessToken();
+    if (!token) throw new Error('Not authenticated.');
+    return token;
   };
 
   // Perform check-in through the same authoritative flow for QR and Manual Lookup.

@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/Button';
 import { Printer, Download, Palette, Check } from 'lucide-react';
 import { exportDigitalIdAsPng } from '@/utils/canvasExport';
 import QRCode from 'qrcode';
-import { auth } from '@/lib/firebase/client';
+import { getSupabaseAccessToken } from '@/lib/supabase/clientAuth';
 import { isStockPhotoPlaceholder } from '@/components/domain/ParticipantPhoto';
 import { useSafeFest, defaultTheme } from '@/context/FestContext';
 import { IdCardBadge } from '@/components/domain/IdCardBadge';
@@ -110,8 +110,7 @@ export const DigitalIdCard: React.FC<DigitalIdCardProps> = ({
 
     const fetchQrBadge = async () => {
       try {
-        const idToken = authMode === 'firebase' && auth?.currentUser
-          ? await auth.currentUser.getIdToken() : '';
+        const idToken = authMode === 'firebase' ? await getSupabaseAccessToken() : '';
         if (authMode === 'firebase' && !idToken) {
           throw new Error('Authentication required to retrieve participant accreditation badge.');
         }
@@ -195,7 +194,7 @@ export const DigitalIdCard: React.FC<DigitalIdCardProps> = ({
       const photoUrl = participant.photoUrl?.trim();
       if (photoUrl && !isStockPhotoPlaceholder(photoUrl)) {
         const idToken = authMode === 'firebase'
-          ? await auth?.currentUser?.getIdToken()
+          ? await getSupabaseAccessToken()
           : undefined;
         if (authMode === 'firebase' && !idToken) {
           throw new Error('Please sign in again to download this participant photo.');

@@ -1,10 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getAdminDb, syncWorkloadIdentityToken } from '@/lib/firebase/admin';
-import { getAdminFestivalCollection, getAdminFestivalDoc, resolveApiFestivalScope } from '@/lib/firebase/festivalApiScope';
+import { getSupabaseAdmin } from '@/lib/supabase/admin';
+import { rowToCategoryRecord } from '@/lib/supabase/mappers';
 import { AuthService } from '@/services/authService';
 import { handleApiError } from '@/lib/apiErrorHelper';
 import { type CategoryChestConfigLike } from '@/domain/chestNumbering';
-import { rebalanceCategoriesInFirestore } from '@/lib/categoryChestSync';
+import { rebalanceCategoriesInSupabase } from '@/lib/categoryChestSync';
 
 function extractToken(req: NextRequest, body?: unknown): string {
   const authorization = req.headers.get('authorization') || '';
@@ -22,7 +22,6 @@ function extractToken(req: NextRequest, body?: unknown): string {
 
 export async function GET(req: NextRequest) {
   try {
-    await syncWorkloadIdentityToken();
     const adminIdToken = extractToken(req);
     if (!adminIdToken) {
       return NextResponse.json(
@@ -31,19 +30,15 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = resolveApiFestivalScope(req, adminUser);
-
-    const db = getAdminDb();
-    if (!db) {
-      return NextResponse.json(
-        { error: 'Database service unavailable.' },
-        { status: 503 }
-      );
+    await AuthService.assertAdmin(adminIdToken);
+    const admin = getSupabaseAdmin();
+    if (!admin) {
+      return NextResponse.json({ error: 'Database service unavailable.' }, { status: 503 });
     }
 
-    const snap = await getAdminFestivalCollection(db, scope, 'categories').get();
-    const categories = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    const { data, error } = await admin.from('categories').select('*');
+    if (error) throw new Error(error.message);
+    const categories = (data || []).map((row) => rowToCategoryRecord(row));
     return NextResponse.json({ success: true, categories }, { status: 200 });
   } catch (error) {
     return handleApiError(error);
@@ -52,7 +47,6 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    await syncWorkloadIdentityToken();
     let body: Record<string, unknown> = {};
     try {
       body = await req.json();
@@ -71,8 +65,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const adminUser = await AuthService.assertAdmin(adminIdToken);
-    const scope = resolveApiFestivalScope(req, adminUser);
+    await AuthService.assertAdmin(adminIdToken);
 
     const name = typeof body.name === 'string' ? body.name.trim() : '';
     const code = typeof body.code === 'string' ? body.code.trim().toUpperCase() : '';
@@ -83,7 +76,6 @@ export async function POST(req: NextRequest) {
         { status: 400 }
       );
     }
-
     if (!code) {
       return NextResponse.json(
         { error: 'Validation Error: Category code is required.' },
@@ -91,19 +83,17 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const db = getAdminDb();
-    if (!db) {
-      return NextResponse.json(
-        { error: 'Database service unavailable.' },
-        { status: 503 }
-      );
+    const admin = getSupabaseAdmin();
+    if (!admin) {
+      return NextResponse.json({ error: 'Database service unavailable.' }, { status: 503 });
     }
 
-    // Check code uniqueness and resolve chest number starting block
-    const categoriesCol = getAdminFestivalCollection(db, scope, 'categories');
-    const allCatsSnap = await categoriesCol.get();
-    const existingCats = allCatsSnap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<CategoryChestConfigLike, 'id'>) }));
-    if (existingCats.some(c => String(c.code || '').trim().toUpperCase() === code)) {
+    const { data: catRows } = await admin.from('categories').select('*');
+    const existingCats = (catRows || []).map(
+      (row) => rowToCategoryRecord(row) as unknown as Omit<CategoryChestConfigLike, 'id'> & { id: string; code: string }
+    );
+
+    if (existingCats.some((c) => String(c.code || '').trim().toUpperCase() === code)) {
       return NextResponse.json(
         { error: `Validation Error: A category with code "${code}" already exists.` },
         { status: 400 }
@@ -132,7 +122,7 @@ export async function POST(req: NextRequest) {
           { status: 400 }
         );
       }
-      if (existingCats.some(c => Number(c.chestNumberStart) === parsedStart)) {
+      if (existingCats.some((c) => Number(c.chestNumberStart) === parsedStart)) {
         return NextResponse.json(
           { error: `Validation Error: Chest number start ${parsedStart} is already used by another category.` },
           { status: 400 }
@@ -141,12 +131,30 @@ export async function POST(req: NextRequest) {
       chestNumberStart = parsedStart;
     }
 
-    const id = typeof body.id === 'string' && body.id.trim()
-      ? body.id.trim()
-      : 'cat-' + Date.now().toString(36) + '-' + Math.random().toString(36).substring(2, 6);
+    const id =
+      typeof body.id === 'string' && body.id.trim()
+        ? body.id.trim()
+        : 'cat-' + Date.now().toString(36) + '-' + Math.random().toString(36).substring(2, 6);
 
     const now = new Date().toISOString();
-    const categoryDoc = {
+    const { error: insertErr } = await admin.from('categories').insert({
+      id,
+      name,
+      code,
+      age_range: typeof body.ageRange === 'string' ? body.ageRange.trim() : '',
+      class_range: typeof body.classRange === 'string' ? body.classRange.trim() : '',
+      eligibility: typeof body.eligibility === 'string' ? body.eligibility.trim() : '',
+      status: body.status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
+      participant_eligibility: participantEligibility,
+      chest_number_mode: chestNumberMode,
+      chest_number_start: chestNumberStart ?? null,
+      created_at: now,
+      updated_at: now,
+    });
+    if (insertErr) throw new Error(insertErr.message);
+
+    const categories = await rebalanceCategoriesInSupabase(admin);
+    const createdCategory = categories.find((c) => c.id === id) || {
       id,
       name,
       code,
@@ -154,24 +162,21 @@ export async function POST(req: NextRequest) {
       classRange: typeof body.classRange === 'string' ? body.classRange.trim() : '',
       eligibility: typeof body.eligibility === 'string' ? body.eligibility.trim() : '',
       status: body.status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
-      enrolledCount: typeof body.enrolledCount === 'number' ? body.enrolledCount : 0,
-      competitionsCount: typeof body.competitionsCount === 'number' ? body.competitionsCount : 0,
       participantEligibility,
       chestNumberMode,
       ...(chestNumberStart !== undefined ? { chestNumberStart } : {}),
       createdAt: now,
-      updatedAt: now
+      updatedAt: now,
     };
 
-    await getAdminFestivalDoc(db, scope, 'categories', id).set(categoryDoc);
-    const categories = await rebalanceCategoriesInFirestore(db, scope);
-    const createdCategory = categories.find(c => c.id === id) || categoryDoc;
-
-    return NextResponse.json({
-      success: true,
-      category: createdCategory,
-      categories,
-    }, { status: 201 });
+    return NextResponse.json(
+      {
+        success: true,
+        category: createdCategory,
+        categories,
+      },
+      { status: 201 }
+    );
   } catch (error) {
     return handleApiError(error);
   }

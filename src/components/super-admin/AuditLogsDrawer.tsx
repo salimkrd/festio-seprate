@@ -1,7 +1,8 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
-import type { User } from 'firebase/auth';
+import type { User } from '@supabase/supabase-js';
+import { getSupabaseAccessToken } from '@/lib/supabase/clientAuth';
 import { AlertCircle, History, Loader2, RefreshCw, X } from 'lucide-react';
 import type { AuditLogEntry } from '@/types/fest';
 
@@ -21,7 +22,8 @@ export function AuditLogsDrawer({ open, currentUser, onClose }: AuditLogsDrawerP
     setLoading(true);
     setError('');
     try {
-      const token = await currentUser.getIdToken();
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Authentication required.');
       const res = await fetch('/api/super-admin/audit-logs?limit=60', {
         headers: { Authorization: `Bearer ${token}` },
         cache: 'no-store',
@@ -39,11 +41,10 @@ export function AuditLogsDrawer({ open, currentUser, onClose }: AuditLogsDrawerP
   useEffect(() => {
     if (!open || !currentUser) return;
     let active = true;
-    currentUser
-      .getIdToken()
+    getSupabaseAccessToken()
       .then((token) =>
         fetch('/api/super-admin/audit-logs?limit=60', {
-          headers: { Authorization: `Bearer ${token}` },
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
           cache: 'no-store',
         })
       )

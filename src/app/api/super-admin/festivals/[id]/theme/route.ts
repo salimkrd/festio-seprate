@@ -3,7 +3,6 @@ import { revalidatePath } from 'next/cache';
 import { AuthService } from '@/services/authService';
 import { FestivalService } from '@/services/festivalService';
 import { ThemeService } from '@/services/themeService';
-import { resolveFestivalScope } from '@/lib/firebase/festivalScope';
 import { validatePublicThemePatch } from '@/domain/platformConfig';
 import type { PublicThemeSettings } from '@/types/fest';
 
@@ -29,10 +28,9 @@ export async function GET(
       return NextResponse.json({ error: `Festival "${id}" not found.` }, { status: 404 });
     }
 
-    const scope = resolveFestivalScope(festival);
     const [theme, stages] = await Promise.all([
-      ThemeService.getPublishedTheme(scope),
-      ThemeService.listStages(scope),
+      ThemeService.getPublishedTheme(),
+      ThemeService.listStages(),
     ]);
     return NextResponse.json(
       { festival, theme, stages },
@@ -87,19 +85,14 @@ export async function POST(
       validatedPatch.logoUrl = cleanLogo;
     }
 
-    const scope = resolveFestivalScope(festival);
-    await ThemeService.updateTheme(validatedPatch, idToken, scope);
+    await ThemeService.updateTheme(validatedPatch, idToken);
     try {
       revalidatePath('/');
       revalidatePath('/public');
       revalidatePath('/public', 'layout');
       revalidatePath('/gallery', 'layout');
-      if (festival.slug) {
-        revalidatePath(`/${festival.slug}`);
-        revalidatePath(`/${festival.slug}`, 'layout');
-      }
     } catch {
-      // Ignore outside Next.js App Router runtime (e.g. direct route invocation in tests)
+      // Ignore outside Next.js App Router runtime
     }
     return NextResponse.json({ success: true, festivalId: festival.id, patch: validatedPatch }, { status: 200 });
   } catch (err: unknown) {

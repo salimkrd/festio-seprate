@@ -25,8 +25,7 @@ import {
   Ban,
   CheckCheck
 } from 'lucide-react';
-import { auth } from '@/lib/firebase/client';
-import { onAuthStateChanged, User } from 'firebase/auth';
+import { getSupabaseAccessToken } from '@/lib/supabase/clientAuth';
 
 /**
  * Parses and sanitizes HTTP API response errors with specific status-code awareness.
@@ -130,46 +129,12 @@ export default function TeamsPage() {
     });
   }, [teams, serverTeams]);
 
-  // Helper to ensure Firebase Auth initialization completes
-  const waitForAuthReady = async (): Promise<User | null> => {
-    if (!auth) return null;
-    if (auth.currentUser) return auth.currentUser;
-    if ('authStateReady' in auth && typeof (auth as { authStateReady?: () => Promise<void> }).authStateReady === 'function') {
-      await (auth as { authStateReady: () => Promise<void> }).authStateReady();
-      return auth.currentUser;
-    }
-    return new Promise((resolve) => {
-      const unsubscribe = onAuthStateChanged(auth!, (user) => {
-        unsubscribe();
-        resolve(user);
-      });
-    });
-  };
-
   const getAdminToken = useCallback(async (): Promise<string> => {
-    if (!auth) {
-      throw new Error('Authentication service unavailable. Please check your network connection.');
-    }
-
-    const user = await waitForAuthReady();
-    if (!user) {
+    const token = await getSupabaseAccessToken();
+    if (!token) {
       throw new Error('Unauthorized: You must be signed in as Chief Administrator to perform this action.');
     }
-
-    try {
-      const token = await user.getIdToken();
-      if (!token || typeof token !== 'string') {
-        throw new Error('Unauthorized: Invalid or empty ID token received.');
-      }
-      return token;
-    } catch (tokenErr: unknown) {
-      const code = tokenErr && typeof tokenErr === 'object' && 'code' in tokenErr
-        ? String((tokenErr as { code?: unknown }).code) : '';
-      if (code === 'auth/user-token-expired' || code === 'auth/user-disabled') {
-        throw new Error('Unauthorized: Your session has expired. Please log in again.');
-      }
-      throw new Error('Unauthorized: Authentication token retrieval failed.');
-    }
+    return token;
   }, []);
 
   // Sync teams from backend authoritative Firestore

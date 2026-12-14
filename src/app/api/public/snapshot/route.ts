@@ -1,5 +1,4 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { resolveApiFestivalScope } from '@/lib/firebase/festivalApiScope';
+import { NextResponse } from 'next/server';
 import { handleApiError } from '@/lib/apiErrorHelper';
 import { PublicSnapshotService } from '@/services/publicSnapshotService';
 
@@ -13,10 +12,9 @@ const PUBLIC_SNAPSHOT_HEADERS = {
  * Edge-cacheable public festival snapshot (safe public data only: theme, teams,
  * categories, competitions, stages, schedules, published results & released posters).
  */
-export async function GET(req: NextRequest) {
+export async function GET() {
   try {
-    const scope = resolveApiFestivalScope(req);
-    const snapshot = await PublicSnapshotService.getSnapshot(scope);
+    const snapshot = await PublicSnapshotService.getSnapshot();
     return NextResponse.json(snapshot, {
       status: 200,
       headers: PUBLIC_SNAPSHOT_HEADERS,

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Storage } from 'firebase-admin/storage';
-import { getAdminStorage, resolveStorageBucketName } from '@/lib/firebase/admin';
+import { getAdminStorage, resolveStorageBucketName } from '@/lib/firebase/storageFallback';
 import {
   encodeS3KeyPath,
   getR2Config,

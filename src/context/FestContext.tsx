@@ -1,9 +1,9 @@
 'use client';
 
 import React, { createContext, useContext, useState, useEffect, useMemo, useRef, useCallback } from 'react';
-import { auth, db } from '@/lib/firebase/client';
-import { onAuthStateChanged } from 'firebase/auth';
-import { collection, doc, setDoc, updateDoc, deleteDoc, onSnapshot, query, where, getDocs, runTransaction, type CollectionReference, type DocumentReference, type Firestore, type DocumentData } from 'firebase/firestore';
+import { getSupabaseBrowserClient } from '@/lib/supabase/client';
+import { getSupabaseAccessToken } from '@/lib/supabase/clientAuth';
+import { PRIMARY_FESTIVAL_ID, SINGLE_FEST_PORTAL_URLS, type SingleFestivalPortalUrls } from '@/lib/festival/scope';
 import {
   mapStoredCategory,
   mapStoredCompetition,
@@ -13,7 +13,6 @@ import {
   mapStoredTeam,
 } from '@/domain/festMappers';
 import type { PublicFestivalSnapshot } from '@/services/publicSnapshotService';
-import { sanitizeForFirestore } from '@/lib/firebase/sanitize';
 import { festivalNameFontFamily, festivalFontStylesheet } from '@/domain/festivalFonts';
 import { createUnloadedFestivalTheme, mergePublishedFestivalTheme } from '@/domain/festivalSettings';
 import { isParticipantEligibleForCategory } from '@/domain/eligibility';
@@ -32,14 +31,6 @@ import {
   type CompetitionLimitScope,
 } from '@/domain/competitionQuota';
 import type { PosterMediaRecord, ReleasedPoster } from '@/services/posterService';
-import {
-  buildFestivalPortalUrls,
-  getFestivalCollectionPath,
-  getFestivalDocPath,
-  resolveFestivalScope,
-  type FestivalCollectionName,
-  type FestivalScopeTarget,
-} from '@/lib/firebase/festivalScope';
 import {
   Category,
   Team,
@@ -198,10 +189,7 @@ interface FestContextType {
   festival: FestivalRecord | null;
   festivalId: string;
   festivalSlug?: string;
-  festivalScope: FestivalScopeTarget;
-  portalUrls: ReturnType<typeof buildFestivalPortalUrls>;
-  festCol: (firestore: Firestore, name: FestivalCollectionName) => CollectionReference<DocumentData>;
-  festDoc: (firestore: Firestore, name: FestivalCollectionName, id: string) => DocumentReference<DocumentData>;
+  portalUrls: SingleFestivalPortalUrls;
   scopedHeaders: (extra?: Record<string, string>) => Record<string, string>;
 }
 
@@ -738,80 +726,57 @@ export function FestProvider({
   initialTheme?: PublicThemeSettings | null;
   disableDocumentBranding?: boolean;
 }) {
-  const festivalScope = useMemo(
-    () => resolveFestivalScope(initialFestival),
-    [initialFestival]
-  );
-  const portalUrls = useMemo(
-    () => buildFestivalPortalUrls(festivalScope),
-    [festivalScope]
-  );
-  const festCol = useCallback(
-    (firestore: Firestore, name: FestivalCollectionName) =>
-      collection(firestore, getFestivalCollectionPath(festivalScope, name)),
-    [festivalScope]
-  );
-  const festDoc = useCallback(
-    (firestore: Firestore, name: FestivalCollectionName, id: string) =>
-      doc(firestore, getFestivalDocPath(festivalScope, name, id)),
-    [festivalScope]
-  );
+  const portalUrls = SINGLE_FEST_PORTAL_URLS;
   const scopedHeaders = useCallback(
-    (extra?: Record<string, string>): Record<string, string> => ({
-      ...(extra || {}),
-      ...(!festivalScope.isLegacyRoot ? { 'x-festival-id': festivalScope.festivalId } : {}),
-    }),
-    [festivalScope]
+    (extra?: Record<string, string>): Record<string, string> => ({ ...(extra || {}) }),
+    []
   );
 
   const isProduction = process.env.NODE_ENV === 'production' || process.env.VERCEL === '1';
-  const isEmulator = !isProduction && process.env.NEXT_PUBLIC_USE_FIREBASE_EMULATOR === 'true';
   const isDemoMode = !isProduction && process.env.NEXT_PUBLIC_DEMO_MODE === 'true';
   const isTestEnv = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
-  // Live production and local Firebase Emulator connect to Firestore for dynamic realtime sync.
-  // Isolated mock demo mode is strictly for offline showcase (NEXT_PUBLIC_DEMO_MODE=true) or tests without DB.
-  const isIsolatedDemoOrTest = isDemoMode || (isTestEnv && !isEmulator);
+  const isIsolatedDemoOrTest = isDemoMode || isTestEnv;
   const hasInitialTheme = Boolean(initialTheme);
+  const supabase = useMemo(() => (typeof window !== 'undefined' && !isIsolatedDemoOrTest ? getSupabaseBrowserClient() : null), [isIsolatedDemoOrTest]);
 
   const [authSessionMode, setAuthSessionMode] = useState<'loading' | 'public' | 'staff'>(
-    isIsolatedDemoOrTest ? 'public' : (auth ? 'loading' : 'public')
+    isIsolatedDemoOrTest ? 'public' : (supabase ? 'loading' : 'public')
   );
 
   useEffect(() => {
     if (isIsolatedDemoOrTest) return;
-    if (!auth) {
+    if (!supabase) {
       setAuthSessionMode('public');
       return;
     }
     let cancelled = false;
-    const unsubscribe = onAuthStateChanged(auth, async (user) => {
-      if (!user) {
-        if (!cancelled) setAuthSessionMode('public');
+
+    const evaluateSession = (session: { user?: { app_metadata?: Record<string, unknown>; user_metadata?: Record<string, unknown> } } | null) => {
+      if (cancelled) return;
+      if (!session?.user) {
+        setAuthSessionMode('public');
         return;
       }
-      try {
-        let tokenResult = await user.getIdTokenResult();
-        if (!tokenResult.claims.role) {
-          tokenResult = await user.getIdTokenResult(true);
-        }
-        const role = String(tokenResult.claims.role || '');
-        const isStaff =
-          role === 'ADMIN' ||
-          role === 'SUPER_ADMIN' ||
-          role === 'TEAM_MANAGER' ||
-          role === 'GREEN_ROOM_STAFF';
-        if (!cancelled) {
-          setAuthSessionMode(isStaff ? 'staff' : 'public');
-        }
-      } catch {
-        if (!cancelled) setAuthSessionMode('public');
-      }
+      const role = String(session.user.app_metadata?.role || session.user.user_metadata?.role || '').toUpperCase();
+      const isStaff =
+        role === 'ADMIN' ||
+        role === 'SUPER_ADMIN' ||
+        role === 'TEAM_MANAGER' ||
+        role === 'GREEN_ROOM_STAFF';
+      setAuthSessionMode(isStaff ? 'staff' : 'public');
+    };
+
+    void supabase.auth.getSession().then(({ data }) => evaluateSession(data.session));
+
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+      evaluateSession(session);
     });
+
     return () => {
       cancelled = true;
-      unsubscribe();
+      subscription.unsubscribe();
     };
-  }, [isIsolatedDemoOrTest]);
+  }, [isIsolatedDemoOrTest, supabase]);
 
   const [theme, setTheme] = useState<PublicThemeSettings>(() => {
     if (initialTheme) {
@@ -837,11 +802,11 @@ export function FestProvider({
     setLocaleOverride(null);
     if (typeof window === 'undefined') return;
     try {
-      localStorage.removeItem(`fest_public_locale_${festivalScope.festivalId}`);
+      localStorage.removeItem(`fest_public_locale_${PRIMARY_FESTIVAL_ID}`);
     } catch {
       // ignore storage cleanup failures
     }
-  }, [festivalScope.festivalId]);
+  }, []);
 
   const effectiveTheme = useMemo<PublicThemeSettings>(() => {
     if (!themePreviewOverride) return theme;
@@ -867,13 +832,13 @@ export function FestProvider({
       setLocaleOverride(locale);
       if (typeof window !== 'undefined') {
         try {
-          localStorage.setItem(`fest_public_locale_${festivalScope.festivalId}`, locale);
+          localStorage.setItem(`fest_public_locale_${PRIMARY_FESTIVAL_ID}`, locale);
         } catch {
           // ignore storage write failures
         }
       }
     },
-    [festivalScope.festivalId]
+    []
   );
 
   const localizedTheme = useMemo(
@@ -883,36 +848,7 @@ export function FestProvider({
 
   const isRtl = getLocaleDirection(activeLocale) === 'rtl';
 
-  useEffect(() => {
-    if (isIsolatedDemoOrTest) {
-      setThemeSyncState('ready');
-      return;
-    }
-    if (authSessionMode !== 'staff') return;
-    if (!db) {
-      setThemeSyncState('error');
-      return;
-    }
-
-    // Ignore cache-only snapshots; only a server-confirmed settings document may
-    // replace the neutral loading identity shown across portals.
-    return onSnapshot(
-      festDoc(db, 'settings', 'publicTheme'),
-      { includeMetadataChanges: true },
-      snapshot => {
-        if (snapshot.metadata.fromCache) return;
-        const published = snapshot.exists()
-          ? snapshot.data() as Partial<PublicThemeSettings>
-          : null;
-        setTheme(mergePublishedFestivalTheme(defaultTheme, published));
-        setThemeSyncState('ready');
-      },
-      error => {
-        setThemeSyncState('error');
-        console.warn('[FestContext] Festival settings synchronization failed:', error);
-      }
-    );
-  }, [isIsolatedDemoOrTest, authSessionMode, festDoc]);
+  // Staff snapshot & Supabase Realtime subscriptions live below.
 
   // Only branded festival name text changes fonts; no portal body/control typography is modified.
   useEffect(() => {
@@ -1317,6 +1253,31 @@ export function FestProvider({
 
     void loadPublicSnapshot();
 
+    let realtimeTimer: number | null = null;
+    const schedulePublicRefresh = () => {
+      if (cancelled) return;
+      if (realtimeTimer !== null) window.clearTimeout(realtimeTimer);
+      realtimeTimer = window.setTimeout(() => {
+        realtimeTimer = null;
+        void loadPublicSnapshot();
+      }, 300);
+    };
+
+    const publicChannel = supabase
+      ? supabase
+          .channel('fest-public-realtime')
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'settings' }, schedulePublicRefresh)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'teams' }, schedulePublicRefresh)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'leaderboard' }, schedulePublicRefresh)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'categories' }, schedulePublicRefresh)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'competitions' }, schedulePublicRefresh)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'stages' }, schedulePublicRefresh)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'schedules' }, schedulePublicRefresh)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'results' }, schedulePublicRefresh)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'result_posters' }, schedulePublicRefresh)
+          .subscribe()
+      : null;
+
     const refreshWhenVisible = (force = false) => {
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       if (!force && Date.now() - lastLoadedAt < 5_000) return;
@@ -1330,309 +1291,179 @@ export function FestProvider({
 
     return () => {
       cancelled = true;
+      if (realtimeTimer !== null) window.clearTimeout(realtimeTimer);
+      if (publicChannel && supabase) void supabase.removeChannel(publicChannel);
       window.clearInterval(interval);
       window.removeEventListener('focus', onFocusOrVisible);
       document.removeEventListener('visibilitychange', onFocusOrVisible);
     };
-  }, [isIsolatedDemoOrTest, authSessionMode, disableDocumentBranding, hasInitialTheme, scopedHeaders]);
+  }, [isIsolatedDemoOrTest, authSessionMode, disableDocumentBranding, hasInitialTheme, scopedHeaders, supabase]);
 
-  // Read official records from the same source the poster API checks before release.
-  // Public subscriptions use the snapshot above; authenticated staff keep realtime sync.
-  useEffect(() => {
+  // Staff snapshot & Supabase Realtime synchronization for authenticated portals.
+  const refreshStaffSnapshot = useCallback(async () => {
     if (isIsolatedDemoOrTest || authSessionMode !== 'staff') return;
-    if (!db) {
-      setResultsSyncState('error');
+    const token = await getSupabaseAccessToken();
+    if (!token) return;
+
+    const res = await fetch('/api/staff/snapshot', {
+      headers: scopedHeaders({ Authorization: `Bearer ${token}` }),
+      cache: 'no-store',
+    });
+    if (!res.ok) {
+      throw new Error(`Staff snapshot fetch failed (${res.status})`);
+    }
+    const snapshot = (await res.json()) as {
+      theme?: PublicThemeSettings | null;
+      teams?: Team[];
+      categories?: Category[];
+      competitions?: Competition[];
+      stages?: Stage[];
+      schedules?: ScheduleSlot[];
+      results?: CompetitionResult[];
+      posters?: Array<PosterMediaRecord | ReleasedPoster>;
+      participants?: Participant[];
+      registrations?: Registration[];
+      judgeAssignments?: MarkEntry[];
+      lockedRegistrationIds?: string[];
+    };
+
+    setTheme(mergePublishedFestivalTheme(defaultTheme, snapshot.theme || null));
+    setThemeSyncState('ready');
+    setTeams(Array.isArray(snapshot.teams) ? snapshot.teams : []);
+    setTeamsSyncState('ready');
+    setCategories(Array.isArray(snapshot.categories) ? snapshot.categories : []);
+    setCategoriesSyncState('ready');
+    setCompetitions(Array.isArray(snapshot.competitions) ? snapshot.competitions : []);
+    setCompetitionsSyncState('ready');
+    setStages(Array.isArray(snapshot.stages) ? snapshot.stages : []);
+    setStagesSyncState('ready');
+    setSchedules(Array.isArray(snapshot.schedules) ? snapshot.schedules : []);
+    setSchedulesSyncState('ready');
+    setResults(Array.isArray(snapshot.results) ? snapshot.results : []);
+    setResultsSyncState('ready');
+
+    const posterRecords: Record<string, PosterMediaRecord> = {};
+    for (const item of snapshot.posters || []) {
+      posterRecords[item.resultId] =
+        'config' in item
+          ? { resultId: item.resultId, posterReleased: true, posterPublishedConfig: item.config }
+          : item;
+    }
+    setPosterMedia(posterRecords);
+    setParticipants(Array.isArray(snapshot.participants) ? snapshot.participants : []);
+    setParticipantsSyncState('ready');
+    setRegistrations(Array.isArray(snapshot.registrations) ? snapshot.registrations : []);
+    setRegistrationsSyncState('ready');
+    setRawJudgeAssignments(Array.isArray(snapshot.judgeAssignments) ? snapshot.judgeAssignments : []);
+    setMarkEntriesSyncState('ready');
+    setLockedRegistrationIds(
+      Array.isArray(snapshot.lockedRegistrationIds) ? snapshot.lockedRegistrationIds : []
+    );
+  }, [isIsolatedDemoOrTest, authSessionMode, scopedHeaders, setMarkEntries]);
+
+  useEffect(() => {
+    if (isIsolatedDemoOrTest) {
+      setThemeSyncState('ready');
+      setTeamsSyncState('ready');
+      setCategoriesSyncState('ready');
+      setCompetitionsSyncState('ready');
+      setStagesSyncState('ready');
+      setSchedulesSyncState('ready');
+      setResultsSyncState('ready');
+      setParticipantsSyncState('ready');
+      setRegistrationsSyncState('ready');
+      setMarkEntriesSyncState('ready');
       return;
     }
-    const firestore = db;
-    let stopped = false;
-    let generation = 0;
-    let ready = false;
-    let isAdmin = false;
-    let lastPosterRefreshAt = 0;
-    let unsubscribeResults: (() => void) | undefined;
-
-    const refreshPosters = async (force = false) => {
-      if (!ready || stopped) return;
-      if (!force && typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
-      if (!force && Date.now() - lastPosterRefreshAt < 30_000) return;
-      const currentGeneration = generation;
-      const currentRevision = posterRevision.current;
-      try {
-        const token = isAdmin && auth?.currentUser ? await auth.currentUser.getIdToken() : null;
-        const response = await fetch(isAdmin ? '/api/posters?view=admin' : '/api/posters', {
-          cache: isAdmin ? 'no-store' : 'default',
-          headers: scopedHeaders(token ? { Authorization: `Bearer ${token}` } : {}),
-        });
-        if (!response.ok) throw new Error('Could not refresh saved posters.');
-        const data = await response.json() as { posters: Array<PosterMediaRecord | ReleasedPoster> };
-        if (stopped || generation !== currentGeneration || currentRevision !== posterRevision.current) return;
-        const records: Record<string, PosterMediaRecord> = {};
-        for (const item of data.posters) {
-          records[item.resultId] = 'config' in item
-            ? { resultId: item.resultId, posterReleased: true, posterPublishedConfig: item.config }
-            : item;
-        }
-        setPosterMedia(records);
-        lastPosterRefreshAt = Date.now();
-      } catch (error) {
-        if (!stopped && generation === currentGeneration && currentRevision === posterRevision.current) {
-          // An expired or revoked session cannot retain a cached private draft.
-          setPosterMedia({});
-          console.warn('[FestContext] Poster synchronization failed:', error);
-        }
+    if (authSessionMode !== 'staff') {
+      if (authSessionMode === 'public') {
+        setParticipants([]);
+        setRegistrations([]);
+        setLockedRegistrationIds([]);
+        setRawJudgeAssignments([]);
+        setParticipantsSyncState('idle');
+        setRegistrationsSyncState('idle');
+        setMarkEntriesSyncState('idle');
       }
-    };
+      return;
+    }
 
-    const subscribe = async () => {
-      const currentGeneration = ++generation;
-      ready = false;
-      setResultsSyncState('loading');
-      unsubscribeResults?.();
-      setPosterMedia({});
-      let admin = false;
-      try {
-        const currentUser = auth?.currentUser;
-        if (currentUser) {
-          let tokenRes = await currentUser.getIdTokenResult();
-          if (!tokenRes.claims.role) {
-            tokenRes = await currentUser.getIdTokenResult(true);
-          }
-          const claimRole = tokenRes?.claims.role;
-          admin = claimRole === 'ADMIN' || claimRole === 'SUPER_ADMIN';
-        }
-      }
-      catch (error) { console.warn('[FestContext] Could not verify result access:', error); }
-      if (stopped || currentGeneration !== generation) return;
-      isAdmin = admin;
-      const source = admin
-        ? festCol(firestore, 'results')
-        : query(festCol(firestore, 'results'), where('resultStatus', '==', 'PUBLISHED'));
-      unsubscribeResults = onSnapshot(source, snapshot => {
-        if (stopped || currentGeneration !== generation) return;
-        const records = snapshot.docs.map(item => mapStoredResult(item.id, item.data()));
-        setResults(records);
-        setResultsSyncState('ready');
-      }, error => {
+    let cancelled = false;
+    let realtimeTimer: number | null = null;
+    setTeamsSyncState('loading');
+    setCategoriesSyncState('loading');
+    setCompetitionsSyncState('loading');
+    setStagesSyncState('loading');
+    setSchedulesSyncState('loading');
+    setResultsSyncState('loading');
+    setParticipantsSyncState('loading');
+    setRegistrationsSyncState('loading');
+    setMarkEntriesSyncState('loading');
+
+    const runRefresh = () => {
+      if (cancelled) return;
+      void refreshStaffSnapshot().catch((err) => {
+        if (cancelled) return;
+        console.warn('[FestContext] Staff snapshot refresh failed:', err);
         setResultsSyncState('error');
-        console.warn('[FestContext] Official results synchronization failed:', error);
+        setTeamsSyncState('error');
+        setCategoriesSyncState('error');
+        setCompetitionsSyncState('error');
+        setStagesSyncState('error');
+        setSchedulesSyncState('error');
+        setParticipantsSyncState('error');
+        setRegistrationsSyncState('error');
+        setMarkEntriesSyncState('error');
       });
-      ready = true;
-      void refreshPosters(true);
     };
 
-    const unsubscribeAuth = auth ? onAuthStateChanged(auth, () => { void subscribe(); }) : undefined;
-    if (!auth) void subscribe();
-    const interval = window.setInterval(() => { void refreshPosters(false); }, 120_000);
-    const onFocus = () => { void refreshPosters(false); };
+    runRefresh();
+
+    const scheduleRefresh = () => {
+      if (cancelled) return;
+      if (realtimeTimer !== null) window.clearTimeout(realtimeTimer);
+      realtimeTimer = window.setTimeout(() => {
+        realtimeTimer = null;
+        runRefresh();
+      }, 250);
+    };
+
+    const staffChannel = supabase
+      ? supabase
+          .channel('fest-staff-realtime')
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'settings' }, scheduleRefresh)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'teams' }, scheduleRefresh)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'team_private' }, scheduleRefresh)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'leaderboard' }, scheduleRefresh)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'categories' }, scheduleRefresh)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'competitions' }, scheduleRefresh)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'stages' }, scheduleRefresh)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'schedules' }, scheduleRefresh)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'results' }, scheduleRefresh)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'result_posters' }, scheduleRefresh)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'participants' }, scheduleRefresh)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'registrations' }, scheduleRefresh)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'judge_assignments' }, scheduleRefresh)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'green_room_assignments' }, scheduleRefresh)
+          .subscribe()
+      : null;
+
+    const interval = window.setInterval(runRefresh, 60_000);
+    const onFocus = () => runRefresh();
     window.addEventListener('focus', onFocus);
+
     return () => {
-      stopped = true;
-      generation++;
-      unsubscribeAuth?.();
-      unsubscribeResults?.();
+      cancelled = true;
+      if (realtimeTimer !== null) window.clearTimeout(realtimeTimer);
+      if (staffChannel && supabase) void supabase.removeChannel(staffChannel);
       window.clearInterval(interval);
       window.removeEventListener('focus', onFocus);
     };
-  }, [isIsolatedDemoOrTest, authSessionMode, festCol, scopedHeaders]);
-
-  // Realtime Firestore teams synchronization for authenticated staff.
-  useEffect(() => {
-    if (isIsolatedDemoOrTest) {
-      setTeamsSyncState('ready');
-      return;
-    }
-    if (authSessionMode !== 'staff') return;
-    if (!db) {
-      setTeamsSyncState('error');
-      return;
-    }
-
-    setTeamsSyncState('loading');
-    try {
-      const teamsRef = festCol(db, 'teams');
-      const unsubscribe = onSnapshot(
-        teamsRef,
-        snapshot => {
-          const liveTeams: Team[] = snapshot.docs.map((d, idx) =>
-            mapStoredTeam(d.id, d.data(), idx + 1)
-          );
-          setTeams(liveTeams);
-          setTeamsSyncState('ready');
-        },
-        err => {
-          setTeamsSyncState('error');
-          console.warn('[FestContext] Firestore realtime teams sync warning:', err);
-        }
-      );
-      return () => unsubscribe();
-    } catch (error) {
-      setTeamsSyncState('error');
-      console.warn('[FestContext] Could not subscribe to realtime teams:', error);
-    }
-  }, [isIsolatedDemoOrTest, authSessionMode, festCol]);
-
-  // Realtime Firestore categories synchronization for authenticated staff.
-  useEffect(() => {
-    if (isIsolatedDemoOrTest) {
-      setCategoriesSyncState('ready');
-      return;
-    }
-    if (authSessionMode !== 'staff') return;
-    if (!db) {
-      setCategoriesSyncState('error');
-      return;
-    }
-
-    const firestore = db;
-    setCategoriesSyncState('loading');
-    try {
-      const catRef = festCol(firestore, 'categories');
-      const unsubscribe = onSnapshot(
-        catRef,
-        snapshot => {
-          const liveCategories: Category[] = snapshot.docs.map(d =>
-            mapStoredCategory(d.id, d.data())
-          );
-          setCategories(liveCategories);
-          setCategoriesSyncState('ready');
-        },
-        err => {
-          setCategoriesSyncState('error');
-          console.warn('[FestContext] Firestore categories sync warning:', err);
-        }
-      );
-      return () => unsubscribe();
-    } catch (error) {
-      setCategoriesSyncState('error');
-      console.warn('[FestContext] Could not subscribe to categories:', error);
-    }
-  }, [isIsolatedDemoOrTest, authSessionMode, festCol]);
-
-  // Realtime Firestore competitions synchronization for authenticated staff.
-  useEffect(() => {
-    if (isIsolatedDemoOrTest || authSessionMode !== 'staff') return;
-    if (!db) {
-      setCompetitionsSyncState('error');
-      return;
-    }
-    setCompetitionsSyncState('loading');
-    const firestore = db;
-    try {
-      const compRef = festCol(firestore, 'competitions');
-      const unsubscribe = onSnapshot(
-        compRef,
-        (snapshot) => {
-          if (snapshot.empty) {
-            setCompetitions([]);
-            setCompetitionsSyncState('ready');
-            return;
-          }
-          const liveCompetitions: Competition[] = snapshot.docs.map(d =>
-            mapStoredCompetition(d.id, d.data())
-          );
-          setCompetitions(liveCompetitions);
-          setCompetitionsSyncState('ready');
-        },
-        (err) => {
-          setCompetitionsSyncState('error');
-          console.warn('[FestContext] Firestore competitions sync warning:', err);
-        }
-      );
-      return () => unsubscribe();
-    } catch (e) {
-      setCompetitionsSyncState('error');
-      console.warn('[FestContext] Could not subscribe to competitions:', e);
-    }
-  }, [isIsolatedDemoOrTest, authSessionMode, festCol]);
-
-  // Realtime Firestore stages synchronization for authenticated staff.
-  useEffect(() => {
-    if (isIsolatedDemoOrTest) {
-      setStagesSyncState('ready');
-      return;
-    }
-    if (authSessionMode !== 'staff') return;
-    if (!db) {
-      setStagesSyncState('error');
-      return;
-    }
-
-    const firestore = db;
-    setStagesSyncState('loading');
-    try {
-      const stagesRef = festCol(firestore, 'stages');
-      const unsubscribe = onSnapshot(
-        stagesRef,
-        (snapshot) => {
-          const liveStages: Stage[] = snapshot.docs.map(d =>
-            mapStoredStage(d.id, d.data())
-          );
-          setStages(liveStages);
-          setStagesSyncState('ready');
-        },
-        (err) => {
-          setStagesSyncState('error');
-          console.warn('[FestContext] Firestore stages sync warning:', err);
-        }
-      );
-      return () => unsubscribe();
-    } catch (e) {
-      setStagesSyncState('error');
-      console.warn('[FestContext] Could not subscribe to stages:', e);
-    }
-  }, [isIsolatedDemoOrTest, authSessionMode, festCol]);
-
-  // Realtime Firestore schedules synchronization for authenticated staff.
-  // Every snapshot, including an empty collection, is authoritative and marks the feed ready.
-  useEffect(() => {
-    if (isIsolatedDemoOrTest) {
-      setSchedulesSyncState('ready');
-      return;
-    }
-    if (authSessionMode !== 'staff') return;
-    if (!db) {
-      setSchedulesSyncState('error');
-      return;
-    }
-
-    const firestore = db;
-    let active = true;
-    setSchedulesSyncState('loading');
-    try {
-      const schedulesRef = festCol(firestore, 'schedules');
-      const unsubscribe = onSnapshot(
-        schedulesRef,
-        snapshot => {
-          if (!active) return;
-          const liveSchedules: ScheduleSlot[] = snapshot.docs.map(d =>
-            mapStoredSchedule(d.id, d.data())
-          );
-          setSchedules(liveSchedules);
-          setSchedulesSyncState('ready');
-        },
-        err => {
-          if (!active) return;
-          setSchedulesSyncState('error');
-          console.warn('[FestContext] Firestore schedules sync warning:', err);
-        }
-      );
-      return () => {
-        active = false;
-        unsubscribe();
-      };
-    } catch (error) {
-      active = false;
-      setSchedulesSyncState('error');
-      console.warn('[FestContext] Could not subscribe to schedules:', error);
-    }
-  }, [isIsolatedDemoOrTest, authSessionMode, festCol]);
+  }, [isIsolatedDemoOrTest, authSessionMode, refreshStaffSnapshot, supabase]);
 
   // Keep timetable status accurate while an Admin or Green Room Staff portal is open.
-  // The server performs the authoritative Asia/Kolkata time check and Firestore writes.
   useEffect(() => {
-    const firebaseAuth = auth;
-    if (isIsolatedDemoOrTest || !firebaseAuth || typeof window === 'undefined') return;
+    if (isIsolatedDemoOrTest || authSessionMode !== 'staff' || !supabase || typeof window === 'undefined') return;
 
     let active = true;
     let intervalId: number | undefined;
@@ -1640,17 +1471,17 @@ export function FestProvider({
     let lastSyncAt = 0;
 
     const syncDueSchedules = async (force = false) => {
-      const user = firebaseAuth.currentUser;
-      if (!active || !user || syncInFlight) return;
+      if (!active || syncInFlight) return;
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       if (!force && Date.now() - lastSyncAt < 30_000) return;
+      const token = await getSupabaseAccessToken();
+      if (!token || !active) return;
       syncInFlight = true;
       try {
-        const idToken = await user.getIdToken();
         const response = await fetch('/api/admin/schedule/sync', {
           method: 'POST',
-          headers: scopedHeaders({ Authorization: `Bearer ${idToken}` }),
-          cache: 'no-store'
+          headers: scopedHeaders({ Authorization: `Bearer ${token}` }),
+          cache: 'no-store',
         });
         lastSyncAt = Date.now();
         if (!response.ok && response.status >= 500) {
@@ -1663,411 +1494,26 @@ export function FestProvider({
       }
     };
 
-    const unsubscribe = onAuthStateChanged(firebaseAuth, async user => {
-      if (intervalId !== undefined) {
-        window.clearInterval(intervalId);
-        intervalId = undefined;
-      }
-      if (!user) return;
-
-      try {
-        const tokenResult = await user.getIdTokenResult();
-        if (!active || !['ADMIN', 'GREEN_ROOM_STAFF'].includes(String(tokenResult.claims.role || ''))) return;
-        void syncDueSchedules(true);
-        intervalId = window.setInterval(() => { void syncDueSchedules(false); }, 120_000);
-      } catch (error) {
-        console.warn('[FestContext] Could not initialize automatic schedule sync:', error);
-      }
+    void supabase.auth.getSession().then(({ data }) => {
+      const role = String(data.session?.user?.app_metadata?.role || '').toUpperCase();
+      if (!active || !['ADMIN', 'GREEN_ROOM_STAFF', 'SUPER_ADMIN'].includes(role)) return;
+      void syncDueSchedules(true);
+      intervalId = window.setInterval(() => {
+        void syncDueSchedules(false);
+      }, 120_000);
     });
 
-    const handleFocus = () => { void syncDueSchedules(false); };
+    const handleFocus = () => {
+      void syncDueSchedules(false);
+    };
     window.addEventListener('focus', handleFocus);
 
     return () => {
       active = false;
-      unsubscribe();
       if (intervalId !== undefined) window.clearInterval(intervalId);
       window.removeEventListener('focus', handleFocus);
     };
-  }, [isIsolatedDemoOrTest, scopedHeaders]);
-
-  // Note: pointsLedger is maintained strictly on the server (PointsLedgerService) and synced into teams/leaderboard.
-  // Keeping pointsLedger local-only in offline demo mode avoids downloading the entire ledger collection per visitor.
-
-  // Realtime Firestore participants and registrations synchronization for live production
-  useEffect(() => {
-    if (isIsolatedDemoOrTest) return;
-    if (!db || !auth) {
-      setParticipantsSyncState('error');
-      setRegistrationsSyncState('error');
-      return;
-    }
-    const firestore = db;
-
-    let unsubParts: (() => void) | null = null;
-    let unsubRegs: (() => void) | null = null;
-    let unsubJudges: (() => void) | null = null;
-    let unsubGreenRoom: (() => void) | null = null;
-    let teamLockTimer: number | null = null;
-
-    const unsubAuth = onAuthStateChanged(auth, async (user) => {
-      if (teamLockTimer !== null) {
-        window.clearTimeout(teamLockTimer);
-        teamLockTimer = null;
-      }
-      setParticipantsSyncState('loading');
-      setRegistrationsSyncState('loading');
-      if (unsubParts) {
-        unsubParts();
-        unsubParts = null;
-      }
-      if (unsubRegs) {
-        unsubRegs();
-        unsubRegs = null;
-      }
-      if (unsubJudges) {
-        unsubJudges();
-        unsubJudges = null;
-      }
-      if (unsubGreenRoom) {
-        unsubGreenRoom();
-        unsubGreenRoom = null;
-      }
-
-      if (!user) {
-        setParticipants([]);
-        setRegistrations([]);
-        setLockedRegistrationIds([]);
-        setParticipantsSyncState('idle');
-        setRegistrationsSyncState('idle');
-        setMarkEntries([]);
-        setMarkEntriesSyncState('idle');
-        return;
-      }
-
-      try {
-        const tokenResult = await user.getIdTokenResult(true);
-        const role = tokenResult.claims.role || (currentTeamUser ? 'TEAM_MANAGER' : undefined);
-        const teamId = (tokenResult.claims.teamId as string | undefined) || currentTeamUser?.id;
-        if (role === 'GREEN_ROOM_STAFF') {
-          setParticipantsSyncState('idle');
-          setMarkEntriesSyncState('idle');
-        } else if (role !== 'ADMIN' && role !== 'SUPER_ADMIN' && role !== 'TEAM_MANAGER') {
-          setParticipantsSyncState('idle');
-          setRegistrationsSyncState('idle');
-          setMarkEntriesSyncState('idle');
-        }
-
-        if (role === 'ADMIN' || role === 'SUPER_ADMIN') {
-          // 1. Admin reads all participants in realtime
-          const partsRef = festCol(firestore, 'participants');
-          unsubParts = onSnapshot(
-            partsRef,
-            (snapshot) => {
-              const liveParts: Participant[] = snapshot.docs.map(d => {
-                const dt = d.data();
-                return {
-                  id: d.id,
-                  bib: dt.bib || '',
-                  name: dt.name || '',
-                  place: typeof dt.place === 'string' ? dt.place : '',
-                  email: dt.email || '',
-                  phone: dt.phone || '',
-                  teamId: dt.teamId || '',
-                  teamCode: dt.teamCode || '',
-                  teamName: dt.teamName || '',
-                  categoryId: dt.categoryId || '',
-                  categoryName: dt.categoryName || '',
-                  classGrade: dt.classGrade || '',
-                  division: dt.division || '',
-                  dob: dt.dob || '',
-                  photoUrl: dt.photoUrl || '',
-                  registeredEventIds: Array.isArray(dt.registeredEventIds) ? dt.registeredEventIds.filter((eventId: unknown): eventId is string => typeof eventId === 'string') : [],
-                  idStatus: dt.idStatus || 'GENERATED',
-                  remarks: dt.remarks
-                };
-              });
-              setParticipants(liveParts);
-              setParticipantsSyncState('ready');
-            },
-            (err) => {
-              setParticipantsSyncState('error');
-              console.warn('[FestContext] Firestore participants sync warning:', err);
-            }
-          );
-
-          // 2. Admin reads all registrations in realtime
-          const regsRef = festCol(firestore, 'registrations');
-          unsubRegs = onSnapshot(
-            regsRef,
-            (snapshot) => {
-              if (snapshot.empty) {
-                setRegistrations([]);
-                setRegistrationsSyncState('ready');
-                return;
-              }
-              const liveRegs: Registration[] = snapshot.docs.map(d => {
-                const dt = d.data();
-                return {
-                  id: d.id,
-                  code: dt.code || '',
-                  participantId: dt.participantId,
-                  groupLeaderId: dt.groupLeaderId,
-                  groupSize: dt.groupSize,
-                  participantName: dt.participantName || '',
-                  teamId: dt.teamId || '',
-                  teamCode: dt.teamCode || '',
-                  teamName: dt.teamName || '',
-                  categoryId: dt.categoryId || '',
-                  categoryName: dt.categoryName || '',
-                  competitionId: dt.competitionId || '',
-                  competitionName: dt.competitionName || '',
-                  type: dt.type || 'SOLO',
-                  chestNumber: dt.chestNumber || '',
-                  status: dt.status || 'PENDING',
-                  groupMembers: dt.groupMembers,
-                  groupMemberIds: Array.isArray(dt.groupMemberIds) ? dt.groupMemberIds : [],
-                  groupMemberSnapshots: Array.isArray(dt.groupMemberSnapshots) ? dt.groupMemberSnapshots : [],
-                  registeredAt: dt.registeredAt || ''
-                };
-              });
-              setRegistrations(liveRegs);
-              setRegistrationsSyncState('ready');
-            },
-            (err) => {
-              setRegistrationsSyncState('error');
-              console.warn('[FestContext] Firestore registrations sync warning:', err);
-            }
-          );
-
-          // 3. Admin reads all judge assignments in realtime across browsers
-          setMarkEntriesSyncState('loading');
-          const judgesRef = festCol(firestore, 'judgeAssignments');
-          unsubJudges = onSnapshot(
-            judgesRef,
-            (snapshot) => {
-              if (snapshot.empty) {
-                setRawJudgeAssignments([]);
-                setMarkEntriesSyncState('ready');
-                return;
-              }
-              const liveAssignments: MarkEntry[] = snapshot.docs.map(d => {
-                const dt = d.data();
-                return {
-                  id: d.id,
-                  competitionId: dt.competitionId || '',
-                  competitionName: dt.competitionName || '',
-                  competitionCode: dt.competitionCode || '',
-                  categoryName: dt.categoryName || 'General',
-                  type: dt.type || 'SOLO',
-                  judgeName: dt.judgeName || '',
-                  judgePhone: dt.judgePhone || '',
-                  accessCode: dt.accessCode || '',
-                  secretHash: dt.secretHash || '',
-                  salt: dt.salt || '',
-                  expiresAt: dt.expiresAt || '',
-                  issuedAt: dt.issuedAt || '',
-                  revoked: dt.revoked || false,
-                  status: dt.status === 'ACTIVE' ? 'NOT_STARTED' : (dt.status || 'NOT_STARTED'),
-                  scores: dt.scores || [],
-                  submittedAt: dt.submittedAt,
-                  verificationHash: dt.verificationHash
-                };
-              });
-              setRawJudgeAssignments(liveAssignments);
-              setMarkEntriesSyncState('ready');
-            },
-            (err) => {
-              setMarkEntriesSyncState('error');
-              console.warn('[FestContext] Firestore judgeAssignments sync warning:', err);
-            }
-          );
-
-          // 4. Admin tracks Green-Room-locked registration IDs in realtime
-          const greenRoomRef = festCol(firestore, 'greenRoomAssignments');
-          unsubGreenRoom = onSnapshot(
-            greenRoomRef,
-            (snapshot) => {
-              const ids = new Set<string>();
-              snapshot.docs.forEach(d => {
-                const regId = String(d.data()?.registrationId || '').trim();
-                if (regId) ids.add(regId);
-              });
-              setLockedRegistrationIds(Array.from(ids));
-            },
-            () => {
-              setLockedRegistrationIds([]);
-            }
-          );
-
-          // Automatic demo-data seeding and legacy background migration are disabled in production
-          // to ensure a clean database reset and require explicit migration approval.
-        } else if (role === 'GREEN_ROOM_STAFF') {
-          // Green Room Staff need to look up APPROVED competition registrations before
-          // assigning anonymous Code Letters. They must not receive Admin-only judge
-          // assignments or participant management data.
-          const approvedRegs = query(
-            festCol(firestore, 'registrations'),
-            where('status', '==', 'APPROVED')
-          );
-          unsubRegs = onSnapshot(
-            approvedRegs,
-            (snapshot) => {
-              const assignedRegistrations: Registration[] = snapshot.docs.map(d => {
-                const dt = d.data();
-                return {
-                  id: d.id,
-                  code: dt.code || '',
-                  participantId: dt.participantId,
-                  groupLeaderId: dt.groupLeaderId,
-                  groupSize: dt.groupSize,
-                  participantName: dt.participantName || '',
-                  teamId: dt.teamId || '',
-                  teamCode: dt.teamCode || '',
-                  teamName: dt.teamName || '',
-                  categoryId: dt.categoryId || '',
-                  categoryName: dt.categoryName || '',
-                  competitionId: dt.competitionId || '',
-                  competitionName: dt.competitionName || '',
-                  type: dt.type || 'SOLO',
-                  chestNumber: dt.chestNumber || '',
-                  status: dt.status || 'PENDING',
-                  groupMembers: dt.groupMembers,
-                  groupMemberIds: Array.isArray(dt.groupMemberIds) ? dt.groupMemberIds : [],
-                  groupMemberSnapshots: Array.isArray(dt.groupMemberSnapshots) ? dt.groupMemberSnapshots : [],
-                  registeredAt: dt.registeredAt || ''
-                };
-              });
-              setRegistrations(assignedRegistrations);
-              setRegistrationsSyncState('ready');
-            },
-            (err) => {
-              console.warn('[FestContext] Green Room Staff registrations sync failed:', err);
-              setRegistrations([]);
-              setRegistrationsSyncState('error');
-            }
-          );
-        } else if (role === 'TEAM_MANAGER' && teamId) {
-          // 1. Team Manager reads ONLY their own team's participants
-          const partsQ = query(festCol(firestore, 'participants'), where('teamId', '==', teamId));
-          unsubParts = onSnapshot(
-            partsQ,
-            (snapshot) => {
-              const liveParts: Participant[] = snapshot.docs.map(d => {
-                const dt = d.data();
-                return {
-                  id: d.id,
-                  bib: dt.bib || '',
-                  name: dt.name || '',
-                  place: typeof dt.place === 'string' ? dt.place : '',
-                  email: dt.email || '',
-                  phone: dt.phone || '',
-                  teamId: dt.teamId || '',
-                  teamCode: dt.teamCode || '',
-                  teamName: dt.teamName || '',
-                  categoryId: dt.categoryId || '',
-                  categoryName: dt.categoryName || '',
-                  classGrade: dt.classGrade || '',
-                  division: dt.division || '',
-                  dob: dt.dob || '',
-                  photoUrl: dt.photoUrl || '',
-                  registeredEventIds: Array.isArray(dt.registeredEventIds) ? dt.registeredEventIds.filter((eventId: unknown): eventId is string => typeof eventId === 'string') : [],
-                  idStatus: dt.idStatus || 'GENERATED',
-                  remarks: dt.remarks
-                };
-              });
-              setParticipants(liveParts);
-              setParticipantsSyncState('ready');
-            },
-            (err) => {
-              setParticipantsSyncState('error');
-              console.warn('[FestContext] Firestore team participants sync warning:', err);
-            }
-          );
-
-          // 2. Team Manager reads ONLY their own team's registrations
-          const regsQ = query(festCol(firestore, 'registrations'), where('teamId', '==', teamId));
-          unsubRegs = onSnapshot(
-            regsQ,
-            (snapshot) => {
-              const liveRegs: Registration[] = snapshot.docs.map(d => {
-                const dt = d.data();
-                return {
-                  id: d.id,
-                  code: dt.code || '',
-                  participantId: dt.participantId,
-                  groupLeaderId: dt.groupLeaderId,
-                  groupSize: dt.groupSize,
-                  participantName: dt.participantName || '',
-                  teamId: dt.teamId || '',
-                  teamCode: dt.teamCode || '',
-                  teamName: dt.teamName || '',
-                  categoryId: dt.categoryId || '',
-                  categoryName: dt.categoryName || '',
-                  competitionId: dt.competitionId || '',
-                  competitionName: dt.competitionName || '',
-                  type: dt.type || 'SOLO',
-                  chestNumber: dt.chestNumber || '',
-                  status: dt.status || 'PENDING',
-                  groupMembers: dt.groupMembers,
-                  groupMemberIds: Array.isArray(dt.groupMemberIds) ? dt.groupMemberIds : [],
-                  groupMemberSnapshots: Array.isArray(dt.groupMemberSnapshots) ? dt.groupMemberSnapshots : [],
-                  registeredAt: dt.registeredAt || ''
-                };
-              });
-              setRegistrations(liveRegs);
-              setRegistrationsSyncState('ready');
-              if (teamLockTimer !== null) {
-                window.clearTimeout(teamLockTimer);
-              }
-              if (liveRegs.length === 0) {
-                setLockedRegistrationIds([]);
-                return;
-              }
-              teamLockTimer = window.setTimeout(() => {
-                teamLockTimer = null;
-                void user.getIdToken()
-                  .then(token => fetch('/api/registrations/locked', {
-                    headers: scopedHeaders({ Authorization: `Bearer ${token}` }),
-                    cache: 'no-store'
-                  }))
-                  .then(res => (res.ok ? res.json() : null))
-                  .then((data: { lockedRegistrationIds?: string[] } | null) => {
-                    if (data && Array.isArray(data.lockedRegistrationIds)) {
-                      setLockedRegistrationIds(data.lockedRegistrationIds);
-                    }
-                  })
-                  .catch(() => {});
-              }, 400);
-            },
-            (err) => {
-              setRegistrationsSyncState('error');
-              console.warn('[FestContext] Firestore team registrations sync warning:', err);
-            }
-          );
-
-          // Stale local participant/registration auto-migration is disabled to prevent accidental recreation.
-        } else if (role === 'TEAM_MANAGER') {
-          setParticipantsSyncState('error');
-          setRegistrationsSyncState('error');
-          console.warn('[FestContext] Team Manager session is missing an assigned team ID.');
-        }
-      } catch (authErr) {
-        setParticipantsSyncState('error');
-        setRegistrationsSyncState('error');
-        console.warn('[FestContext] Auth state token check warning:', authErr);
-      }
-    });
-
-    return () => {
-      unsubAuth();
-      if (teamLockTimer !== null) window.clearTimeout(teamLockTimer);
-      if (unsubParts) unsubParts();
-      if (unsubRegs) unsubRegs();
-      if (unsubJudges) unsubJudges();
-      if (unsubGreenRoom) unsubGreenRoom();
-    };
-  }, [isIsolatedDemoOrTest, currentTeamUser, setMarkEntries]);
+  }, [isIsolatedDemoOrTest, authSessionMode, scopedHeaders, supabase]);
 
   // Sync state to localStorage only in offline demo mode
   useEffect(() => {
@@ -2116,17 +1562,17 @@ export function FestProvider({
       setThemePreviewOverride(null);
       return;
     }
-    if (!db || !auth?.currentUser) {
+    const token = await getSupabaseAccessToken();
+    if (!token) {
       throw new Error('Chief Administrator authentication is required to save settings.');
     }
-    const token = await auth.currentUser.getIdToken();
     const res = await fetch('/api/admin/theme', {
       method: 'POST',
       headers: scopedHeaders({
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       }),
-      body: JSON.stringify(sanitizeForFirestore(newTheme)),
+      body: JSON.stringify(newTheme),
     });
     const payload = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -2142,11 +1588,10 @@ export function FestProvider({
     let rebalancedList: Category[] | null = null;
 
     if (!isIsolatedDemoOrTest) {
-      const user = auth?.currentUser;
-      if (!user) {
+      const token = await getSupabaseAccessToken();
+      if (!token) {
         throw new Error('Authentication required: Administrator sign-in is required to save a category.');
       }
-      const token = await user.getIdToken();
       const res = await fetch('/api/admin/categories', {
         method: 'POST',
         headers: scopedHeaders({
@@ -2180,9 +1625,6 @@ export function FestProvider({
       const merged = [...categories, newCat];
       const starts = rebalanceAutoCategoryChestStarts(merged, counts);
       rebalancedList = merged.map(c => ({ ...c, chestNumberStart: starts.get(c.id) }));
-      if (db) {
-        await setDoc(festDoc(db, 'categories', newId), sanitizeForFirestore(rebalancedList.find(c => c.id === newId) || newCat));
-      }
     }
 
     setCategories(prev => rebalancedList ?? [...prev.filter(c => c.id !== newCat.id), newCat]);
@@ -2205,11 +1647,10 @@ export function FestProvider({
     let rebalancedList: Category[] | null = null;
 
     if (!isIsolatedDemoOrTest) {
-      const user = auth?.currentUser;
-      if (!user) {
+      const token = await getSupabaseAccessToken();
+      if (!token) {
         throw new Error('Authentication required: Administrator sign-in is required to update a category.');
       }
-      const token = await user.getIdToken();
       const res = await fetch(`/api/admin/categories/${encodeURIComponent(id)}`, {
         method: 'PATCH',
         headers: scopedHeaders({
@@ -2228,9 +1669,6 @@ export function FestProvider({
         rebalancedList = data.categories as Category[];
       }
     } else {
-      if (db) {
-        await updateDoc(festDoc(db, 'categories', id), sanitizeForFirestore(updated));
-      }
       const counts = new Map<string, number>();
       participants.forEach(p => { if (p.categoryId) counts.set(p.categoryId, (counts.get(p.categoryId) || 0) + 1); });
       const merged = categories.map(c => (c.id === id ? { ...c, ...updated } : c));
@@ -2274,11 +1712,10 @@ export function FestProvider({
 
     // 2. In non-isolated mode, execute server deletion via Admin API
     if (!isIsolatedDemoOrTest) {
-      const user = auth?.currentUser;
-      if (!user) {
+      const token = await getSupabaseAccessToken();
+      if (!token) {
         throw new Error('Authentication required: Administrator sign-in is required to delete a category.');
       }
-      const token = await user.getIdToken();
       const res = await fetch(`/api/admin/categories/${encodeURIComponent(id)}`, {
         method: 'DELETE',
         headers: scopedHeaders({
@@ -2324,7 +1761,7 @@ export function FestProvider({
     const optionalFields = teamData as Partial<Team>;
     const customId = optionalFields.id;
     const newId = customId || ('team-' + Date.now().toString(36) + '-' + Math.random().toString(36).substring(2, 6));
-    const newTeam: Team = {
+    let createdTeam: Team = {
       ...teamData,
       id: newId,
       contestantsCount: optionalFields.contestantsCount || 0,
@@ -2337,30 +1774,60 @@ export function FestProvider({
       thirdCount: optionalFields.thirdCount || 0,
       rank: optionalFields.rank || (teams.length + 1)
     };
-    if (!isIsolatedDemoOrTest && db) {
-      await setDoc(festDoc(db, 'teams', newId), sanitizeForFirestore(newTeam), { merge: true });
+    if (!isIsolatedDemoOrTest) {
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Unauthorized: Administrator sign-in is required.');
+      const res = await fetch('/api/admin/teams', {
+        method: 'POST',
+        headers: scopedHeaders({
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        }),
+        body: JSON.stringify(teamData),
+      });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(payload.error || 'Could not create team.');
+      if (payload.team) createdTeam = payload.team as Team;
     }
     setTeams(prev => {
-      const idx = prev.findIndex(t => t.id === newTeam.id);
+      const idx = prev.findIndex(t => t.id === createdTeam.id);
       if (idx !== -1) {
         const updated = [...prev];
-        updated[idx] = { ...updated[idx], ...newTeam };
+        updated[idx] = { ...updated[idx], ...createdTeam };
         return updated;
       }
-      return [...prev, newTeam];
+      return [...prev, createdTeam];
     });
   };
 
   const updateTeam = async (id: string, updated: Partial<Team>) => {
-    if (!isIsolatedDemoOrTest && db) {
-      await updateDoc(festDoc(db, 'teams', id), sanitizeForFirestore(updated));
+    if (!isIsolatedDemoOrTest) {
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Unauthorized: Administrator sign-in is required.');
+      const res = await fetch(`/api/admin/teams/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: scopedHeaders({
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        }),
+        body: JSON.stringify(updated),
+      });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(payload.error || 'Could not update team.');
     }
     setTeams(prev => prev.map(t => t.id === id ? { ...t, ...updated } : t));
   };
 
   const deleteTeam = async (id: string) => {
-    if (!isIsolatedDemoOrTest && db) {
-      await deleteDoc(festDoc(db, 'teams', id));
+    if (!isIsolatedDemoOrTest) {
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Unauthorized: Administrator sign-in is required.');
+      const res = await fetch(`/api/admin/teams/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: scopedHeaders({ Authorization: `Bearer ${token}` }),
+      });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(payload.error || 'Could not delete team.');
     }
     setTeams(prev => prev.filter(t => t.id !== id));
   };
@@ -2374,27 +1841,28 @@ export function FestProvider({
       throw new Error(`Duplicate Competition Code: "${normalizedCode}" is already assigned to "${duplicateInState.name}". Edit the existing competition instead of creating another copy.`);
     }
 
-    const newId = 'cmp-' + Date.now().toString(36) + '-' + Math.random().toString(36).substring(2, 6);
-    const newComp: Competition = {
+    let newComp: Competition = {
       ...compData,
       code: normalizedCode,
-      id: newId,
+      id: 'cmp-' + Date.now().toString(36) + '-' + Math.random().toString(36).substring(2, 6),
       entriesCount: 0
     };
-    if (!isIsolatedDemoOrTest && db) {
-      const existingCompetitions = await getDocs(festCol(db, 'competitions'));
-      const firestoreRows = existingCompetitions.docs.map(document => ({
-        id: document.id,
-        code: String(document.data().code || ''),
-        name: String(document.data().name || 'an existing competition')
-      }));
-      const duplicate = findDuplicateCompetitionCode(firestoreRows, normalizedCode);
-      if (duplicate) {
-        throw new Error(`Duplicate Competition Code: "${normalizedCode}" is already assigned to "${duplicate.name}". No new competition was created.`);
-      }
-      await setDoc(festDoc(db, 'competitions', newId), sanitizeForFirestore(newComp));
+    if (!isIsolatedDemoOrTest) {
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Unauthorized: Administrator sign-in is required.');
+      const res = await fetch('/api/admin/competitions', {
+        method: 'POST',
+        headers: scopedHeaders({
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        }),
+        body: JSON.stringify({ ...compData, code: normalizedCode }),
+      });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(payload.error || 'Failed to create competition.');
+      if (payload.competition) newComp = payload.competition as Competition;
     }
-    setCompetitions(prev => [...prev.filter(c => c.id !== newId), newComp]);
+    setCompetitions(prev => [...prev.filter(c => c.id !== newComp.id), newComp]);
   };
 
   const updateCompetition = async (id: string, updated: Partial<Competition>) => {
@@ -2408,35 +1876,32 @@ export function FestProvider({
       if (duplicateInState) {
         throw new Error(`Duplicate Competition Code: "${normalizedCode}" is already assigned to "${duplicateInState.name}".`);
       }
-      if (!isIsolatedDemoOrTest && db) {
-        const existingCompetitions = await getDocs(festCol(db, 'competitions'));
-        const firestoreRows = existingCompetitions.docs.map(document => ({
-          id: document.id,
-          code: String(document.data().code || ''),
-          name: String(document.data().name || 'an existing competition')
-        }));
-        const duplicate = findDuplicateCompetitionCode(firestoreRows, normalizedCode, id);
-        if (duplicate) {
-          throw new Error(`Duplicate Competition Code: "${normalizedCode}" is already assigned to "${duplicate.name}".`);
-        }
-      }
       payload = { ...updated, code: normalizedCode };
     }
 
-    if (!isIsolatedDemoOrTest && db) {
-      await updateDoc(festDoc(db, 'competitions', id), sanitizeForFirestore(payload));
+    if (!isIsolatedDemoOrTest) {
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Unauthorized: Administrator sign-in is required.');
+      const res = await fetch(`/api/admin/competitions/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: scopedHeaders({
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        }),
+        body: JSON.stringify(payload),
+      });
+      const resPayload = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(resPayload.error || 'Failed to update competition.');
     }
     setCompetitions(prev => prev.map(c => c.id === id ? { ...c, ...payload } : c));
   };
 
   const deleteCompetition = async (id: string) => {
-    // 1. In non-isolated mode, execute server cascade deletion via Admin API first
     if (!isIsolatedDemoOrTest) {
-      const user = auth?.currentUser;
-      if (!user) {
+      const token = await getSupabaseAccessToken();
+      if (!token) {
         throw new Error('Authentication required: Administrator sign-in is required to delete a competition.');
       }
-      const token = await user.getIdToken();
       const res = await fetch(`/api/admin/competitions/${encodeURIComponent(id)}`, {
         method: 'DELETE',
         headers: scopedHeaders({
@@ -2495,12 +1960,10 @@ export function FestProvider({
     let updatedCount = competitions.filter(c => doesCompetitionMatchLimitScope(c.type, targetType)).length;
 
     if (!isIsolatedDemoOrTest) {
-      await auth?.authStateReady?.().catch(() => {});
-      const user = auth?.currentUser;
-      if (!user) {
+      const token = await getSupabaseAccessToken();
+      if (!token) {
         throw new Error('Authentication required: Sign in as an administrator to update competition limits.');
       }
-      const token = await user.getIdToken();
       const res = await fetch('/api/admin/competitions/limit', {
         method: 'PATCH',
         headers: scopedHeaders({
@@ -2546,16 +2009,16 @@ export function FestProvider({
 
   const addParticipant = async (partData: Omit<Participant, 'id' | 'bib' | 'idStatus'>) => {
     let newParticipant: Participant;
-    if (!isIsolatedDemoOrTest && db) {
-      const user = auth?.currentUser;
-      if (!user) throw new Error('Unauthorized: Sign in before registering a participant.');
+    if (!isIsolatedDemoOrTest) {
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Unauthorized: Sign in before registering a participant.');
       if (!partData.teamId) throw new Error('Validation Error: Participant team is required.');
 
       const response = await fetch(`/api/team/${encodeURIComponent(partData.teamId)}/participants`, {
         method: 'POST',
         headers: scopedHeaders({
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${await user.getIdToken()}`
+          Authorization: `Bearer ${token}`
         }),
         body: JSON.stringify(partData)
       });
@@ -2596,42 +2059,15 @@ export function FestProvider({
     if (!part) return [];
     if (part.categoryId === newCategoryId) return [];
 
-    let allCats = categories;
-    let targetCat = allCats.find(c => c.id === newCategoryId);
-    let allComps = competitions;
-    let relevantRegs: Registration[] = [];
-
-    if (!isIsolatedDemoOrTest && db) {
-      const firestore = db;
-      try {
-        const [catsSnap, compsSnap, regsSnap, grpRegsSnap, memberRegsSnap] = await Promise.all([
-          getDocs(festCol(firestore, 'categories')),
-          getDocs(festCol(firestore, 'competitions')),
-          getDocs(query(festCol(firestore, 'registrations'), where('participantId', '==', participantId))),
-          getDocs(query(festCol(firestore, 'registrations'), where('groupLeaderId', '==', participantId))),
-          getDocs(query(festCol(firestore, 'registrations'), where('groupMemberIds', 'array-contains', participantId)))
-        ]);
-
-        allCats = catsSnap.docs.map(d => ({ id: d.id, ...d.data() } as Category));
-        targetCat = allCats.find(c => c.id === newCategoryId);
-        allComps = compsSnap.docs.map(d => ({ id: d.id, ...d.data() } as Competition));
-
-        const seenRegIds = new Set<string>();
-        const fetchedRegs: Registration[] = [];
-        for (const snap of [...regsSnap.docs, ...grpRegsSnap.docs, ...memberRegsSnap.docs]) {
-          if (!seenRegIds.has(snap.id)) {
-            seenRegIds.add(snap.id);
-            fetchedRegs.push({ id: snap.id, ...snap.data() } as Registration);
-          }
-        }
-        relevantRegs = fetchedRegs;
-      } catch (err) {
-        console.warn('[FestContext] Firestore conflict check fallback to state:', err);
-        relevantRegs = registrations.filter(r => r.participantId === participantId || r.groupLeaderId === participantId || (Array.isArray(r.groupMemberIds) && r.groupMemberIds.includes(participantId)));
-      }
-    } else {
-      relevantRegs = registrations.filter(r => r.participantId === participantId || r.groupLeaderId === participantId);
-    }
+    const allCats = categories;
+    const targetCat = allCats.find(c => c.id === newCategoryId);
+    const allComps = competitions;
+    const relevantRegs: Registration[] = registrations.filter(
+      r =>
+        r.participantId === participantId ||
+        r.groupLeaderId === participantId ||
+        (Array.isArray(r.groupMemberIds) && r.groupMemberIds.includes(participantId))
+    );
 
     const activeRegs = relevantRegs.filter(r => (r.status as string) !== 'REJECTED' && (r.status as string) !== 'CANCELLED');
     const simulatedParticipant: Participant = {
@@ -2688,10 +2124,9 @@ export function FestProvider({
     const newTeamId = updated.teamId;
     const isTeamChanged = Boolean(newTeamId && oldTeamId && newTeamId !== oldTeamId);
 
-    if (!isIsolatedDemoOrTest && db) {
-      const user = auth?.currentUser;
-      if (!user) throw new Error('Unauthorized: Sign in before updating a participant.');
-      const token = await user.getIdToken();
+    if (!isIsolatedDemoOrTest) {
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Unauthorized: Sign in before updating a participant.');
       const response = await fetch(`/api/participants/${encodeURIComponent(id)}`, {
         method: 'PATCH',
         headers: scopedHeaders({
@@ -2761,13 +2196,15 @@ export function FestProvider({
 
   const deleteParticipant = async (id: string) => {
     const partToDelete = participants.find(p => p.id === id);
-    if (!isIsolatedDemoOrTest && db) {
-      await deleteDoc(festDoc(db, 'participants', id));
-      if (partToDelete?.teamId) {
-        await updateDoc(festDoc(db, 'teams', partToDelete.teamId), {
-          contestantsCount: Math.max(0, (teams.find(t => t.id === partToDelete.teamId)?.contestantsCount || 1) - 1)
-        }).catch(() => {});
-      }
+    if (!isIsolatedDemoOrTest) {
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Unauthorized: Sign in before deleting a participant.');
+      const res = await fetch(`/api/participants/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: scopedHeaders({ Authorization: `Bearer ${token}` }),
+      });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(payload.error || 'Could not delete participant.');
     }
     setParticipants(prev => prev.filter(p => p.id !== id));
     if (partToDelete?.teamId) {
@@ -2787,16 +2224,16 @@ export function FestProvider({
       throw new Error('Registration Locked: Competition registration is currently locked by festival administration.');
     }
     let newRegistrations: Registration[];
-    if (!isIsolatedDemoOrTest && db) {
-      const user = auth?.currentUser;
-      if (!user) throw new Error('Unauthorized: Sign in before registering for a competition.');
+    if (!isIsolatedDemoOrTest) {
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Unauthorized: Sign in before registering for a competition.');
       if (!regData.teamId) throw new Error('Validation Error: Registration team is required.');
 
       const response = await fetch(`/api/team/${encodeURIComponent(regData.teamId)}/registrations`, {
         method: 'POST',
         headers: scopedHeaders({
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${await user.getIdToken()}`
+          Authorization: `Bearer ${token}`
         }),
         body: JSON.stringify({
           competitionId: regData.competitionId,
@@ -2889,7 +2326,7 @@ export function FestProvider({
       const newIds = new Set(newRegistrations.map(r => r.id));
       return [...prev.filter(r => !newIds.has(r.id)), ...newRegistrations];
     });
-    if (isIsolatedDemoOrTest || !db) {
+    if (isIsolatedDemoOrTest) {
       setCompetitions(prev => prev.map(c => c.id === regData.competitionId
         ? { ...c, entriesCount: c.entriesCount + newRegistrations.length }
         : c
@@ -2907,8 +2344,9 @@ export function FestProvider({
     let targetGroupMembers: string[] = Array.from(new Set([...(Array.isArray(existingReg?.groupMembers) ? existingReg.groupMembers : []), ...(Array.isArray(existingReg?.groupMemberIds) ? existingReg.groupMemberIds : [])]));
     let prevStatus: string | undefined = existingReg?.status;
 
-    if (!isIsolatedDemoOrTest && auth?.currentUser) {
-      const token = await auth.currentUser.getIdToken();
+    if (!isIsolatedDemoOrTest) {
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Unauthorized: Sign in before updating registration status.');
       const res = await fetch(`/api/registrations/${encodeURIComponent(id)}`, {
         method: 'PATCH',
         headers: scopedHeaders({
@@ -2932,117 +2370,6 @@ export function FestProvider({
         targetPartId = data.affectedParticipantIds[0];
         targetGroupMembers = data.affectedParticipantIds.slice(1);
       }
-    } else if (!isIsolatedDemoOrTest && db) {
-      const firestore = db;
-      let otherActiveCompRegs: DocumentData[] = [];
-
-      const estCompId = existingReg?.competitionId;
-      if (estCompId) {
-        try {
-          const qSnap = await getDocs(query(
-            festCol(firestore, 'registrations'),
-            where('competitionId', '==', estCompId)
-          ));
-          otherActiveCompRegs = qSnap.docs
-            .filter(d => d.id !== id)
-            .map(d => d.data())
-            .filter(data => data.status !== 'REJECTED' && data.status !== 'CANCELLED');
-        } catch {
-          otherActiveCompRegs = registrations.filter(r =>
-            r.id !== id &&
-            r.competitionId === estCompId &&
-            r.status !== 'REJECTED' &&
-            r.status !== 'CANCELLED'
-          );
-        }
-      }
-
-      await runTransaction(firestore, async (transaction) => {
-        const regRef = festDoc(firestore, 'registrations', id);
-        const regSnap = await transaction.get(regRef);
-        if (!regSnap.exists()) return;
-
-        const regData = regSnap.data();
-        prevStatus = regData.status;
-        targetCompId = regData.competitionId;
-        targetPartId = regData.participantId || regData.groupLeaderId;
-        targetGroupMembers = Array.from(new Set([...(Array.isArray(regData.groupMembers) ? regData.groupMembers : []), ...(Array.isArray(regData.groupMemberIds) ? regData.groupMemberIds : [])]));
-
-        if (prevStatus === status) return;
-
-        const allAffectedPartIds = Array.from(new Set([targetPartId, ...targetGroupMembers])).filter(Boolean) as string[];
-        const wasApproved = prevStatus === 'APPROVED';
-        const isApproved = status === 'APPROVED';
-        const wasActive = prevStatus !== 'REJECTED' && prevStatus !== 'CANCELLED';
-        const willBeActive = status !== 'REJECTED' && status !== 'CANCELLED';
-
-        let compSnap = null;
-        if (targetCompId && (wasApproved !== isApproved || (!wasActive && willBeActive))) {
-          compSnap = await transaction.get(festDoc(firestore, 'competitions', targetCompId));
-        }
-
-        if (!wasActive && willBeActive && targetCompId && compSnap && compSnap.exists()) {
-          const targetTeamId = String(regData.teamId || '');
-          const maximumEntries = resolveMaxEntriesPerTeam(compSnap.data() as Record<string, unknown>);
-          const activeTeamEntriesCount = otherActiveCompRegs.filter(r => r.teamId === targetTeamId).length;
-          if (targetTeamId && activeTeamEntriesCount >= maximumEntries) {
-            throw new Error(
-              `Validation Error: This team can register up to ${maximumEntries} entr${maximumEntries === 1 ? 'y' : 'ies'} for this competition; ${activeTeamEntriesCount} already active.`
-            );
-          }
-        }
-
-        const partSnaps = await Promise.all(
-          allAffectedPartIds.map(pId => transaction.get(festDoc(firestore, 'participants', pId)))
-        );
-
-        // 1. Update status
-        transaction.update(regRef, { status });
-
-        // 2. Manage entriesCount
-        if (wasApproved && !isApproved && compSnap && compSnap.exists()) {
-          const currentEntries = Number(compSnap.data().entriesCount ?? 0);
-          transaction.update(festDoc(firestore, 'competitions', targetCompId!), { entriesCount: Math.max(0, currentEntries - 1) });
-        } else if (!wasApproved && isApproved && compSnap && compSnap.exists()) {
-          const currentEntries = Number(compSnap.data().entriesCount ?? 0);
-          transaction.update(festDoc(firestore, 'competitions', targetCompId!), { entriesCount: currentEntries + 1 });
-        }
-
-        // 3. Manage registeredEventIds transitions
-        if (status === 'REJECTED' || status === 'CANCELLED') {
-          partSnaps.forEach((pSnap, idx) => {
-            if (pSnap.exists() && targetCompId) {
-              const pId = allAffectedPartIds[idx];
-              const hasOtherActive = otherActiveCompRegs.some(r =>
-                r.participantId === pId ||
-                r.groupLeaderId === pId ||
-                (Array.isArray(r.groupMembers) && r.groupMembers.includes(pId)) ||
-                (Array.isArray(r.groupMemberIds) && r.groupMemberIds.includes(pId))
-              );
-              if (!hasOtherActive) {
-                const existingEvents: string[] = Array.isArray(pSnap.data().registeredEventIds)
-                  ? pSnap.data().registeredEventIds
-                  : [];
-                transaction.update(festDoc(firestore, 'participants', pId), {
-                  registeredEventIds: existingEvents.filter(eId => eId !== targetCompId)
-                });
-              }
-            }
-          });
-        } else if (status === 'APPROVED' || status === 'PENDING') {
-          partSnaps.forEach((pSnap, idx) => {
-            if (pSnap.exists() && targetCompId) {
-              const pId = allAffectedPartIds[idx];
-              const existingEvents: string[] = Array.isArray(pSnap.data().registeredEventIds)
-                ? pSnap.data().registeredEventIds
-                : [];
-              transaction.update(festDoc(firestore, 'participants', pId), {
-                registeredEventIds: Array.from(new Set([...existingEvents, targetCompId]))
-              });
-            }
-          });
-        }
-      });
     } else if (existingReg) {
       const wasActive = prevStatus !== 'REJECTED' && prevStatus !== 'CANCELLED';
       const willBeActive = status !== 'REJECTED' && status !== 'CANCELLED';
@@ -3120,8 +2447,9 @@ export function FestProvider({
     let targetGroupMembers: string[] = Array.from(new Set([...(Array.isArray(regToDelete?.groupMembers) ? regToDelete.groupMembers : []), ...(Array.isArray(regToDelete?.groupMemberIds) ? regToDelete.groupMemberIds : [])]));
     let wasApproved = regToDelete ? (regToDelete.status === 'APPROVED' || !regToDelete.status) : false;
 
-    if (!isIsolatedDemoOrTest && auth?.currentUser) {
-      const token = await auth.currentUser.getIdToken();
+    if (!isIsolatedDemoOrTest) {
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Unauthorized: Sign in before deleting a registration.');
       const res = await fetch(`/api/registrations/${encodeURIComponent(id)}`, {
         method: 'DELETE',
         headers: scopedHeaders({
@@ -3143,84 +2471,6 @@ export function FestProvider({
         targetPartId = data.affectedParticipantIds[0];
         targetGroupMembers = data.affectedParticipantIds.slice(1);
       }
-    } else if (!isIsolatedDemoOrTest && db) {
-      const firestore = db;
-      let otherActiveCompRegs: DocumentData[] = [];
-      if (targetCompId) {
-        try {
-          const qSnap = await getDocs(query(
-            festCol(firestore, 'registrations'),
-            where('competitionId', '==', targetCompId)
-          ));
-          otherActiveCompRegs = qSnap.docs
-            .filter(d => d.id !== id)
-            .map(d => d.data())
-            .filter(data => data.status !== 'REJECTED' && data.status !== 'CANCELLED');
-        } catch {
-          otherActiveCompRegs = registrations.filter(r =>
-            r.id !== id &&
-            r.competitionId === targetCompId &&
-            r.status !== 'REJECTED' &&
-            r.status !== 'CANCELLED'
-          );
-        }
-      }
-
-      await runTransaction(firestore, async (transaction) => {
-        const regRef = festDoc(firestore, 'registrations', id);
-        const regSnap = await transaction.get(regRef);
-        if (!regSnap.exists()) {
-          // Document already deleted or missing (safe idempotency against duplicate deletes)
-          return;
-        }
-
-        const regData = regSnap.data();
-        targetCompId = regData.competitionId || targetCompId;
-        targetPartId = regData.participantId || regData.groupLeaderId || targetPartId;
-        targetGroupMembers = Array.from(new Set([...(Array.isArray(regData.groupMembers) ? regData.groupMembers : []), ...(Array.isArray(regData.groupMemberIds) ? regData.groupMemberIds : [])]));
-        wasApproved = regData.status === 'APPROVED' || !regData.status;
-
-        const allAffectedPartIds = Array.from(new Set([targetPartId, ...targetGroupMembers])).filter(Boolean) as string[];
-
-        let compSnap = null;
-        if (targetCompId && wasApproved) {
-          compSnap = await transaction.get(festDoc(firestore, 'competitions', targetCompId));
-        }
-
-        const partSnaps = await Promise.all(
-          allAffectedPartIds.map(pId => transaction.get(festDoc(firestore, 'participants', pId)))
-        );
-
-        // 1. Delete registration
-        transaction.delete(regRef);
-
-        // 2. Decrement competition entriesCount only if registration was approved (prevent negative counts)
-        if (wasApproved && compSnap && compSnap.exists()) {
-          const currentEntries = Number(compSnap.data().entriesCount ?? 0);
-          const newEntries = Math.max(0, currentEntries - 1);
-          transaction.update(festDoc(firestore, 'competitions', targetCompId!), { entriesCount: newEntries });
-        }
-
-        // 3. Remove competitionId from participant registeredEventIds ONLY IF no other active registration exists
-        partSnaps.forEach((pSnap, idx) => {
-          if (pSnap.exists() && targetCompId) {
-            const pId = allAffectedPartIds[idx];
-            const hasOtherActive = otherActiveCompRegs.some(r =>
-              r.participantId === pId ||
-              r.groupLeaderId === pId ||
-              (Array.isArray(r.groupMembers) && r.groupMembers.includes(pId)) ||
-                (Array.isArray(r.groupMemberIds) && r.groupMemberIds.includes(pId))
-            );
-            if (!hasOtherActive) {
-              const existingEvents: string[] = Array.isArray(pSnap.data().registeredEventIds)
-                ? pSnap.data().registeredEventIds
-                : [];
-              const updatedEvents = existingEvents.filter(eId => eId !== targetCompId);
-              transaction.update(festDoc(firestore, 'participants', pId), { registeredEventIds: updatedEvents });
-            }
-          }
-        });
-      });
     }
 
     // Synchronize local React state
@@ -3257,61 +2507,112 @@ export function FestProvider({
 
   const addStage = async (stageData: Omit<Stage, 'id'>) => {
     const newId = 'stg-' + Date.now().toString(36) + '-' + Math.random().toString(36).substring(2, 6);
-    const newStage: Stage = {
-      ...stageData,
-      id: newId
-    };
-    if (!isIsolatedDemoOrTest && db) {
-      await setDoc(festDoc(db, 'stages', newId), sanitizeForFirestore(newStage));
+    let newStage: Stage = { ...stageData, id: newId };
+    if (!isIsolatedDemoOrTest) {
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Unauthorized: Administrator sign-in is required.');
+      const res = await fetch('/api/admin/stages', {
+        method: 'POST',
+        headers: scopedHeaders({
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        }),
+        body: JSON.stringify(stageData),
+      });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(payload.error || 'Could not create stage.');
+      if (payload.stage) newStage = payload.stage as Stage;
     }
-    setStages(prev => [...prev.filter(s => s.id !== newId), newStage]);
+    setStages(prev => [...prev.filter(s => s.id !== newStage.id), newStage]);
   };
 
   const updateStage = async (id: string, updated: Partial<Stage>) => {
-    if (!isIsolatedDemoOrTest && db) {
-      await updateDoc(festDoc(db, 'stages', id), sanitizeForFirestore(updated));
+    if (!isIsolatedDemoOrTest) {
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Unauthorized: Administrator sign-in is required.');
+      const res = await fetch(`/api/admin/stages/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: scopedHeaders({
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        }),
+        body: JSON.stringify(updated),
+      });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(payload.error || 'Could not update stage.');
     }
     setStages(prev => prev.map(s => s.id === id ? { ...s, ...updated } : s));
   };
 
   const deleteStage = async (id: string) => {
-    if (!isIsolatedDemoOrTest && db) {
-      await deleteDoc(festDoc(db, 'stages', id));
+    if (!isIsolatedDemoOrTest) {
+      const token = await getSupabaseAccessToken();
+      if (!token) throw new Error('Unauthorized: Administrator sign-in is required.');
+      const res = await fetch(`/api/admin/stages/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: scopedHeaders({ Authorization: `Bearer ${token}` }),
+      });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(payload.error || 'Could not delete stage.');
     }
     setStages(prev => prev.filter(s => s.id !== id));
   };
 
   const addSchedule = async (slotData: Omit<ScheduleSlot, 'id'>) => {
     const newId = 'sch-' + Date.now().toString(36) + '-' + Math.random().toString(36).substring(2, 6);
-    const newSlot: ScheduleSlot = {
-      ...slotData,
-      id: newId
-    };
+    let newSlot: ScheduleSlot = { ...slotData, id: newId };
     if (!isIsolatedDemoOrTest) {
-      if (!db || !auth?.currentUser) {
-        throw new Error('Administrator sign-in and a live Firestore connection are required to save schedule changes.');
+      const token = await getSupabaseAccessToken();
+      if (!token) {
+        throw new Error('Administrator sign-in is required to save schedule changes.');
       }
-      await setDoc(festDoc(db, 'schedules', newId), sanitizeForFirestore(newSlot));
+      const res = await fetch('/api/admin/schedules', {
+        method: 'POST',
+        headers: scopedHeaders({
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        }),
+        body: JSON.stringify(slotData),
+      });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(payload.error || 'Could not create schedule slot.');
+      if (payload.schedule) newSlot = payload.schedule as ScheduleSlot;
     }
-    setSchedules(prev => [...prev.filter(s => s.id !== newId), newSlot]);
+    setSchedules(prev => [...prev.filter(s => s.id !== newSlot.id), newSlot]);
   };
 
   const updateSchedule = async (id: string, updated: Partial<ScheduleSlot>) => {
     if (!isIsolatedDemoOrTest) {
-      if (!db || !auth?.currentUser) {
-        throw new Error('Administrator sign-in and a live Firestore connection are required to save schedule changes.');
+      const token = await getSupabaseAccessToken();
+      if (!token) {
+        throw new Error('Administrator sign-in is required to save schedule changes.');
       }
-      await updateDoc(festDoc(db, 'schedules', id), sanitizeForFirestore(updated));
+      const res = await fetch(`/api/admin/schedules/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: scopedHeaders({
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        }),
+        body: JSON.stringify(updated),
+      });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(payload.error || 'Could not update schedule slot.');
     }
     setSchedules(prev => prev.map(s => s.id === id ? { ...s, ...updated } : s));
   };
 
   const deleteSchedule = async (id: string) => {
     if (!isIsolatedDemoOrTest) {
-      if (!db || !auth?.currentUser) {
-        throw new Error('Administrator sign-in and a live Firestore connection are required to save schedule changes.');
+      const token = await getSupabaseAccessToken();
+      if (!token) {
+        throw new Error('Administrator sign-in is required to save schedule changes.');
       }
-      await deleteDoc(festDoc(db, 'schedules', id));
+      const res = await fetch(`/api/admin/schedules/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: scopedHeaders({ Authorization: `Bearer ${token}` }),
+      });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(payload.error || 'Could not delete schedule slot.');
     }
     setSchedules(prev => prev.filter(s => s.id !== id));
   };
@@ -3331,7 +2632,7 @@ export function FestProvider({
     let directUrl: string;
     let autoRevokedIds: string[] = [];
 
-    if (isIsolatedDemoOrTest || !db) {
+    if (isIsolatedDemoOrTest) {
       const creds = await createJudgeAssignment({
         id: 'asgn-' + Date.now().toString(36) + '-' + Math.random().toString(36).substring(2, 6),
         judgeName: params.judgeName,
@@ -3368,8 +2669,8 @@ export function FestProvider({
           .map(entry => entry.id);
       }
     } else {
-      const user = auth?.currentUser;
-      if (!user) {
+      const token = await getSupabaseAccessToken();
+      if (!token) {
         throw new Error('Unauthorized: Sign in as an administrator before assigning judges.');
       }
 
@@ -3377,7 +2678,7 @@ export function FestProvider({
         method: 'POST',
         headers: scopedHeaders({
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${await user.getIdToken()}`
+          Authorization: `Bearer ${token}`
         }),
         body: JSON.stringify({
           competitionId: params.competitionId,
@@ -3468,15 +2769,16 @@ export function FestProvider({
       return {};
     }
 
-    if (!db || !auth?.currentUser) {
-      throw new Error('Administrator sign-in and a live Firestore connection are required to remove a judge.');
+    const token = await getSupabaseAccessToken();
+    if (!token) {
+      throw new Error('Administrator sign-in is required to remove a judge.');
     }
 
     const response = await fetch('/api/admin/judge-assignments/revoke', {
       method: 'POST',
       headers: scopedHeaders({
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${await auth.currentUser.getIdToken()}`
+        Authorization: `Bearer ${token}`
       }),
       body: JSON.stringify({ assignmentId: markEntryId })
     });
@@ -3580,15 +2882,16 @@ export function FestProvider({
       };
     }
 
-    if (!db || !auth?.currentUser) {
-      throw new Error('Administrator sign-in and a live Firestore connection are required to revoke expired judge links.');
+    const token = await getSupabaseAccessToken();
+    if (!token) {
+      throw new Error('Administrator sign-in is required to revoke expired judge links.');
     }
 
     const response = await fetch('/api/admin/judge-assignments/revoke-expired', {
       method: 'POST',
       headers: scopedHeaders({
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${await auth.currentUser.getIdToken()}`
+        Authorization: `Bearer ${token}`
       }),
       body: JSON.stringify(targetCompetitionId ? { competitionId: targetCompetitionId } : {})
     });
@@ -3639,18 +2942,6 @@ export function FestProvider({
       }
       return m;
     }));
-
-    if (!isIsolatedDemoOrTest && db) {
-      try {
-        updateDoc(festDoc(db, 'judgeAssignments', markEntryId), {
-          status: 'SUBMITTED',
-          submittedAt: new Date().toISOString(),
-          verificationHash: verificationHash || ''
-        }).catch(() => {});
-      } catch (err) {
-        console.warn('[FestContext] Firestore submitJudgeMarks error:', err);
-      }
-    }
 
     if (assignment) {
       // A competition is review-ready only after every active assigned judge has submitted.
@@ -3703,8 +2994,8 @@ export function FestProvider({
     action: 'CONFIRM' | 'PUBLISH' | 'UNPUBLISH' | 'ANNOUNCE' | 'UNANNOUNCE',
     payload: Record<string, unknown> = {}
   ) => {
-    const user = auth?.currentUser;
-    if (!user) {
+    const token = await getSupabaseAccessToken();
+    if (!token) {
       throw new Error('Unauthorized: Sign in as an administrator before managing results.');
     }
 
@@ -3712,7 +3003,7 @@ export function FestProvider({
       method: 'POST',
       headers: scopedHeaders({
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${await user.getIdToken()}`
+        Authorization: `Bearer ${token}`
       }),
       body: JSON.stringify({ action, ...payload })
     });
@@ -3724,7 +3015,7 @@ export function FestProvider({
   };
 
   const confirmResultPositionsAndGrades = async (resultId: string, ranks: ResultRank[]) => {
-    if (!isIsolatedDemoOrTest && db) {
+    if (!isIsolatedDemoOrTest) {
       const response = await postAdminResultAction(resultId, 'CONFIRM', { ranks });
       setResults(prev => prev.map(r => r.id === resultId
         ? { ...r, resultStatus: 'READY_TO_PUBLISH', ranks: response.ranks || ranks }
@@ -3747,7 +3038,7 @@ export function FestProvider({
 
   // Official Result Publication: Commits points to Points Ledger and updates team championship points
   const publishResult = async (resultId: string, options?: { markAnnounced?: boolean }) => {
-    if (!isIsolatedDemoOrTest && db) {
+    if (!isIsolatedDemoOrTest) {
       await postAdminResultAction(
         resultId,
         'PUBLISH',
@@ -3821,7 +3112,7 @@ export function FestProvider({
   };
 
   const setResultAnnounced = async (resultId: string, announced: boolean) => {
-    if (!isIsolatedDemoOrTest && db) {
+    if (!isIsolatedDemoOrTest) {
       const response = await postAdminResultAction(resultId, announced ? 'ANNOUNCE' : 'UNANNOUNCE');
       setResults(prev => prev.map(r => r.id === resultId
         ? {
@@ -3849,7 +3140,7 @@ export function FestProvider({
 
   // Result Unpublishing / Revision Reversal
   const unpublishResult = async (resultId: string, reason: string = 'Administrative review') => {
-    if (!isIsolatedDemoOrTest && db) {
+    if (!isIsolatedDemoOrTest) {
       await postAdminResultAction(resultId, 'UNPUBLISH', { reason });
       return;
     }
@@ -3891,9 +3182,8 @@ export function FestProvider({
   };
 
   const updatePosterConfig = async (resultId: string, config: PosterConfig, release?: boolean): Promise<void> => {
-    const user = auth?.currentUser;
-    if (!user) throw new Error('Sign in as an administrator to save or publish a poster.');
-    const token = await user.getIdToken();
+    const token = await getSupabaseAccessToken();
+    if (!token) throw new Error('Sign in as an administrator to save or publish a poster.');
     const response = await fetch(`/api/posters/results/${encodeURIComponent(resultId)}`, {
       method: 'PUT',
       headers: scopedHeaders({ 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }),
@@ -3901,15 +3191,14 @@ export function FestProvider({
     });
     const data = await response.json() as { poster?: PosterMediaRecord; error?: string };
     if (!response.ok || !data.poster) throw new Error(data.error || 'Could not save this poster. Please try again.');
-    if (auth?.currentUser?.uid !== user.uid) return;
-    // Ignore an older refresh that started before this successful save.
     posterRevision.current++;
     const poster = data.poster;
     setPosterMedia(previous => ({ ...previous, [resultId]: poster }));
   };
 
   const cleanupOrphanedJudgeAssignments = useCallback(async (options?: { dryRun?: boolean; confirm?: boolean }) => {
-    if (isIsolatedDemoOrTest || !auth?.currentUser) {
+    const token = !isIsolatedDemoOrTest ? await getSupabaseAccessToken() : null;
+    if (isIsolatedDemoOrTest || !token) {
       return {
         success: true,
         dryRun: options?.dryRun ?? true,
@@ -3922,7 +3211,6 @@ export function FestProvider({
     }
 
     try {
-      const token = await auth.currentUser.getIdToken();
       const isDryRun = options?.dryRun ?? (!options?.confirm);
       const isConfirmed = options?.confirm === true;
 
@@ -4026,12 +3314,9 @@ export function FestProvider({
         currentTeamUser,
         setCurrentTeamUser: handleSetCurrentTeamUser,
         festival: initialFestival,
-        festivalId: festivalScope.festivalId,
-        festivalSlug: festivalScope.slug,
-        festivalScope,
+        festivalId: PRIMARY_FESTIVAL_ID,
+        festivalSlug: PRIMARY_FESTIVAL_ID,
         portalUrls,
-        festCol,
-        festDoc,
         scopedHeaders
       }}
     >
