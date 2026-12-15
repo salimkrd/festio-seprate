@@ -10,7 +10,8 @@ import { Input } from '@/components/ui/Input';
 import { Select } from '@/components/ui/Select';
 import { Badge } from '@/components/ui/Badge';
 import { Modal } from '@/components/ui/Modal';
-import { Plus, Search, Edit2, Trash2, CalendarDays, Clock, MapPin, CheckCircle2, FileDown, AlertCircle, RefreshCw, X, CalendarClock, Timer, ListFilter } from 'lucide-react';
+import { AutoSchedulerModal } from '@/components/domain/AutoSchedulerModal';
+import { Plus, Search, Edit2, Trash2, CalendarDays, Clock, MapPin, CheckCircle2, FileDown, AlertCircle, RefreshCw, X, CalendarClock, Timer, ListFilter, Sparkles } from 'lucide-react';
 import { drawPdfFestivalBanner, drawPdfFestivalFooter, resolvePrintBrand } from '@/domain/printBranding';
 
 const getTimeMinutes = (value: string): number => {
@@ -75,6 +76,7 @@ export default function SchedulePage() {
   const [stageFilter, setStageFilter] = useState('ALL');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [modalOpen, setModalOpen] = useState(false);
+  const [autoSchedulerOpen, setAutoSchedulerOpen] = useState(false);
   const [editingSlot, setEditingSlot] = useState<ScheduleSlot | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ScheduleSlot | null>(null);
   const [competitionId, setCompetitionId] = useState('');
@@ -396,6 +398,16 @@ export default function SchedulePage() {
               Export A4 PDF
             </Button>
             <Button
+              variant="outline"
+              size="md"
+              leftIcon={<Sparkles className="h-4 w-4" />}
+              onClick={() => setAutoSchedulerOpen(true)}
+              disabled={!canManageSchedules || competitions.length === 0 || stages.length === 0}
+              className="w-full sm:w-auto"
+            >
+              Auto Scheduler
+            </Button>
+            <Button
               variant="primary"
               size="md"
               leftIcon={<Plus className="h-4 w-4" />}
@@ -423,10 +435,10 @@ export default function SchedulePage() {
               </p>
               <p className={`mt-0.5 text-xs leading-5 ${schedulesSyncState === 'error' ? 'text-red-700' : schedulesSyncState === 'loading' ? 'text-blue-700' : 'text-emerald-700'}`}>
                 {schedulesSyncState === 'error'
-                  ? 'Schedule data may be out of date. Editing is disabled until the Firestore connection is restored.'
+                  ? 'Schedule data may be out of date. Editing is disabled until the database connection is restored.'
                   : schedulesSyncState === 'loading'
                     ? 'Retrieving the latest schedule entries from the shared database.'
-                    : 'Changes are saved to Firestore and appear across connected admin devices.'}
+                    : 'Changes are saved to the database and appear across connected admin devices.'}
               </p>
             </div>
           </div>
@@ -709,6 +721,15 @@ export default function SchedulePage() {
             </div>
           </div>
         </Modal>
+
+        {autoSchedulerOpen && (
+          <AutoSchedulerModal
+            isOpen={autoSchedulerOpen}
+            onClose={() => setAutoSchedulerOpen(false)}
+            defaultDate={theme.festivalStartDate || getTodayDateInput()}
+            onSaved={(message) => setNotice({ type: 'success', message })}
+          />
+        )}
       </div>
     </AdminLayout>
   );

@@ -139,6 +139,19 @@ interface FestContextType {
   addSchedule: (slot: Omit<ScheduleSlot, 'id'>) => Promise<void>;
   updateSchedule: (id: string, slot: Partial<ScheduleSlot>) => Promise<void>;
   deleteSchedule: (id: string) => Promise<void>;
+  applyAutoSchedule: (payload: {
+    date: string;
+    replaceExistingScheduledForSelected?: boolean;
+    slots: Array<{
+      competitionId: string;
+      stageId: string;
+      date: string;
+      startTime: string;
+      endTime: string;
+      durationMinutes: number;
+    }>;
+    durationUpdates?: Record<string, number | null>;
+  }) => Promise<{ createdCount: number }>;
 
   markEntries: MarkEntry[];
   markEntriesSyncState: 'loading' | 'ready' | 'error' | 'idle';
@@ -2632,6 +2645,95 @@ export function FestProvider({
     setSchedules(prev => prev.filter(s => s.id !== id));
   };
 
+  const applyAutoSchedule = async (payload: {
+    date: string;
+    replaceExistingScheduledForSelected?: boolean;
+    slots: Array<{
+      competitionId: string;
+      stageId: string;
+      date: string;
+      startTime: string;
+      endTime: string;
+      durationMinutes: number;
+    }>;
+    durationUpdates?: Record<string, number | null>;
+  }) => {
+    if (isIsolatedDemoOrTest) {
+      const deletedSet = new Set<string>();
+      const batchCompIds = new Set(payload.slots.map(s => s.competitionId));
+      const newSlots: ScheduleSlot[] = payload.slots.map((s, idx) => {
+        const comp = competitions.find(c => c.id === s.competitionId);
+        const stage = stages.find(st => st.id === s.stageId);
+        return {
+          id: `sch-${Date.now().toString(36)}-${idx}`,
+          competitionId: s.competitionId,
+          competitionName: comp?.name || '',
+          categoryName: comp?.categoryName || '',
+          type: comp?.type || 'SOLO',
+          stageId: s.stageId,
+          stageName: stage?.name || '',
+          date: s.date,
+          startTime: s.startTime,
+          endTime: s.endTime,
+          status: 'SCHEDULED',
+        };
+      });
+      if (payload.replaceExistingScheduledForSelected !== false) {
+        for (const existing of schedules) {
+          if (
+            existing.date === payload.date &&
+            batchCompIds.has(existing.competitionId) &&
+            existing.status !== 'LIVE' &&
+            existing.status !== 'COMPLETED'
+          ) {
+            deletedSet.add(existing.id);
+          }
+        }
+      }
+      setSchedules(prev => [...prev.filter(s => !deletedSet.has(s.id)), ...newSlots]);
+      return { createdCount: newSlots.length };
+    }
+
+    const token = await getSupabaseAccessToken();
+    if (!token) {
+      throw new Error('Administrator sign-in is required to save auto-scheduled slots.');
+    }
+    const res = await fetch('/api/admin/schedules/auto-schedule', {
+      method: 'POST',
+      headers: scopedHeaders({
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      }),
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || 'Could not save auto-scheduled timetable.');
+    }
+
+    const deletedIds = new Set<string>(Array.isArray(data.deletedScheduleIds) ? data.deletedScheduleIds : []);
+    const createdSlots = Array.isArray(data.schedules) ? (data.schedules as ScheduleSlot[]) : [];
+    const createdIds = new Set(createdSlots.map(s => s.id));
+    setSchedules(prev => [
+      ...prev.filter(s => !deletedIds.has(s.id) && !createdIds.has(s.id)),
+      ...createdSlots,
+    ]);
+
+    if (Array.isArray(data.updatedCompetitions) && data.updatedCompetitions.length > 0) {
+      const updatedMap = new Map(
+        (data.updatedCompetitions as Competition[]).map(c => [c.id, c])
+      );
+      setCompetitions(prev =>
+        prev.map(existing => {
+          const updated = updatedMap.get(existing.id);
+          return updated ? { ...existing, ...updated, entriesCount: existing.entriesCount } : existing;
+        })
+      );
+    }
+
+    return { createdCount: createdSlots.length };
+  };
+
   // Secure Judge Assignment
   const addOrUpdateJudgeAssignment = async (params: {
     competitionId: string;
@@ -3309,6 +3411,7 @@ export function FestProvider({
         addSchedule,
         updateSchedule,
         deleteSchedule,
+        applyAutoSchedule,
         markEntries,
         markEntriesSyncState,
         addOrUpdateJudgeAssignment,

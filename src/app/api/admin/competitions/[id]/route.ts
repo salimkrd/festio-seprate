@@ -75,6 +75,24 @@ export async function PATCH(
     if (body.scheduleStatus !== undefined) patch.schedule_status = String(body.scheduleStatus);
     if (body.date !== undefined) patch.date = String(body.date || '');
     if (body.timeSlot !== undefined) patch.time_slot = String(body.timeSlot || '');
+    if (body.configuredDurationMinutes !== undefined) {
+      if (
+        body.configuredDurationMinutes === null ||
+        String(body.configuredDurationMinutes).trim() === ''
+      ) {
+        patch.configured_duration_minutes = null;
+      } else {
+        const parsedConfigured = Number(body.configuredDurationMinutes);
+        if (!Number.isFinite(parsedConfigured) || parsedConfigured < 5 || parsedConfigured > 720) {
+          return NextResponse.json(
+            { error: 'Validation Error: Total duration must be between 5 and 720 minutes.' },
+            { status: 400 }
+          );
+        }
+        patch.configured_duration_minutes = Math.round(parsedConfigured);
+        patch.duration_minutes = Math.round(parsedConfigured);
+      }
+    }
     if (body.durationMinutes !== undefined) {
       patch.duration_minutes = Math.max(5, Number(body.durationMinutes) || 60);
     }

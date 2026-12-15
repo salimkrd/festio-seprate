@@ -88,6 +88,8 @@ export interface Competition {
   date: string;
   timeSlot: string;
   durationMinutes: number;
+  /** Optional admin-entered total event duration (minutes). Null/undefined indicates duration has not been set yet. */
+  configuredDurationMinutes?: number | null;
   maxEntriesPerTeam: number;
   criteria: JudgingCriterion[];
 }
@@ -138,11 +140,14 @@ export interface Registration {
   registeredAt: string;
 }
 
+export type StageMode = 'STAGE' | 'OFF_STAGE' | 'BOTH';
+
 export interface Stage {
   id: string;
   code: string; // e.g. STG-01
   name: string;
   venue: string;
+  stageMode?: StageMode;
   capacity: number;
   managerName: string;
   managerPhone: string;

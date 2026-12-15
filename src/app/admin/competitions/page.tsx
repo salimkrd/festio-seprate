@@ -294,7 +294,8 @@ export default function CompetitionsPage() {
   const [type, setType] = useState<CompetitionType>('SOLO');
   const [performanceMode, setPerformanceMode] = useState<CompetitionPerformanceMode | ''>('STAGE');
   const [groupSize, setGroupSize] = useState(2);
-  const [durationMinutes, setDurationMinutes] = useState(90);
+  const [configuredDurationInput, setConfiguredDurationInput] = useState('');
+  const [inlineSavingDurationId, setInlineSavingDurationId] = useState<string | null>(null);
   const [maxEntriesPerTeam, setMaxEntriesPerTeam] = useState(2);
   const [status, setStatus] = useState<CompetitionStatus>('SCHEDULED');
   const [error, setError] = useState('');
@@ -336,7 +337,7 @@ export default function CompetitionsPage() {
     setType('SOLO');
     setPerformanceMode('STAGE');
     setGroupSize(2);
-    setDurationMinutes(90);
+    setConfiguredDurationInput('');
     setMaxEntriesPerTeam(theme.defaultMaxEntriesPerTeam || 2);
     setStatus('SCHEDULED');
     setError('');
@@ -392,7 +393,11 @@ export default function CompetitionsPage() {
     setType(comp.type);
     setPerformanceMode(comp.performanceMode || '');
     setGroupSize(comp.groupSize || 2);
-    setDurationMinutes(comp.durationMinutes);
+    setConfiguredDurationInput(
+      typeof comp.configuredDurationMinutes === 'number' && comp.configuredDurationMinutes > 0
+        ? String(comp.configuredDurationMinutes)
+        : ''
+    );
     setMaxEntriesPerTeam(comp.maxEntriesPerTeam);
     setStatus(comp.status);
     setError('');
@@ -442,6 +447,16 @@ export default function CompetitionsPage() {
       setError('Max entries per team must be a whole number between 1 and 50.');
       return;
     }
+    const cleanDurationText = configuredDurationInput.trim();
+    let parsedConfiguredDuration: number | null = null;
+    if (cleanDurationText !== '') {
+      const n = Number(cleanDurationText);
+      if (!Number.isInteger(n) || n < 5 || n > 720) {
+        setError('Optional total competition duration must be a whole number between 5 and 720 minutes.');
+        return;
+      }
+      parsedConfiguredDuration = n;
+    }
     const compData = {
       name,
       code: normalizedCode,
@@ -450,7 +465,8 @@ export default function CompetitionsPage() {
       type,
       performanceMode,
       groupSize: type === 'GROUP' ? groupSize : 1,
-      durationMinutes: Number(durationMinutes),
+      configuredDurationMinutes: parsedConfiguredDuration,
+      durationMinutes: parsedConfiguredDuration ?? editingComp?.durationMinutes ?? 60,
       maxEntriesPerTeam: parsedMaxEntriesPerTeam,
       assignedJudges: editingComp ? editingComp.assignedJudges : ['Prof. David Miller'],
       status,
@@ -640,6 +656,7 @@ export default function CompetitionsPage() {
                   <th className="px-4 py-3.5 text-center">Performance</th>
                   <th className="px-4 py-3.5 text-center">Group Size</th>
                   <th className="px-4 py-3.5 text-center">Entries</th>
+                  <th className="px-4 py-3.5 text-center">Total Time (Opt.)</th>
                   <th className="px-4 py-3.5">Stage Assignment</th>
                   <th className="px-4 py-3.5">Assigned Judges</th>
                   <th className="px-4 py-3.5 text-center">Status</th>
@@ -649,7 +666,7 @@ export default function CompetitionsPage() {
               <tbody className="divide-y divide-[#E1E7EF]">
                 {filteredCompetitions.length === 0 ? (
                   <tr>
-                    <td colSpan={10} className="px-6 py-16 text-center text-sm text-slate-500">
+                    <td colSpan={11} className="px-6 py-16 text-center text-sm text-slate-500">
                       <div className="flex flex-col items-center justify-center gap-3">
                         <Trophy className="w-8 h-8 text-[#94A3B8]" />
                         <p className="font-semibold text-sm text-[#111111]">
@@ -690,6 +707,76 @@ export default function CompetitionsPage() {
                         </div>
                         <div className="mt-0.5 text-[11px] font-medium text-slate-500">
                           Max {resolveMaxEntriesPerTeam(comp)}/team
+                        </div>
+                      </td>
+                      <td className="px-4 py-4 text-center">
+                        <div className="inline-flex flex-col items-center gap-1">
+                          <div className="inline-flex items-center gap-1">
+                            <input
+                              type="number"
+                              min={5}
+                              max={720}
+                              placeholder="Not set"
+                              aria-label={`Optional total duration in minutes for ${comp.name}`}
+                              defaultValue={
+                                typeof comp.configuredDurationMinutes === 'number' &&
+                                comp.configuredDurationMinutes > 0
+                                  ? comp.configuredDurationMinutes
+                                  : ''
+                              }
+                              key={`${comp.id}:${comp.configuredDurationMinutes ?? 'unset'}`}
+                              disabled={inlineSavingDurationId === comp.id}
+                              onBlur={async (e) => {
+                                const raw = e.target.value.trim();
+                                const nextVal = raw === '' ? null : Number(raw);
+                                const prevVal = comp.configuredDurationMinutes ?? null;
+                                if (nextVal === prevVal) return;
+                                if (
+                                  nextVal !== null &&
+                                  (!Number.isInteger(nextVal) || nextVal < 5 || nextVal > 720)
+                                ) {
+                                  setActionError(
+                                    `"${comp.name}": Total duration must be 5–720 minutes (or leave blank).`
+                                  );
+                                  e.target.value = prevVal ? String(prevVal) : '';
+                                  return;
+                                }
+                                setActionError(null);
+                                setInlineSavingDurationId(comp.id);
+                                try {
+                                  await updateCompetition(comp.id, {
+                                    configuredDurationMinutes: nextVal,
+                                    ...(nextVal !== null ? { durationMinutes: nextVal } : {}),
+                                  });
+                                } catch (err: unknown) {
+                                  setActionError(
+                                    err instanceof Error
+                                      ? err.message
+                                      : 'Could not update duration.'
+                                  );
+                                  e.target.value = prevVal ? String(prevVal) : '';
+                                } finally {
+                                  setInlineSavingDurationId(null);
+                                }
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  (e.target as HTMLInputElement).blur();
+                                }
+                              }}
+                              className={`w-20 rounded-lg border px-2 py-1 text-center text-xs font-semibold tabular-nums outline-none transition ${
+                                comp.configuredDurationMinutes
+                                  ? 'border-slate-200 bg-white text-slate-800 focus:border-blue-500'
+                                  : 'border-amber-200 bg-amber-50/70 text-amber-900 placeholder:text-amber-700/70 focus:border-amber-500'
+                              }`}
+                            />
+                            <span className="text-[11px] font-medium text-slate-500">min</span>
+                          </div>
+                          {!comp.configuredDurationMinutes && (
+                            <span className="text-[10px] font-medium text-amber-700">
+                              Optional · Not set
+                            </span>
+                          )}
                         </div>
                       </td>
                       <td className="px-4 py-4 text-slate-600">
@@ -872,6 +959,21 @@ export default function CompetitionsPage() {
                   );
                 })()}
               </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-4 space-y-2">
+              <Input
+                label="Total Event Duration (Minutes — Optional)"
+                type="number"
+                min={5}
+                max={720}
+                placeholder="Optional — e.g. 60 for all entries combined"
+                value={configuredDurationInput}
+                onChange={(e) => setConfiguredDurationInput(e.target.value)}
+              />
+              <p className="text-xs leading-5 text-slate-600">
+                Enter the total minutes required for all entries in this competition (for example, if 10 entries take ~5 min each, enter <strong>50</strong>). Leave blank if not decided yet — Auto Scheduler will display a warning reminder.
+              </p>
             </div>
 
             <p className="rounded-xl border border-blue-100 bg-blue-50 px-3.5 py-3 text-xs leading-5 text-blue-800">

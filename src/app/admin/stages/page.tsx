@@ -3,7 +3,7 @@
 import React, { useMemo, useState } from 'react';
 import { AdminLayout } from '@/components/layout/AdminLayout';
 import { useFest } from '@/context/FestContext';
-import { Stage } from '@/types/fest';
+import { Stage, StageMode } from '@/types/fest';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { Select } from '@/components/ui/Select';
@@ -33,6 +33,7 @@ export default function StagesPage() {
   const [name, setName] = useState('');
   const [code, setCode] = useState('');
   const [venue, setVenue] = useState('');
+  const [stageMode, setStageMode] = useState<StageMode>('BOTH');
   const [capacity, setCapacity] = useState(500);
   const [managerName, setManagerName] = useState('');
   const [managerPhone, setManagerPhone] = useState('');
@@ -74,6 +75,7 @@ export default function StagesPage() {
     setName('');
     setCode(getNextStageCode());
     setVenue('');
+    setStageMode('BOTH');
     setCapacity(500);
     setManagerName('');
     setManagerPhone('');
@@ -95,6 +97,7 @@ export default function StagesPage() {
     setName(stage.name || '');
     setCode(stage.code || '');
     setVenue(stage.venue || '');
+    setStageMode(stage.stageMode || 'BOTH');
     setCapacity(Number(stage.capacity) || 0);
     setManagerName(stage.managerName || '');
     setManagerPhone(stage.managerPhone || '');
@@ -144,6 +147,7 @@ export default function StagesPage() {
       name: cleanName,
       code: cleanCode,
       venue: cleanVenue,
+      stageMode,
       capacity: numericCapacity,
       managerName: managerName.trim(),
       managerPhone: managerPhone.trim(),
@@ -330,7 +334,18 @@ export default function StagesPage() {
                           <p className="mt-1 flex min-w-0 items-start gap-1.5 text-xs leading-5 text-slate-500"><MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0" /><span className="break-words">{stage.venue}</span></p>
                         </div>
                       </div>
-                      <div className="shrink-0">{getAudioBadge(stage.audioVisualStatus)}</div>
+                      <div className="flex flex-col items-end gap-1.5 shrink-0">
+                        {getAudioBadge(stage.audioVisualStatus)}
+                        <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
+                          stage.stageMode === 'OFF_STAGE'
+                            ? 'border-violet-200 bg-violet-50 text-violet-700'
+                            : stage.stageMode === 'STAGE'
+                              ? 'border-blue-200 bg-blue-50 text-blue-700'
+                              : 'border-slate-200 bg-slate-100 text-slate-700'
+                        }`}>
+                          {stage.stageMode === 'OFF_STAGE' ? 'Off-Stage Venue' : stage.stageMode === 'STAGE' ? 'On-Stage Only' : 'On-Stage & Off-Stage'}
+                        </span>
+                      </div>
                     </div>
 
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -400,7 +415,17 @@ export default function StagesPage() {
               <Input label="Stage code" placeholder="STG-01" value={code} onChange={event => setCode(event.target.value.toUpperCase())} required />
             </div>
             <Input label="Campus location / building" placeholder="e.g. Central Academic Block, Floor 1" value={venue} onChange={event => setVenue(event.target.value)} required />
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <Select
+                label="Venue mode (Stage / Off-Stage)"
+                value={stageMode}
+                onChange={event => setStageMode(event.target.value as StageMode)}
+                options={[
+                  { value: 'BOTH', label: 'Both On-Stage & Off-Stage' },
+                  { value: 'STAGE', label: 'On-Stage Events Only' },
+                  { value: 'OFF_STAGE', label: 'Off-Stage Venue / Room' },
+                ]}
+              />
               <Input label="Audience capacity" type="number" value={capacity} onChange={event => setCapacity(Number(event.target.value))} required />
               <Select label="Audio / Visual status" value={audioVisualStatus} onChange={event => setAudioVisualStatus(event.target.value as AudioStatus)} options={[
                 { value: 'OPERATIONAL', label: 'Operational — ready' },

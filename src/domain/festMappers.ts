@@ -128,6 +128,12 @@ export function mapStoredCompetition(id: string, dt: StoredRecord): Competition 
     date: String(dt.date || ''),
     timeSlot: String(dt.timeSlot || ''),
     durationMinutes: Number(dt.durationMinutes || 60),
+    configuredDurationMinutes:
+      typeof dt.configuredDurationMinutes === 'number' &&
+      Number.isFinite(dt.configuredDurationMinutes) &&
+      dt.configuredDurationMinutes > 0
+        ? Math.round(dt.configuredDurationMinutes)
+        : null,
     maxEntriesPerTeam: Number(dt.maxEntriesPerTeam || 1),
     criteria: Array.isArray(dt.criteria) ? (dt.criteria as Competition['criteria']) : [],
   };
@@ -139,6 +145,10 @@ export function mapStoredStage(id: string, dt: StoredRecord): Stage {
     code: String(dt.code || ''),
     name: String(dt.name || ''),
     venue: String(dt.venue || dt.location || ''),
+    stageMode:
+      dt.stageMode === 'STAGE' || dt.stageMode === 'OFF_STAGE' || dt.stageMode === 'BOTH'
+        ? dt.stageMode
+        : 'BOTH',
     capacity: typeof dt.capacity === 'number' ? dt.capacity : Number(dt.capacity) || 0,
     managerName: String(dt.managerName || ''),
     managerPhone: String(dt.managerPhone || ''),

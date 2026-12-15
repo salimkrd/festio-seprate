@@ -36,6 +36,9 @@ export async function POST(req: NextRequest) {
         code,
         name,
         venue: String(body.venue || ''),
+        stage_mode: (['STAGE', 'OFF_STAGE', 'BOTH'].includes(String(body.stageMode))
+          ? String(body.stageMode)
+          : 'BOTH') as 'STAGE' | 'OFF_STAGE' | 'BOTH',
         capacity: Math.max(0, Number(body.capacity) || 0),
         manager_name: String(body.managerName || ''),
         manager_phone: String(body.managerPhone || ''),

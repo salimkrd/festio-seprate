@@ -30,6 +30,11 @@ export async function PATCH(
     if (body.code !== undefined) patch.code = String(body.code).trim().toUpperCase();
     if (body.name !== undefined) patch.name = String(body.name).trim();
     if (body.venue !== undefined) patch.venue = String(body.venue);
+    if (body.stageMode !== undefined) {
+      patch.stage_mode = (['STAGE', 'OFF_STAGE', 'BOTH'].includes(String(body.stageMode))
+        ? String(body.stageMode)
+        : 'BOTH') as 'STAGE' | 'OFF_STAGE' | 'BOTH';
+    }
     if (body.capacity !== undefined) patch.capacity = Math.max(0, Number(body.capacity) || 0);
     if (body.managerName !== undefined) patch.manager_name = String(body.managerName);
     if (body.managerPhone !== undefined) patch.manager_phone = String(body.managerPhone);

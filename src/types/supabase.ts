@@ -145,6 +145,7 @@ export type Database = {
           category_id: string
           category_name: string
           code: string
+          configured_duration_minutes: number | null
           created_at: string
           criteria: NonNullable<Json>
           date: string
@@ -171,6 +172,7 @@ export type Database = {
           category_id: string
           category_name?: string
           code: string
+          configured_duration_minutes?: number | null
           created_at?: string
           criteria?: NonNullable<Json>
           date?: string
@@ -196,6 +198,7 @@ export type Database = {
           category_id?: string
           category_name?: string
           code?: string
+          configured_duration_minutes?: number | null
           created_at?: string
           criteria?: NonNullable<Json>
           date?: string
@@ -1379,6 +1382,7 @@ export type Database = {
           manager_phone: string
           name: string
           next_event: string | null
+          stage_mode: string
           updated_at: string
           venue: string
         }
@@ -1394,6 +1398,7 @@ export type Database = {
           manager_phone?: string
           name: string
           next_event?: string | null
+          stage_mode?: string
           updated_at?: string
           venue?: string
         }
@@ -1408,6 +1413,7 @@ export type Database = {
           manager_phone?: string
           name?: string
           next_event?: string | null
+          stage_mode?: string
           updated_at?: string
           venue?: string
         }

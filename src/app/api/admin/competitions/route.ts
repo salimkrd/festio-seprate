@@ -83,7 +83,18 @@ export async function POST(req: NextRequest) {
           | 'COMPLETED',
         date: String(body.date || ''),
         time_slot: String(body.timeSlot || ''),
-        duration_minutes: Math.max(5, Number(body.durationMinutes) || 60),
+        configured_duration_minutes:
+          body.configuredDurationMinutes !== undefined &&
+          body.configuredDurationMinutes !== null &&
+          String(body.configuredDurationMinutes).trim() !== '' &&
+          Number.isFinite(Number(body.configuredDurationMinutes)) &&
+          Number(body.configuredDurationMinutes) >= 5
+            ? Math.round(Number(body.configuredDurationMinutes))
+            : null,
+        duration_minutes: Math.max(
+          5,
+          Number(body.configuredDurationMinutes) || Number(body.durationMinutes) || 60
+        ),
         max_entries_per_team: Math.max(1, Number(body.maxEntriesPerTeam) || 1),
         criteria: (Array.isArray(body.criteria) ? body.criteria : []) as NonNullable<Json>,
         created_at: now,
