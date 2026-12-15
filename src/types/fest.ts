@@ -874,6 +874,12 @@ export interface PublicThemeSettings {
   themeExposition?: ThemeExpositionConfig;
   responsive?: ThemeResponsiveSettings;
   logoUrl?: string;
+  /** Optional custom title shown in browser tabs and website link previews (defaults to Festival Name | Institution). */
+  siteTitle?: string;
+  /** Optional description shown below the website link in search & social previews (defaults to tagline/hero text). */
+  siteDescription?: string;
+  /** Optional custom website link / browser tab icon URL (falls back to logoUrl when omitted). */
+  faviconUrl?: string;
   /** Festival Name PNG / Wordmark artwork displayed in Public Header & Footer instead of text title when set. */
   brandWordmarkUrl?: string;
   /** Optional separate Footer Festival Name PNG override (falls back to brandWordmarkUrl when blank). */

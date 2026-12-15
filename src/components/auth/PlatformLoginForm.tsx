@@ -26,7 +26,7 @@ import styles from '@/components/landing/landing.module.css';
 export function PlatformLoginForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const { setCurrentTeamUser } = useFest();
+  const { setCurrentTeamUser, theme, localizedTheme } = useFest();
 
   const [email, setEmail] = useState(() => searchParams.get('email') || '');
   const [password, setPassword] = useState('');
@@ -38,9 +38,10 @@ export function PlatformLoginForm() {
 
   useEffect(() => {
     if (typeof document !== 'undefined') {
-      document.title = 'Sign In | FESTIO — Festival Management Suite';
+      const brandLabel = localizedTheme.festivalName.trim() || theme.siteTitle?.trim() || 'FESTIO';
+      document.title = `Sign In | ${brandLabel}`;
     }
-  }, []);
+  }, [localizedTheme.festivalName, theme.siteTitle]);
 
   useEffect(() => {
     let active = true;

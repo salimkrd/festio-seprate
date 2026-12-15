@@ -4,13 +4,14 @@ import Script from 'next/script';
 import './globals.css';
 import { RootFestShell } from '@/components/layout/RootFestShell';
 import { FestioPwaManager } from '@/components/pwa/FestioPwaManager';
-import { FESTIO_BRAND } from '@/lib/brand';
 import {
-  CANONICAL_HOME_URL,
-  CANONICAL_ORIGIN,
+  buildFestivalMetadata,
+  resolveFestivalSiteBranding,
+} from '@/lib/festBranding';
+import { ThemeService } from '@/services/themeService';
+import {
   FESTIO_SEO_KEYWORDS,
   getGoogleAnalyticsId,
-  getSearchVerificationMetadata,
 } from '@/lib/seo';
 
 const dmSans = DM_Sans({
@@ -34,52 +35,33 @@ const montserrat = Montserrat({
   display: 'swap',
 });
 
-export const viewport: Viewport = {
-  width: 'device-width',
-  initialScale: 1,
-  themeColor: FESTIO_BRAND.colors.primaryBlue,
-};
+export async function generateViewport(): Promise<Viewport> {
+  const theme = await ThemeService.getPublishedTheme().catch(() => null);
+  const branding = resolveFestivalSiteBranding(theme);
+  return {
+    width: 'device-width',
+    initialScale: 1,
+    themeColor: branding.themeColor,
+  };
+}
 
-const verification = getSearchVerificationMetadata();
+export async function generateMetadata(): Promise<Metadata> {
+  const theme = await ThemeService.getPublishedTheme().catch(() => null);
+  const branding = resolveFestivalSiteBranding(theme);
+  const base = buildFestivalMetadata({
+    theme,
+    includeVerification: true,
+  });
 
-export const metadata: Metadata = {
-  metadataBase: new URL(CANONICAL_ORIGIN),
-  title: FESTIO_BRAND.metaTitle,
-  description: FESTIO_BRAND.metaDescription,
-  applicationName: FESTIO_BRAND.name,
-  appleWebApp: {
-    capable: true,
-    statusBarStyle: 'default',
-    title: FESTIO_BRAND.name,
-  },
-  keywords: [...FESTIO_SEO_KEYWORDS],
-  authors: [{ name: FESTIO_BRAND.name, url: CANONICAL_HOME_URL }],
-  creator: FESTIO_BRAND.name,
-  publisher: FESTIO_BRAND.name,
-  icons: {
-    icon: [
-      { url: FESTIO_BRAND.assets.favicon, type: 'image/svg+xml' },
-    ],
-    shortcut: FESTIO_BRAND.assets.favicon,
-    apple: [
-      { url: '/apple-icon', sizes: '180x180', type: 'image/png' },
-    ],
-  },
-  openGraph: {
-    title: FESTIO_BRAND.metaTitle,
-    description: FESTIO_BRAND.metaDescription,
-    siteName: FESTIO_BRAND.name,
-    type: 'website',
-    locale: 'en_IN',
-    alternateLocale: ['en_US'],
-  },
-  twitter: {
-    card: 'summary_large_image',
-    title: FESTIO_BRAND.metaTitle,
-    description: FESTIO_BRAND.metaDescription,
-  },
-  ...(verification ? { verification } : {}),
-};
+  if (!branding.hasFestivalIdentity) {
+    return {
+      ...base,
+      keywords: [...FESTIO_SEO_KEYWORDS],
+    };
+  }
+
+  return base;
+}
 
 export default function RootLayout({
   children,

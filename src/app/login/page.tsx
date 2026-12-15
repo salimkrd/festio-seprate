@@ -1,15 +1,21 @@
 import React, { Suspense } from 'react';
 import type { Metadata } from 'next';
 import { PlatformLoginForm } from '@/components/auth/PlatformLoginForm';
-import { FESTIO_BRAND } from '@/lib/brand';
+import { buildFestivalMetadata } from '@/lib/festBranding';
 import { NOINDEX_ROBOTS } from '@/lib/seo';
+import { ThemeService } from '@/services/themeService';
 import styles from '@/components/landing/landing.module.css';
 
-export const metadata: Metadata = {
-  title: `Sign In | ${FESTIO_BRAND.name} — ${FESTIO_BRAND.productName}`,
-  description: `Sign in to your ${FESTIO_BRAND.name} portal.`,
-  robots: NOINDEX_ROBOTS,
-};
+export const dynamic = 'force-dynamic';
+
+export async function generateMetadata(): Promise<Metadata> {
+  const theme = await ThemeService.getPublishedTheme().catch(() => null);
+  return buildFestivalMetadata({
+    theme,
+    pageLabel: 'Sign In',
+    robots: NOINDEX_ROBOTS,
+  });
+}
 
 export default function PlatformLoginPage() {
   return (

@@ -937,6 +937,35 @@ export function validatePublicThemePatch(patch: Partial<PublicThemeSettings>): P
     }
     validated.logoUrl = urlStr;
   }
+  if (patch.faviconUrl !== undefined) {
+    const urlStr = String(patch.faviconUrl).trim();
+    if (urlStr) {
+      let url: URL;
+      try {
+        url = new URL(urlStr);
+      } catch {
+        throw new Error('Website icon (Favicon) URL must be a valid HTTPS image URL.');
+      }
+      if (url.protocol !== 'https:' || url.username || url.password || urlStr.length > 2048) {
+        throw new Error('Website icon (Favicon) URL must be a valid public HTTPS image URL.');
+      }
+    }
+    validated.faviconUrl = urlStr;
+  }
+  if (patch.siteTitle !== undefined) {
+    const clean = String(patch.siteTitle || '').trim();
+    if (clean.length > 120) {
+      throw new Error('Website link title must be 120 characters or fewer.');
+    }
+    validated.siteTitle = clean;
+  }
+  if (patch.siteDescription !== undefined) {
+    const clean = String(patch.siteDescription || '').trim();
+    if (clean.length > 300) {
+      throw new Error('Website link description must be 300 characters or fewer.');
+    }
+    validated.siteDescription = clean;
+  }
   if (patch.brandWordmarkUrl !== undefined) {
     const clean = String(patch.brandWordmarkUrl || '').trim();
     if (clean && !isSafeBuilderMediaOrLinkUrl(clean, false)) {

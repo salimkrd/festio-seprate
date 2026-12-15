@@ -27,10 +27,9 @@ export function RootFestShell({ children }: { children: React.ReactNode }) {
     return <>{children}</>;
   }
 
-  const isPlatformRoute =
-    pathname === '/login' ||
+  const isPlatformConsoleRoute =
     pathname === '/super-admin' ||
     pathname.startsWith('/super-admin/');
 
-  return <DynamicFestProvider disableDocumentBranding={isPlatformRoute}>{children}</DynamicFestProvider>;
+  return <DynamicFestProvider disableDocumentBranding={isPlatformConsoleRoute}>{children}</DynamicFestProvider>;
 }

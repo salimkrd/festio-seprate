@@ -2,9 +2,10 @@ import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
 import { loadParticipantPhotoForExport } from '@/services/participantPhotoExportService';
 
-/** Public same-origin copy of the authoritative festival logo for clean canvas exports. */
-export async function GET() {
+/** Public same-origin copy of the authoritative festival logo or favicon for clean canvas exports & tab icons. */
+export async function GET(request: Request) {
   try {
+    const slot = new URL(request.url).searchParams.get('slot');
     const admin = getSupabaseAdmin();
     if (!admin) throw new Error('Database unavailable');
     const { data } = await admin
@@ -15,8 +16,10 @@ export async function GET() {
 
     const themeObj =
       data?.value && typeof data.value === 'object' ? (data.value as Record<string, unknown>) : null;
-    const logoUrl = themeObj?.logoUrl;
-    if (!logoUrl || typeof logoUrl !== 'string') {
+    const rawFavicon = typeof themeObj?.faviconUrl === 'string' ? themeObj.faviconUrl.trim() : '';
+    const rawLogo = typeof themeObj?.logoUrl === 'string' ? themeObj.logoUrl.trim() : '';
+    const logoUrl = slot === 'icon' ? rawFavicon || rawLogo : rawLogo;
+    if (!logoUrl) {
       return NextResponse.json({ error: 'Festival logo not configured.' }, { status: 404 });
     }
     const logo = await loadParticipantPhotoForExport(logoUrl);

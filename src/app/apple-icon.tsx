@@ -1,5 +1,11 @@
 import { ImageResponse } from 'next/og';
+import {
+  fetchSatoriBrandImageDataUri,
+  resolveFestivalSiteBranding,
+} from '@/lib/festBranding';
+import { ThemeService } from '@/services/themeService';
 
+export const dynamic = 'force-dynamic';
 export const size = {
   width: 180,
   height: 180,
@@ -7,10 +13,69 @@ export const size = {
 export const contentType = 'image/png';
 
 /**
- * Generates the 180x180 PNG Apple Touch Icon matching FESTIO's navy PWA identity.
- * Uses a full-bleed deep navy backdrop so iOS applies its native corner mask cleanly.
+ * Generates the 180x180 PNG Apple Touch Icon from the active festival's logo
+ * or monogram when configured, falling back to FESTIO's navy identity otherwise.
  */
-export default function AppleIcon() {
+export default async function AppleIcon() {
+  const theme = await ThemeService.getPublishedTheme().catch(() => null);
+  const branding = resolveFestivalSiteBranding(theme);
+
+  if (branding.hasFestivalIdentity) {
+    const logoDataUri = await fetchSatoriBrandImageDataUri(branding.iconSourceUrl);
+    if (logoDataUri) {
+      return new ImageResponse(
+        (
+          <div
+            style={{
+              width: '100%',
+              height: '100%',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              backgroundColor: branding.surfaceColor,
+              padding: 18,
+            }}
+          >
+            <img
+              src={logoDataUri}
+              alt={branding.festivalName}
+              width={144}
+              height={144}
+              style={{
+                width: 144,
+                height: 144,
+                objectFit: 'contain',
+              }}
+            />
+          </div>
+        ),
+        { ...size }
+      );
+    }
+
+    return new ImageResponse(
+      (
+        <div
+          style={{
+            width: '100%',
+            height: '100%',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            backgroundColor: branding.themeColor,
+            color: '#FFFFFF',
+            fontSize: 92,
+            fontWeight: 800,
+            fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+          }}
+        >
+          {branding.festivalName.charAt(0).toUpperCase() || 'F'}
+        </div>
+      ),
+      { ...size }
+    );
+  }
+
   return new ImageResponse(
     (
       <div

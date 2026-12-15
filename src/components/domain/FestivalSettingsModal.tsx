@@ -30,6 +30,73 @@ interface Props {
   initialTab?: FestivalSettingsTab;
 }
 
+async function validateAndUploadBrandImage(
+  file: File,
+  prefix: string,
+  token: string,
+  headersFn: (extra: Record<string, string>) => Record<string, string>,
+  label: string
+): Promise<string> {
+  const extensionByType: Record<string, string> = {
+    'image/png': 'png',
+    'image/jpeg': 'jpg',
+    'image/webp': 'webp',
+  };
+  const extension = extensionByType[file.type];
+  if (!extension || file.size === 0 || file.size >= 5 * 1024 * 1024) {
+    throw new Error(`Upload a nonempty PNG, JPG or WebP image smaller than 5 MB for the ${label}.`);
+  }
+  const signature = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+  const isPng = signature.length >= 8 && [137, 80, 78, 71, 13, 10, 26, 10].every((v, i) => signature[i] === v);
+  const isJpeg = signature.length >= 3 && signature[0] === 0xff && signature[1] === 0xd8 && signature[2] === 0xff;
+  const isWebp =
+    signature.length >= 12 &&
+    String.fromCharCode(...signature.slice(0, 4)) === 'RIFF' &&
+    String.fromCharCode(...signature.slice(8, 12)) === 'WEBP';
+  if (
+    !(
+      (file.type === 'image/png' && isPng) ||
+      (file.type === 'image/jpeg' && isJpeg) ||
+      (file.type === 'image/webp' && isWebp)
+    )
+  ) {
+    throw new Error('Selected file content does not match its image type.');
+  }
+  const formData = new FormData();
+  formData.append('file', file);
+  formData.append('kind', 'logo');
+  formData.append('prefix', prefix);
+  const uploadRes = await fetch('/api/admin/storage/upload', {
+    method: 'POST',
+    headers: headersFn({ Authorization: `Bearer ${token}` }),
+    body: formData,
+  });
+  const uploadData = await uploadRes.json().catch(() => ({}));
+  if (!uploadRes.ok || !uploadData.url) {
+    throw new Error(uploadData.error || `Could not upload ${label}.`);
+  }
+  return String(uploadData.url);
+}
+
+async function probePublicImageUrl(url: string, label: string): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const probe = new Image();
+    const timeout = window.setTimeout(
+      () => reject(new Error(`${label} URL took too long to load. Use a direct public PNG/JPG/WebP image URL.`)),
+      8000
+    );
+    probe.onload = () => {
+      window.clearTimeout(timeout);
+      resolve();
+    };
+    probe.onerror = () => {
+      window.clearTimeout(timeout);
+      reject(new Error(`${label} URL does not load as an image. Use a direct public image URL.`));
+    };
+    probe.src = url;
+  });
+}
+
 export function FestivalSettingsModal({ isOpen, onClose, initialTab }: Props) {
   const { theme, themeSyncState, updateTheme, scopedHeaders } = useFest();
   const [activeTab, setActiveTab] = useState<FestivalSettingsTab>(initialTab || 'identity');
@@ -46,6 +113,9 @@ export function FestivalSettingsModal({ isOpen, onClose, initialTab }: Props) {
     institutionName: theme.institutionName,
     location: theme.location || '',
     logoUrl: theme.logoUrl || '',
+    siteTitle: theme.siteTitle || '',
+    siteDescription: theme.siteDescription || '',
+    faviconUrl: theme.faviconUrl || '',
     festivalStartDate: theme.festivalStartDate || '',
     festivalEndDate: theme.festivalEndDate || '',
     tagline: theme.tagline || '',
@@ -79,6 +149,9 @@ export function FestivalSettingsModal({ isOpen, onClose, initialTab }: Props) {
   const [logoPreviewFailed, setLogoPreviewFailed] = useState(false);
   const [logoFile, setLogoFile] = useState<File | null>(null);
   const [localPreviewUrl, setLocalPreviewUrl] = useState('');
+  const [faviconPreviewFailed, setFaviconPreviewFailed] = useState(false);
+  const [faviconFile, setFaviconFile] = useState<File | null>(null);
+  const [localFaviconPreviewUrl, setLocalFaviconPreviewUrl] = useState('');
   const [switchToTextWordmark, setSwitchToTextWordmark] = useState(false);
 
   useEffect(() => {
@@ -92,8 +165,22 @@ export function FestivalSettingsModal({ isOpen, onClose, initialTab }: Props) {
   }, [logoFile]);
 
   useEffect(() => {
+    if (!faviconFile) {
+      setLocalFaviconPreviewUrl('');
+      return;
+    }
+    const objectUrl = URL.createObjectURL(faviconFile);
+    setLocalFaviconPreviewUrl(objectUrl);
+    return () => URL.revokeObjectURL(objectUrl);
+  }, [faviconFile]);
+
+  useEffect(() => {
     setLogoPreviewFailed(false);
   }, [form.logoUrl]);
+
+  useEffect(() => {
+    setFaviconPreviewFailed(false);
+  }, [form.faviconUrl]);
 
   useEffect(() => {
     if (!isOpen || themeSyncState === 'loading') return;
@@ -103,6 +190,9 @@ export function FestivalSettingsModal({ isOpen, onClose, initialTab }: Props) {
       institutionName: theme.institutionName,
       location: theme.location || '',
       logoUrl: theme.logoUrl || '',
+      siteTitle: theme.siteTitle || '',
+      siteDescription: theme.siteDescription || '',
+      faviconUrl: theme.faviconUrl || '',
       festivalStartDate: theme.festivalStartDate || '',
       festivalEndDate: theme.festivalEndDate || '',
       tagline: theme.tagline || '',
@@ -110,6 +200,7 @@ export function FestivalSettingsModal({ isOpen, onClose, initialTab }: Props) {
     });
     setPublicSections(normalizePublicSections(theme));
     setLogoFile(null);
+    setFaviconFile(null);
     setSwitchToTextWordmark(false);
     setError(themeSyncState === 'error' ? 'Live festival settings could not be loaded. Refresh before editing.' : '');
     setSaved(false);
@@ -131,9 +222,11 @@ export function FestivalSettingsModal({ isOpen, onClose, initialTab }: Props) {
     event.preventDefault();
     if (saving) return;
     try {
-      const identityChanges = normalizeFestivalSettings(
-        logoFile ? { ...form, logoUrl: '' } : form
-      );
+      const identityChanges = normalizeFestivalSettings({
+        ...form,
+        ...(logoFile ? { logoUrl: '' } : {}),
+        ...(faviconFile ? { faviconUrl: '' } : {}),
+      });
 
       const changes: Partial<PublicThemeSettings> = {
         ...identityChanges,
@@ -150,72 +243,44 @@ export function FestivalSettingsModal({ isOpen, onClose, initialTab }: Props) {
       setError('');
       setSaved(false);
 
-      if (logoFile) {
+      if (logoFile || faviconFile) {
         const token = await getSupabaseAccessToken();
-        if (!token) throw new Error('Sign in as Festival Admin to upload the logo.');
-        const extensionByType: Record<string, string> = {
-          'image/png': 'png',
-          'image/jpeg': 'jpg',
-          'image/webp': 'webp',
-        };
-        const extension = extensionByType[logoFile.type];
-        if (!extension || logoFile.size === 0 || logoFile.size >= 5 * 1024 * 1024) {
-          throw new Error('Upload a nonempty PNG, JPG or WebP image smaller than 5 MB.');
+        if (!token) throw new Error('Sign in as Festival Admin to upload festival branding.');
+        if (logoFile) {
+          changes.logoUrl = await validateAndUploadBrandImage(
+            logoFile,
+            'festival-logo',
+            token,
+            scopedHeaders,
+            'festival logo'
+          );
         }
-        const signature = new Uint8Array(await logoFile.slice(0, 12).arrayBuffer());
-        const isPng = signature.length >= 8 && [137, 80, 78, 71, 13, 10, 26, 10].every((v, i) => signature[i] === v);
-        const isJpeg = signature.length >= 3 && signature[0] === 0xff && signature[1] === 0xd8 && signature[2] === 0xff;
-        const isWebp =
-          signature.length >= 12 &&
-          String.fromCharCode(...signature.slice(0, 4)) === 'RIFF' &&
-          String.fromCharCode(...signature.slice(8, 12)) === 'WEBP';
-        if (
-          !(
-            (logoFile.type === 'image/png' && isPng) ||
-            (logoFile.type === 'image/jpeg' && isJpeg) ||
-            (logoFile.type === 'image/webp' && isWebp)
-          )
-        ) {
-          throw new Error('Selected file content does not match its image type.');
+        if (faviconFile) {
+          changes.faviconUrl = await validateAndUploadBrandImage(
+            faviconFile,
+            'festival-favicon',
+            token,
+            scopedHeaders,
+            'website icon'
+          );
         }
-        const formData = new FormData();
-        formData.append('file', logoFile);
-        formData.append('kind', 'logo');
-        formData.append('prefix', 'festival-logo');
-        const uploadRes = await fetch('/api/admin/storage/upload', {
-          method: 'POST',
-          headers: scopedHeaders({ Authorization: `Bearer ${token}` }),
-          body: formData,
-        });
-        const uploadData = await uploadRes.json().catch(() => ({}));
-        if (!uploadRes.ok || !uploadData.url) {
-          throw new Error(uploadData.error || 'Could not upload festival logo.');
-        }
-        changes.logoUrl = String(uploadData.url);
       }
 
       if (changes.logoUrl && !logoFile) {
-        await new Promise<void>((resolve, reject) => {
-          const probe = new Image();
-          const timeout = window.setTimeout(
-            () => reject(new Error('Logo URL took too long to load. Use a direct public PNG/JPG/WebP image URL.')),
-            8000
-          );
-          probe.onload = () => {
-            window.clearTimeout(timeout);
-            resolve();
-          };
-          probe.onerror = () => {
-            window.clearTimeout(timeout);
-            reject(new Error('Logo URL does not load as an image. Use a direct public image URL.'));
-          };
-          probe.src = changes.logoUrl!;
-        });
+        await probePublicImageUrl(changes.logoUrl, 'Logo');
+      }
+      if (changes.faviconUrl && !faviconFile) {
+        await probePublicImageUrl(changes.faviconUrl, 'Website icon');
       }
 
       await updateTheme(changes);
-      setForm(current => ({ ...current, logoUrl: changes.logoUrl || '' }));
+      setForm(current => ({
+        ...current,
+        logoUrl: changes.logoUrl || '',
+        faviconUrl: changes.faviconUrl || '',
+      }));
       setLogoFile(null);
+      setFaviconFile(null);
       setSaved(true);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not save festival settings.');
@@ -501,6 +566,97 @@ export function FestivalSettingsModal({ isOpen, onClose, initialTab }: Props) {
                   )}
                   <span className="text-xs text-[#526070]">
                     {logoFile ? 'Selected upload · Save Settings to publish' : form.logoUrl.trim() ? 'Preview of Logo URL' : 'No logo uploaded'}
+                  </span>
+                </div>
+              </div>
+              <p className="mt-1.5 text-[11px] text-[#526070]">
+                Also used automatically as the website browser tab icon &amp; link share logo (PNG or JPG recommended for WhatsApp/social preview cards).
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-[#DCE4F7] bg-[#F8FAFF] p-4 space-y-3.5">
+              <div>
+                <p className="text-xs font-bold uppercase tracking-wider text-slate-900">
+                  Website Link &amp; Browser Tab Preview
+                </p>
+                <p className="text-[11px] text-slate-600 mt-0.5">
+                  Customize the title, description, and icon shown in browser tabs and when sharing your website link on WhatsApp, Telegram, or Google.
+                </p>
+              </div>
+              <Input
+                label="Website Link & Browser Tab Title (Optional)"
+                value={form.siteTitle}
+                maxLength={120}
+                onChange={e => change('siteTitle', e.target.value)}
+                placeholder={
+                  [form.festivalName.trim() || 'Annual Arts Fest', form.institutionName.trim()]
+                    .filter(Boolean)
+                    .join(' | ')
+                }
+              />
+              <div>
+                <label htmlFor="site-link-description" className="block text-xs font-semibold uppercase tracking-wider mb-1.5 text-slate-700">
+                  Website Link Description (Optional)
+                </label>
+                <textarea
+                  id="site-link-description"
+                  rows={2}
+                  maxLength={300}
+                  value={form.siteDescription}
+                  onChange={e => change('siteDescription', e.target.value)}
+                  className="w-full rounded-lg border border-[#E1E7EF] bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-500 focus:outline-none"
+                  placeholder="Defaults to your Hero Tagline & Description if left blank."
+                />
+              </div>
+              <div className="space-y-2 pt-1">
+                <label htmlFor="festival-favicon-file" className="block text-xs font-semibold uppercase tracking-wider text-slate-700">
+                  Custom Website / Tab Icon Override (Optional)
+                </label>
+                <input
+                  id="festival-favicon-file"
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  className="block w-full text-xs border border-[#E1E7EF] rounded-lg p-2 bg-white"
+                  onChange={event => {
+                    const file = event.target.files?.[0] || null;
+                    if (file && (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size >= 5 * 1024 * 1024)) {
+                      setError('Upload a PNG, JPG or WebP image smaller than 5 MB.');
+                      setFaviconFile(null);
+                      return;
+                    }
+                    setFaviconFile(file);
+                    setFaviconPreviewFailed(false);
+                    setError('');
+                    setSaved(false);
+                  }}
+                />
+                <Input
+                  label="Website Icon (Favicon) URL (Optional)"
+                  type="url"
+                  value={form.faviconUrl}
+                  placeholder="Leave blank to use your Festival Logo automatically"
+                  onChange={e => change('faviconUrl', e.target.value)}
+                />
+                <div className="flex items-center gap-2.5 text-[11px] text-[#526070]">
+                  {localFaviconPreviewUrl ? (
+                    <img src={localFaviconPreviewUrl} alt="Selected website icon" className="w-8 h-8 rounded bg-white object-contain border border-[#E1E7EF]" />
+                  ) : form.faviconUrl.trim() && !faviconPreviewFailed ? (
+                    <img
+                      key={form.faviconUrl.trim()}
+                      src={form.faviconUrl.trim()}
+                      alt="Website icon preview"
+                      onError={() => setFaviconPreviewFailed(true)}
+                      className="w-8 h-8 rounded bg-white object-contain border border-[#E1E7EF]"
+                    />
+                  ) : null}
+                  <span>
+                    {faviconFile
+                      ? 'Custom website icon selected · Save Settings to publish'
+                      : form.faviconUrl.trim()
+                        ? 'Using custom website icon override'
+                        : form.logoUrl.trim() || logoFile
+                          ? 'Using Festival Logo automatically as website icon'
+                          : 'Using default platform icon until a Festival Logo is set'}
                   </span>
                 </div>
               </div>

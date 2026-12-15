@@ -1,6 +1,14 @@
+import { headers } from 'next/headers';
 import { ImageResponse } from 'next/og';
+import {
+  fetchSatoriBrandImageDataUri,
+  resolveDeploymentOrigin,
+  resolveFestivalSiteBranding,
+} from '@/lib/festBranding';
+import { ThemeService } from '@/services/themeService';
 
-export const alt = 'FESTIO — Festival Management Suite for Schools & Colleges';
+export const dynamic = 'force-dynamic';
+export const alt = 'Festival Official Portal';
 export const size = {
   width: 1200,
   height: 630,
@@ -169,6 +177,204 @@ export function renderFestioSocialCard() {
   );
 }
 
-export default function OpenGraphImage() {
-  return renderFestioSocialCard();
+export async function renderDynamicFestivalSocialCard() {
+  const [theme, hdrs] = await Promise.all([
+    ThemeService.getPublishedTheme().catch(() => null),
+    headers().catch(() => null),
+  ]);
+  const branding = resolveFestivalSiteBranding(theme, resolveDeploymentOrigin(hdrs));
+
+  if (!branding.hasFestivalIdentity) {
+    return renderFestioSocialCard();
+  }
+
+  const embeddedLogo = await fetchSatoriBrandImageDataUri(branding.iconSourceUrl);
+  let hostLabel = '';
+  try {
+    hostLabel = new URL(branding.origin).host;
+  } catch {
+    hostLabel = '';
+  }
+
+  return new ImageResponse(
+    (
+      <div
+        style={{
+          width: '100%',
+          height: '100%',
+          display: 'flex',
+          flexDirection: 'column',
+          justifyContent: 'space-between',
+          padding: '64px 72px',
+          background: `linear-gradient(135deg, ${branding.surfaceColor} 0%, #FFFFFF 55%, #F8FAFC 100%)`,
+          color: '#0F172A',
+          fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+        }}
+      >
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            width: '100%',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 20 }}>
+            {embeddedLogo ? (
+              <div
+                style={{
+                  width: 72,
+                  height: 72,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  borderRadius: 18,
+                  backgroundColor: '#FFFFFF',
+                  border: '1px solid #E2E8F0',
+                  padding: 8,
+                }}
+              >
+                <img
+                  src={embeddedLogo}
+                  alt={branding.festivalName}
+                  width={56}
+                  height={56}
+                  style={{ width: 56, height: 56, objectFit: 'contain' }}
+                />
+              </div>
+            ) : (
+              <div
+                style={{
+                  width: 72,
+                  height: 72,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  borderRadius: 18,
+                  backgroundColor: branding.themeColor,
+                  color: '#FFFFFF',
+                  fontSize: 34,
+                  fontWeight: 800,
+                }}
+              >
+                {branding.festivalName.charAt(0).toUpperCase() || 'F'}
+              </div>
+            )}
+            <div style={{ display: 'flex', flexDirection: 'column' }}>
+              <div
+                style={{
+                  fontSize: 32,
+                  fontWeight: 800,
+                  color: '#0F172A',
+                  lineHeight: 1.1,
+                }}
+              >
+                {branding.festivalName}
+              </div>
+              {branding.institutionName ? (
+                <div
+                  style={{
+                    fontSize: 18,
+                    fontWeight: 600,
+                    color: '#475569',
+                    marginTop: 6,
+                  }}
+                >
+                  {branding.institutionName}
+                </div>
+              ) : null}
+            </div>
+          </div>
+
+          {hostLabel ? (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                padding: '10px 20px',
+                borderRadius: 999,
+                backgroundColor: '#EEF2FF',
+                border: '1px solid #C7D2FE',
+                color: branding.themeColor,
+                fontSize: 18,
+                fontWeight: 700,
+              }}
+            >
+              {hostLabel}
+            </div>
+          ) : null}
+        </div>
+
+        <div
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 18,
+            maxWidth: 980,
+          }}
+        >
+          <div
+            style={{
+              fontSize: 54,
+              fontWeight: 800,
+              lineHeight: 1.12,
+              letterSpacing: '-0.02em',
+              color: '#0F172A',
+            }}
+          >
+            {branding.siteTitle}
+          </div>
+          <div
+            style={{
+              fontSize: 25,
+              fontWeight: 500,
+              lineHeight: 1.4,
+              color: '#334155',
+            }}
+          >
+            {branding.siteDescription.slice(0, 170)}
+          </div>
+        </div>
+
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 14,
+          }}
+        >
+          {[
+            ...(branding.location ? [branding.location] : []),
+            'Live Results',
+            'Team Standings',
+            'Schedules & Gallery',
+          ]
+            .slice(0, 4)
+            .map((label) => (
+              <div
+                key={label}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  padding: '10px 18px',
+                  borderRadius: 14,
+                  backgroundColor: '#FFFFFF',
+                  border: '1.5px solid #CBD5E1',
+                  color: '#1E293B',
+                  fontSize: 17,
+                  fontWeight: 700,
+                }}
+              >
+                {label}
+              </div>
+            ))}
+        </div>
+      </div>
+    ),
+    { ...size }
+  );
+}
+
+export default async function OpenGraphImage() {
+  return renderDynamicFestivalSocialCard();
 }

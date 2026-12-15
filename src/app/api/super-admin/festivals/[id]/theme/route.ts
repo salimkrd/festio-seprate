@@ -66,28 +66,41 @@ export async function POST(
       return NextResponse.json({ error: 'Invalid request body.' }, { status: 400 });
     }
 
-    const { logoUrl: rawLogoUrl, ...restBody } = body;
+    const { logoUrl: rawLogoUrl, faviconUrl: rawFaviconUrl, ...restBody } = body;
     const validatedPatch = validatePublicThemePatch(restBody);
 
-    if (rawLogoUrl !== undefined) {
-      const cleanLogo = String(rawLogoUrl || '').trim();
-      if (cleanLogo) {
+    const validateThemeImageUrl = (raw: string, label: string) => {
+      const clean = raw.trim();
+      if (clean) {
         let parsed: URL;
         try {
-          parsed = new URL(cleanLogo);
+          parsed = new URL(clean);
         } catch {
-          return NextResponse.json({ error: 'Invalid logo URL.' }, { status: 400 });
+          throw new Error(`Invalid ${label} URL.`);
         }
         if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-          return NextResponse.json({ error: 'Logo URL must use HTTP or HTTPS.' }, { status: 400 });
+          throw new Error(`${label} URL must use HTTP or HTTPS.`);
         }
       }
-      validatedPatch.logoUrl = cleanLogo;
+      return clean;
+    };
+
+    if (rawLogoUrl !== undefined) {
+      validatedPatch.logoUrl = validateThemeImageUrl(String(rawLogoUrl || ''), 'logo');
+    }
+    if (rawFaviconUrl !== undefined) {
+      validatedPatch.faviconUrl = validateThemeImageUrl(String(rawFaviconUrl || ''), 'website icon');
     }
 
     await ThemeService.updateTheme(validatedPatch, idToken);
     try {
+      revalidatePath('/', 'layout');
       revalidatePath('/');
+      revalidatePath('/login');
+      revalidatePath('/opengraph-image');
+      revalidatePath('/twitter-image');
+      revalidatePath('/apple-icon');
+      revalidatePath('/manifest.webmanifest');
       revalidatePath('/public');
       revalidatePath('/public', 'layout');
       revalidatePath('/gallery', 'layout');

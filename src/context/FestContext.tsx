@@ -879,20 +879,35 @@ export function FestProvider({
       document.querySelector<HTMLLinkElement>('link[data-festival-icon="true"]')?.remove();
       return;
     }
-    document.title = localizedTheme.festivalName.trim()
-      ? localizedTheme.festivalName + ' | Festival Management'
-      : 'Festival Management';
+    const customTitle = effectiveTheme.siteTitle?.trim();
+    const festName = localizedTheme.festivalName.trim();
+    const institutionName = localizedTheme.institutionName.trim();
+    document.title = customTitle
+      ? customTitle
+      : festName
+        ? institutionName
+          ? `${festName} | ${institutionName}`
+          : festName
+        : 'Festival Portal';
+    const iconSource = effectiveTheme.faviconUrl?.trim() || effectiveTheme.logoUrl?.trim();
     const existing = document.querySelector<HTMLLinkElement>('link[data-festival-icon="true"]');
-    if (effectiveTheme.logoUrl?.trim()) {
+    if (iconSource) {
       const icon = existing || document.createElement('link');
       icon.rel = 'icon';
-      icon.href = effectiveTheme.logoUrl.trim();
+      icon.href = `/api/festival/logo?slot=icon&v=${encodeURIComponent(iconSource.slice(-48))}`;
       icon.dataset.festivalIcon = 'true';
       if (!existing) document.head.appendChild(icon);
     } else {
       existing?.remove();
     }
-  }, [disableDocumentBranding, localizedTheme.festivalName, effectiveTheme.logoUrl]);
+  }, [
+    disableDocumentBranding,
+    effectiveTheme.siteTitle,
+    localizedTheme.festivalName,
+    localizedTheme.institutionName,
+    effectiveTheme.faviconUrl,
+    effectiveTheme.logoUrl,
+  ]);
 
   const [categoriesSyncState, setCategoriesSyncState] = useState<'loading' | 'ready' | 'error' | 'idle'>(isIsolatedDemoOrTest ? 'ready' : 'loading');
 

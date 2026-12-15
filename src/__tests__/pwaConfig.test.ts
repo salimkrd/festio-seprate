@@ -1,14 +1,21 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import manifest from '@/app/manifest';
 import { FESTIO_BRAND } from '@/lib/brand';
+import { ThemeService } from '@/services/themeService';
 import {
   isIosSafariBrowser,
   isStandaloneDisplayMode,
   shouldRegisterServiceWorker,
   shouldShowInstallPromptForPath,
 } from '@/lib/pwa';
+
+vi.mock('@/services/themeService', () => ({
+  ThemeService: {
+    getPublishedTheme: vi.fn().mockResolvedValue(null),
+  },
+}));
 
 const readProjectFile = (relativePath: string) =>
   readFileSync(resolve(process.cwd(), relativePath), 'utf8');
@@ -24,8 +31,9 @@ function readPngDimensions(relativePath: string): { width: number; height: numbe
 }
 
 describe('FESTIO PWA v1 Configuration & Safety', () => {
-  it('generates a complete Web App Manifest with official FESTIO identity and brand colors', () => {
-    const result = manifest();
+  it('generates a complete Web App Manifest with fallback FESTIO identity and festival overrides', async () => {
+    vi.mocked(ThemeService.getPublishedTheme).mockResolvedValueOnce(null);
+    const result = await manifest();
 
     expect(result.name).toBe('FESTIO — Festival Management Suite');
     expect(result.short_name).toBe('FESTIO');
@@ -57,9 +65,24 @@ describe('FESTIO PWA v1 Configuration & Safety', () => {
         }),
       ])
     );
+
+    vi.mocked(ThemeService.getPublishedTheme).mockResolvedValueOnce({
+      festivalName: 'Kalotsavam 26',
+      institutionName: 'Markaz Campus',
+      siteTitle: 'Kalotsavam 26 — Official Fest Portal',
+      siteDescription: 'Live results and team standings.',
+      primaryColor: '#0F766E',
+      surfaceColor: '#F0FDFA',
+    } as never);
+    const festivalManifest = await manifest();
+    expect(festivalManifest.name).toBe('Kalotsavam 26 — Official Fest Portal');
+    expect(festivalManifest.short_name).toBe('Kalotsavam 26');
+    expect(festivalManifest.description).toBe('Live results and team standings.');
+    expect(festivalManifest.theme_color).toBe('#0F766E');
+    expect(festivalManifest.background_color).toBe('#F0FDFA');
   });
 
-  it('provides valid 192x192 and 512x512 PNG icons plus preserved favicon and Apple Touch Icon', () => {
+  it('provides valid 192x192 and 512x512 PNG icons plus preserved fallback favicon and dynamic Apple Touch Icon', () => {
     expect(readPngDimensions('public/icons/icon-192x192.png')).toEqual({
       width: 192,
       height: 192,
@@ -74,8 +97,8 @@ describe('FESTIO PWA v1 Configuration & Safety', () => {
     });
 
     expect(existsSync(resolve(process.cwd(), 'public/brand/festio-favicon.svg'))).toBe(true);
-    expect(existsSync(resolve(process.cwd(), 'src/app/icon.svg'))).toBe(true);
     expect(existsSync(resolve(process.cwd(), 'src/app/apple-icon.tsx'))).toBe(true);
+    expect(existsSync(resolve(process.cwd(), 'src/app/opengraph-image.tsx'))).toBe(true);
   });
 
   it('configures service worker to exclude dynamic/auth/API routes and support safe updates', () => {
