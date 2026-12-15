@@ -2354,12 +2354,10 @@ export function FestProvider({
       const newIds = new Set(newRegistrations.map(r => r.id));
       return [...prev.filter(r => !newIds.has(r.id)), ...newRegistrations];
     });
-    if (isIsolatedDemoOrTest) {
-      setCompetitions(prev => prev.map(c => c.id === regData.competitionId
-        ? { ...c, entriesCount: c.entriesCount + newRegistrations.length }
-        : c
-      ));
-    }
+    setCompetitions(prev => prev.map(c => c.id === regData.competitionId
+      ? { ...c, entriesCount: (c.entriesCount ?? 0) + newRegistrations.length }
+      : c
+    ));
   };
 
   const updateRegistrationStatus = async (id: string, status: 'APPROVED' | 'PENDING' | 'REJECTED' | 'CANCELLED') => {
@@ -2418,13 +2416,14 @@ export function FestProvider({
     }
 
     // Synchronize local React state
+    const resolvedPrevStatus = prevStatus || registrations.find(r => r.id === id)?.status;
     setRegistrations(prev => prev.map(r => r.id === id ? { ...r, status: status as 'APPROVED' | 'PENDING' | 'REJECTED' | 'CANCELLED' } : r));
-    const wasApproved = (prevStatus || registrations.find(r => r.id === id)?.status) === 'APPROVED';
-    const isApproved = status === 'APPROVED';
+    const wasActive = resolvedPrevStatus !== 'REJECTED' && resolvedPrevStatus !== 'CANCELLED';
+    const isActive = status !== 'REJECTED' && status !== 'CANCELLED';
 
-    if (wasApproved && !isApproved && targetCompId) {
+    if (wasActive && !isActive && targetCompId) {
       setCompetitions(prev => prev.map(c => c.id === targetCompId ? { ...c, entriesCount: Math.max(0, (c.entriesCount ?? 0) - 1) } : c));
-    } else if (!wasApproved && isApproved && targetCompId) {
+    } else if (!wasActive && isActive && targetCompId) {
       setCompetitions(prev => prev.map(c => c.id === targetCompId ? { ...c, entriesCount: (c.entriesCount ?? 0) + 1 } : c));
     }
 

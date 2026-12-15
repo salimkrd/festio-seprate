@@ -27,7 +27,7 @@ import { Plus, Search, Edit2, Trash2, Trophy, MapPin, AlertCircle, FileDown, Sli
 import { drawCanvasFestivalFooter, drawCanvasFestivalHeader, mixHex, resolvePrintBrand } from '@/domain/printBranding';
 
 export default function CompetitionsPage() {
-  const { competitions, categories, teams, schedules, registrations, participants, results, markEntries, theme, addCompetition, updateCompetition, deleteCompetition, applyCompetitionTeamLimit } = useFest();
+  const { competitions, categories, teams, schedules, registrations, registrationsSyncState, participants, results, markEntries, theme, addCompetition, updateCompetition, deleteCompetition, applyCompetitionTeamLimit } = useFest();
 
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('ALL');
@@ -703,7 +703,9 @@ export default function CompetitionsPage() {
                       <td className="px-4 py-4 text-center font-medium text-slate-700">{comp.type === 'GROUP' ? (comp.groupSize || 'Not set') : '—'}</td>
                       <td className="px-4 py-4 text-center">
                         <div className="font-semibold tabular-nums text-slate-900">
-                          {comp.entriesCount}
+                          {registrationsSyncState === 'ready'
+                            ? getCompetitionRegistrations(comp.id).length
+                            : comp.entriesCount}
                         </div>
                         <div className="mt-0.5 text-[11px] font-medium text-slate-500">
                           Max {resolveMaxEntriesPerTeam(comp)}/team
