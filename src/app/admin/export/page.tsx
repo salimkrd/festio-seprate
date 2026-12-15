@@ -8,8 +8,9 @@ import { TabulationPrintSheet } from '@/components/domain/TabulationPrintSheet';
 import {
   FileDown, Printer, FileSpreadsheet, FileText, Search, CheckCircle2, Layers,
   CheckSquare, Square, Trophy, ShieldAlert, ArrowRight, Database, LoaderCircle,
-  AlertCircle, RefreshCw, Filter, Award
+  AlertCircle, RefreshCw, Filter, Award, IdCard
 } from 'lucide-react';
+import { BulkIdCardExportPanel } from '@/components/domain/BulkIdCardExportPanel';
 import Link from 'next/link';
 import { jsPDF } from 'jspdf';
 import { ExportService } from '@/services/exportService';
@@ -29,10 +30,10 @@ import {
 type ExportNotice = { tone: 'success' | 'error'; message: string };
 
 export default function ExportManagementPage() {
-  const { results, theme, categories, resultsSyncState, participants, participantsSyncState, registrations, registrationsSyncState } = useFest();
+  const { results, theme, categories, resultsSyncState, participants, participantsSyncState, registrations, registrationsSyncState, scopedHeaders } = useFest();
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('ALL');
-  const [activeTab, setActiveTab] = useState<'WINNERS' | 'SCORE_REGISTER' | 'PARTICIPANT_AWARDS'>('WINNERS');
+  const [activeTab, setActiveTab] = useState<'WINNERS' | 'SCORE_REGISTER' | 'PARTICIPANT_AWARDS' | 'ID_CARDS'>('WINNERS');
   const [participantAwardSearch, setParticipantAwardSearch] = useState('');
   const [participantAwardTeamFilter, setParticipantAwardTeamFilter] = useState('ALL');
   const [excludeGroupCompetitions, setExcludeGroupCompetitions] = useState(false);
@@ -194,7 +195,11 @@ export default function ExportManagementPage() {
 
   useEffect(() => {
     const clearPrintModes = () => {
-      document.body.classList.remove('print-winners-mode', 'print-participant-awards-mode');
+      document.body.classList.remove(
+        'print-winners-mode',
+        'print-participant-awards-mode',
+        'print-id-cards-mode'
+      );
     };
     window.addEventListener('afterprint', clearPrintModes);
     return () => {
@@ -562,9 +567,26 @@ export default function ExportManagementPage() {
             <Award className="h-4 w-4" /> Participant Achievements
             <span className="rounded-full bg-white px-2 py-0.5 text-[10px] tabular-nums text-blue-700">{participantAchievements.length}</span>
           </button>
+          <button type="button" role="tab" aria-selected={activeTab === 'ID_CARDS'} onClick={() => setActiveTab('ID_CARDS')}
+            className={'inline-flex min-h-10 items-center gap-2 rounded-lg border px-3 py-2 text-xs font-bold transition-colors ' +
+              (activeTab === 'ID_CARDS' ? 'border-blue-200 bg-blue-50 text-blue-700' : 'border-transparent text-[#64748B] hover:border-[#E1E7EF] hover:bg-white hover:text-[#111827]')}>
+            <IdCard className="h-4 w-4" /> Participant ID Cards (QR)
+            <span className="rounded-full bg-white px-2 py-0.5 text-[10px] tabular-nums text-blue-700">{participants.length}</span>
+          </button>
         </div>
 
-        {activeTab === 'PARTICIPANT_AWARDS' ? (
+        {activeTab === 'ID_CARDS' ? (
+          <BulkIdCardExportPanel
+            participants={participants}
+            participantsSyncState={participantsSyncState}
+            categories={categories}
+            registrations={registrations}
+            theme={theme}
+            safeFestivalName={safeFestivalName}
+            scopedHeaders={scopedHeaders}
+            onNotify={notifyExport}
+          />
+        ) : activeTab === 'PARTICIPANT_AWARDS' ? (
           <section className="space-y-4">
             <div className="flex flex-col gap-3 rounded-xl border border-[#E1E7EF] bg-white p-4 shadow-sm md:flex-row md:items-center md:justify-between">
               <div className="min-w-0">
@@ -1032,17 +1054,28 @@ export default function ExportManagementPage() {
           body.print-participant-awards-mode aside,
           body.print-participant-awards-mode nav,
           body.print-participant-awards-mode header:not(#participant-achievements-print header),
-          body.print-participant-awards-mode footer:not(#participant-achievements-print footer) {
+          body.print-participant-awards-mode footer:not(#participant-achievements-print footer),
+          body.print-id-cards-mode .festio-app-aside,
+          body.print-id-cards-mode .festio-app-header,
+          body.print-id-cards-mode .admin-export-screen,
+          body.print-id-cards-mode aside,
+          body.print-id-cards-mode nav,
+          body.print-id-cards-mode header,
+          body.print-id-cards-mode footer {
             display: none !important;
           }
           body.print-winners-mode,
           body.print-participant-awards-mode,
+          body.print-id-cards-mode,
           body.print-winners-mode .festio-workspace-canvas,
           body.print-winners-mode .festio-app-main-col,
           body.print-winners-mode .festio-app-main,
           body.print-participant-awards-mode .festio-workspace-canvas,
           body.print-participant-awards-mode .festio-app-main-col,
-          body.print-participant-awards-mode .festio-app-main {
+          body.print-participant-awards-mode .festio-app-main,
+          body.print-id-cards-mode .festio-workspace-canvas,
+          body.print-id-cards-mode .festio-app-main-col,
+          body.print-id-cards-mode .festio-app-main {
             display: block !important;
             min-height: 0 !important;
             height: auto !important;

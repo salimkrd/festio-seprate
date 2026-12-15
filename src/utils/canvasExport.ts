@@ -5,10 +5,12 @@
 
 import { CompetitionResult, Participant, PublicThemeSettings, PosterConfig } from '@/types/fest';
 import QRCode from 'qrcode';
+import { jsPDF } from 'jspdf';
 import { loadPosterFonts } from '@/domain/posterFonts';
 import { getParticipantInitials } from '@/components/domain/ParticipantPhoto';
 import { ID_CARD_DIMENSIONS, ID_CARD_QR_OPTIONS, type IdCardPalette } from '@/domain/idCardDesign';
 import { extractIdCardData, buildIdCardSvg, type IdCardAssets } from '@/domain/idCardSvg';
+import { paginateIdCardItems, type BulkIdCardLayoutConfig } from '@/domain/bulkIdCardPrint';
 
 /**
  * Converts a Blob to a base64 Data URI safely across browser and test environments.
@@ -71,6 +73,48 @@ export async function exportPosterAsPng(
   link.click();
   link.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+async function ensureIdCardFontsLoaded(festivalNameFont?: string): Promise<void> {
+  if (typeof document !== 'undefined' && Boolean(document.head)) {
+    try {
+      await loadPosterFonts(['Sora', festivalNameFont].filter((f): f is string => Boolean(f)));
+    } catch {
+      /* Fallback system fonts if font loading fails */
+    }
+  }
+  if (typeof document !== 'undefined' && document.fonts?.ready) {
+    try {
+      await document.fonts.ready;
+    } catch {
+      /* Fallback system fonts if font loading fails */
+    }
+  }
+}
+
+async function renderSvgMarkupToCanvas(
+  svgMarkup: string,
+  scale: number,
+  fillBackground = false
+): Promise<HTMLCanvasElement> {
+  const svgDataUri = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgMarkup)}`;
+  const artwork = new Image();
+  artwork.src = svgDataUri;
+  await artwork.decode();
+
+  const width = Math.round(ID_CARD_DIMENSIONS.baseWidth * scale);
+  const height = Math.round(ID_CARD_DIMENSIONS.baseHeight * scale);
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Browser could not prepare canvas for ID card export.');
+  if (fillBackground && typeof ctx.fillRect === 'function') {
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, width, height);
+  }
+  ctx.drawImage(artwork, 0, 0, width, height);
+  return canvas;
 }
 
 /**
@@ -148,43 +192,9 @@ export async function exportDigitalIdAsPng(
 
   const svgMarkup = buildIdCardSvg(cardData, assets);
 
-  // 4. Await document fonts if available in browser
-  if (typeof document !== 'undefined' && Boolean(document.head)) {
-    try {
-      await loadPosterFonts(['Sora', options?.festivalNameFont].filter((f): f is string => Boolean(f)));
-    } catch {
-      /* Fallback system fonts if font loading fails */
-    }
-  }
-  if (typeof document !== 'undefined' && document.fonts?.ready) {
-    try {
-      await document.fonts.ready;
-    } catch {
-      /* Fallback system fonts if font loading fails */
-    }
-  }
+  await ensureIdCardFontsLoaded(options?.festivalNameFont);
+  const canvas = await renderSvgMarkupToCanvas(svgMarkup, ID_CARD_DIMENSIONS.exportScale);
 
-  // 5. Decode canonical SVG artwork as an Image
-  const svgDataUri = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgMarkup)}`;
-  const artwork = new Image();
-  artwork.src = svgDataUri;
-  await artwork.decode();
-
-  // 6. Rasterize onto high-resolution canvas (2960 x 4200 px, 1016 DPI)
-  const exportScale = ID_CARD_DIMENSIONS.exportScale; // 4
-  const width = ID_CARD_DIMENSIONS.baseWidth * exportScale;   // 2960
-  const height = ID_CARD_DIMENSIONS.baseHeight * exportScale; // 4200
-
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('Browser could not prepare canvas for PNG export.');
-
-  // Single rasterization call of the canonical SVG
-  ctx.drawImage(artwork, 0, 0, width, height);
-
-  // 7. Trigger PNG download
   const blob = await new Promise<Blob>((resolve, reject) => {
     canvas.toBlob(value => value
       ? resolve(value)
@@ -199,4 +209,110 @@ export async function exportDigitalIdAsPng(
   link.click();
   link.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+export async function exportBulkIdCardsPdf(
+  items: ReadonlyArray<{
+    participant: Participant;
+    qrDataUrl: string;
+    photoDataUri?: string;
+    registeredCompetitionsCount: number;
+  }>,
+  options: {
+    layout: BulkIdCardLayoutConfig;
+    festivalName?: string;
+    institutionName?: string;
+    festivalNameFont?: string;
+    theme?: Partial<PublicThemeSettings> | null;
+    palette?: IdCardPalette;
+    showCropMarks?: boolean;
+    filename?: string;
+    onProgress?: (completed: number, total: number) => void;
+  }
+): Promise<void> {
+  if (typeof window === 'undefined') {
+    throw new Error('Bulk PDF export requires a browser environment.');
+  }
+  if (items.length === 0) {
+    throw new Error('No ID cards available to export.');
+  }
+
+  const { layout } = options;
+  await ensureIdCardFontsLoaded(options.festivalNameFont || options.theme?.festivalNameFont);
+
+  const doc = new jsPDF({
+    orientation: layout.orientation,
+    unit: 'mm',
+    format: 'a4',
+    compress: true,
+  });
+
+  const totalGridW = layout.cols * layout.cardWidthMm + Math.max(0, layout.cols - 1) * layout.gapMm;
+  const totalGridH = layout.rows * layout.cardHeightMm + Math.max(0, layout.rows - 1) * layout.gapMm;
+  const startX = Math.max(layout.marginMm, (layout.pageWidthMm - totalGridW) / 2);
+  const startY = Math.max(layout.marginMm, (layout.pageHeightMm - totalGridH) / 2);
+
+  const pages = paginateIdCardItems(items, layout.id);
+  let processed = 0;
+
+  for (let pageIdx = 0; pageIdx < pages.length; pageIdx++) {
+    if (pageIdx > 0) doc.addPage('a4', layout.orientation);
+    const pageItems = pages[pageIdx];
+
+    for (let slotIdx = 0; slotIdx < pageItems.length; slotIdx++) {
+      const item = pageItems[slotIdx];
+      const col = slotIdx % layout.cols;
+      const row = Math.floor(slotIdx / layout.cols);
+      const x = startX + col * (layout.cardWidthMm + layout.gapMm);
+      const y = startY + row * (layout.cardHeightMm + layout.gapMm);
+
+      const cardData = extractIdCardData(item.participant, {
+        festivalName: options.festivalName,
+        institutionName: options.institutionName,
+        festivalNameFont: options.festivalNameFont,
+        registeredCompetitionsCount: item.registeredCompetitionsCount,
+        theme: options.theme,
+        palette: options.palette,
+      });
+      const svgMarkup = buildIdCardSvg(cardData, {
+        photoDataUri: item.photoDataUri,
+        qrDataUri: item.qrDataUrl,
+        photoFallbackInitials: getParticipantInitials(item.participant.name),
+      });
+
+      const canvas = await renderSvgMarkupToCanvas(svgMarkup, 2.5, true);
+      const imgData = canvas.toDataURL('image/jpeg', 0.94);
+      doc.addImage(imgData, 'JPEG', x, y, layout.cardWidthMm, layout.cardHeightMm, undefined, 'FAST');
+
+      if (options.showCropMarks !== false) {
+        doc.setDrawColor(148, 163, 184);
+        doc.setLineWidth(0.2);
+        const markLen = 2.2;
+        // Subtle corner crop ticks outside card border
+        doc.line(x - markLen, y, x - 0.4, y);
+        doc.line(x, y - markLen, x, y - 0.4);
+        doc.line(x + layout.cardWidthMm + 0.4, y, x + layout.cardWidthMm + markLen, y);
+        doc.line(x + layout.cardWidthMm, y - markLen, x + layout.cardWidthMm, y - 0.4);
+        doc.line(x - markLen, y + layout.cardHeightMm, x - 0.4, y + layout.cardHeightMm);
+        doc.line(x, y + layout.cardHeightMm + 0.4, x, y + layout.cardHeightMm + markLen);
+        doc.line(
+          x + layout.cardWidthMm + 0.4,
+          y + layout.cardHeightMm,
+          x + layout.cardWidthMm + markLen,
+          y + layout.cardHeightMm
+        );
+        doc.line(
+          x + layout.cardWidthMm,
+          y + layout.cardHeightMm + 0.4,
+          x + layout.cardWidthMm,
+          y + layout.cardHeightMm + markLen
+        );
+      }
+
+      processed += 1;
+      options.onProgress?.(processed, items.length);
+    }
+  }
+
+  doc.save(options.filename || 'Participant_ID_Cards_A4.pdf');
 }

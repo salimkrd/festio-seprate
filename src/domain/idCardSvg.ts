@@ -32,6 +32,7 @@ export interface IdCardAssets {
   photoDataUri?: string;
   qrDataUri?: string;
   photoFallbackInitials?: string;
+  idSuffix?: string;
 }
 
 /** Escapes untrusted data before embedding it in SVG text or attributes. */
@@ -93,6 +94,12 @@ export function buildIdCardSvg(data: IdCardData, assets: IdCardAssets = {}): str
   const category = escapeXml(data.categoryName || '—');
   const contests = escapeXml(formatRegisteredContests(data.registeredCompetitionsCount));
   const initials = escapeXml(assets.photoFallbackInitials || getParticipantInitials(data.participantName) || 'P');
+  const sfx = (assets.idSuffix || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  const gradId = `id-header-gradient${sfx}`;
+  const halftoneId = `id-halftone${sfx}`;
+  const burstLeftId = `id-starburst-left${sfx}`;
+  const burstRightId = `id-starburst-right${sfx}`;
+  const photoClipId = `participant-photo-clip${sfx}`;
 
   const festivalFont = FESTIVAL_NAME_FONTS.find(font => font.name === data.festivalNameFont)
     || FESTIVAL_NAME_FONTS.find(font => font.name === DEFAULT_FESTIVAL_NAME_FONT)!;
@@ -108,12 +115,12 @@ export function buildIdCardSvg(data: IdCardData, assets: IdCardAssets = {}): str
 
   let photoSvg = '';
   if (assets.photoDataUri) {
-    photoSvg = `<image data-testid="participant-photo-image" href="${escapeXml(assets.photoDataUri)}" x="${header.photo.x}" y="${header.photo.y}" width="${header.photo.size}" height="${header.photo.size}" preserveAspectRatio="xMidYMid slice" clip-path="url(#participant-photo-clip)" />`;
+    photoSvg = `<image data-testid="participant-photo-image" href="${escapeXml(assets.photoDataUri)}" x="${header.photo.x}" y="${header.photo.y}" width="${header.photo.size}" height="${header.photo.size}" preserveAspectRatio="xMidYMid slice" clip-path="url(#${photoClipId})" />`;
   } else {
     photoSvg = `
       <g data-testid="participant-photo-fallback" aria-label="Photo placeholder for ${name}">
         <circle cx="${header.photo.centerX}" cy="${header.photo.centerY}" r="${header.photo.radius}" fill="#F3F4F6" />
-        <g data-testid="participant-silhouette" clip-path="url(#participant-photo-clip)">
+        <g data-testid="participant-silhouette" clip-path="url(#${photoClipId})">
           <circle cx="${header.photo.centerX}" cy="${header.photo.centerY - 28}" r="48" fill="#D1D5DB" />
           <ellipse cx="${header.photo.centerX}" cy="${header.photo.centerY + 65}" rx="78" ry="54" fill="#D1D5DB" />
         </g>
@@ -135,20 +142,20 @@ export function buildIdCardSvg(data: IdCardData, assets: IdCardAssets = {}): str
       text { font-family: 'Sora', Arial, sans-serif; }
       .festival-title { font-family: ${festivalFontFamily}; }
     </style>
-    <linearGradient id="id-header-gradient" x1="0" y1="0" x2="0" y2="1">
+    <linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="${palette.headerStart}" />
       <stop offset="100%" stop-color="${palette.headerEnd}" />
     </linearGradient>
-    <pattern id="id-halftone" width="12" height="12" patternUnits="userSpaceOnUse">
+    <pattern id="${halftoneId}" width="12" height="12" patternUnits="userSpaceOnUse">
       <circle cx="6" cy="6" r="1.1" fill="${palette.headerText}" opacity="0.13" />
     </pattern>
-    <filter id="id-starburst-left" x="-50%" y="-50%" width="200%" height="200%">
+    <filter id="${burstLeftId}" x="-50%" y="-50%" width="200%" height="200%">
       <feGaussianBlur stdDeviation="13" />
     </filter>
-    <filter id="id-starburst-right" x="-50%" y="-50%" width="200%" height="200%">
+    <filter id="${burstRightId}" x="-50%" y="-50%" width="200%" height="200%">
       <feGaussianBlur stdDeviation="14" />
     </filter>
-    <clipPath id="participant-photo-clip">
+    <clipPath id="${photoClipId}">
       <circle cx="${header.photo.centerX}" cy="${header.photo.centerY}" r="${header.photo.radius}" />
     </clipPath>
   </defs>
@@ -157,17 +164,17 @@ export function buildIdCardSvg(data: IdCardData, assets: IdCardAssets = {}): str
   <rect x="0" y="0" width="${width}" height="${height}" fill="${palette.cardBg}" />
 
   <!-- Themed upper section with reference halftone texture -->
-  <rect x="0" y="0" width="${width}" height="${header.height}" fill="url(#id-header-gradient)" />
-  <rect x="0" y="0" width="${width}" height="${header.height}" fill="url(#id-halftone)" />
+  <rect x="0" y="0" width="${width}" height="${header.height}" fill="url(#${gradId})" />
+  <rect x="0" y="0" width="${width}" height="${header.height}" fill="url(#${halftoneId})" />
 
   <!-- Soft accent starbursts -->
-  <g transform="translate(-8, 470)" filter="url(#id-starburst-left)" fill="${palette.starburst}" opacity="0.55">
+  <g transform="translate(-8, 470)" filter="url(#${burstLeftId})" fill="${palette.starburst}" opacity="0.55">
     <rect x="-20" y="-145" width="40" height="290" rx="20" />
     <rect x="-20" y="-145" width="40" height="290" rx="20" transform="rotate(45)" />
     <rect x="-20" y="-145" width="40" height="290" rx="20" transform="rotate(90)" />
     <rect x="-20" y="-145" width="40" height="290" rx="20" transform="rotate(135)" />
   </g>
-  <g transform="translate(748, 255)" filter="url(#id-starburst-right)" fill="${palette.starburst}" opacity="0.52">
+  <g transform="translate(748, 255)" filter="url(#${burstRightId})" fill="${palette.starburst}" opacity="0.52">
     <rect x="-22" y="-150" width="44" height="300" rx="22" />
     <rect x="-22" y="-150" width="44" height="300" rx="22" transform="rotate(45)" />
     <rect x="-22" y="-150" width="44" height="300" rx="22" transform="rotate(90)" />

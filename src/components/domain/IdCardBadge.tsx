@@ -13,6 +13,8 @@ export interface IdCardBadgeProps {
   festivalNameFont?: string;
   registeredCompetitionsCount?: number | null;
   qrDataUrl?: string;
+  photoDataUri?: string;
+  idSuffix?: string;
   loadingQr?: boolean;
   fetchError?: string | null;
   theme?: Partial<PublicThemeSettings> | null;
@@ -35,6 +37,8 @@ export const IdCardBadge: React.FC<IdCardBadgeProps> = ({
   festivalNameFont,
   registeredCompetitionsCount,
   qrDataUrl,
+  photoDataUri,
+  idSuffix,
   theme,
   palette,
   className = ''
@@ -52,14 +56,15 @@ export const IdCardBadge: React.FC<IdCardBadgeProps> = ({
 
   const assets: IdCardAssets = useMemo(() => {
     const rawPhoto = participant.photoUrl?.trim();
-    const validPhoto = rawPhoto && !isStockPhotoPlaceholder(rawPhoto) ? rawPhoto : undefined;
+    const validPhoto = photoDataUri || (rawPhoto && !isStockPhotoPlaceholder(rawPhoto) ? rawPhoto : undefined);
 
     return {
       photoDataUri: validPhoto,
       qrDataUri: qrDataUrl,
-      photoFallbackInitials: getParticipantInitials(participant.name)
+      photoFallbackInitials: getParticipantInitials(participant.name),
+      ...(idSuffix ? { idSuffix } : {})
     };
-  }, [participant.photoUrl, participant.name, qrDataUrl]);
+  }, [participant.photoUrl, participant.name, qrDataUrl, photoDataUri, idSuffix]);
 
   const svgMarkup = useMemo(() => {
     return buildIdCardSvg(cardData, assets);
