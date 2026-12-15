@@ -44,10 +44,33 @@ export class AuthService {
       throw new Error('Authentication Service Unavailable: Supabase Admin client is not initialized.');
     }
 
-    const { data: authData, error: authError } = await admin.auth.getUser(accessToken);
-    if (authError || !authData.user) {
+    let authData: Awaited<ReturnType<typeof admin.auth.getUser>>['data'] | null = null;
+    let authError: Awaited<ReturnType<typeof admin.auth.getUser>>['error'] = null;
+
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      const result = await admin.auth.getUser(accessToken);
+      authData = result.data;
+      authError = result.error;
+      if (!authError && authData?.user) break;
+      const errMsg = (authError?.message || '').toLowerCase();
+      const isNetworkIssue =
+        errMsg.includes('fetch failed') ||
+        errMsg.includes('timeout') ||
+        errMsg.includes('network') ||
+        errMsg.includes('econnreset');
+      if (!isNetworkIssue || attempt === 2) break;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+
+    if (authError || !authData?.user) {
+      const errMsg = authError?.message || 'session not found';
+      if (/fetch failed|timeout|network|econnreset/i.test(errMsg)) {
+        throw new Error(
+          `Authentication Service Unavailable: Could not reach Supabase Auth (${errMsg}). Please try again.`
+        );
+      }
       throw new Error(
-        `Unauthorized: Invalid or malformed authentication token (${authError?.message || 'session not found'}).`
+        `Unauthorized: Invalid or malformed authentication token (${errMsg}).`
       );
     }
 

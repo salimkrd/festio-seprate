@@ -1,5 +1,8 @@
 import { spawn } from 'node:child_process';
+import { setDefaultResultOrder } from 'node:dns';
 import { createRequire } from 'node:module';
+
+setDefaultResultOrder('ipv4first');
 
 const require = createRequire(import.meta.url);
 const nextBin = require.resolve('next/dist/bin/next');
