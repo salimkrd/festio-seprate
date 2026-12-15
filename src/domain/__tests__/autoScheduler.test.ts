@@ -9,7 +9,8 @@ import type { Category, Competition, Registration, ScheduleSlot, Stage } from '@
 const makeCategory = (
   id: string,
   name: string,
-  eligibility: Category['participantEligibility'] = 'CATEGORY_ONLY'
+  eligibility: Category['participantEligibility'] = 'CATEGORY_ONLY',
+  eligibleCategoryIds?: string[]
 ): Category => ({
   id,
   name,
@@ -21,6 +22,7 @@ const makeCategory = (
   competitionsCount: 0,
   status: 'ACTIVE',
   participantEligibility: eligibility,
+  ...(eligibleCategoryIds ? { eligibleCategoryIds } : {}),
 });
 
 const makeStage = (
@@ -290,5 +292,41 @@ describe('Festival Auto Scheduler Domain Engine', () => {
       },
     });
     expect(issues.length).toBeGreaterThan(0);
+  });
+
+  it('protects OPEN_TO_SELECTED overlap only against included categories when registrations are empty', () => {
+    const dataset: AutoSchedulerDataset = {
+      categories: [
+        makeCategory('cat-jr', 'Junior', 'CATEGORY_ONLY'),
+        makeCategory('cat-sr', 'Senior', 'CATEGORY_ONLY'),
+        makeCategory('cat-gen-a', 'General A', 'OPEN_TO_SELECTED', ['cat-jr']),
+      ],
+      stages: [
+        makeStage('stg-1', 'Stage 1', 'STAGE'),
+        makeStage('stg-2', 'Stage 2', 'STAGE'),
+      ],
+      competitions: [
+        makeComp({ id: 'gen-a-1', name: 'Gen A Choir', categoryId: 'cat-gen-a', categoryName: 'General A', configuredDurationMinutes: 45 }),
+        makeComp({ id: 'jr-1', name: 'Junior Mono Act', categoryId: 'cat-jr', categoryName: 'Junior', configuredDurationMinutes: 45 }),
+        makeComp({ id: 'sr-1', name: 'Senior Debate', categoryId: 'cat-sr', categoryName: 'Senior', configuredDurationMinutes: 45 }),
+      ],
+      registrations: [],
+      existingSchedules: [],
+    };
+
+    const result = generateAutoSchedule(dataset, {
+      date: '2026-10-16',
+      timeWindows: [{ startTime: '09:00', endTime: '09:45' }],
+      selectedStageIds: ['stg-1', 'stg-2'],
+      selectedCompetitionIds: ['gen-a-1', 'jr-1', 'sr-1'],
+      protectEmptyOpenCategoryOverlap: true,
+    });
+
+    const placedIds = new Set(result.placedSlots.map(s => s.competitionId));
+    // gen-a-1 (OPEN_TO_SELECTED -> Junior) and sr-1 (Senior) have disjoint tiers, so both run in 09:00-09:45!
+    // jr-1 cannot run alongside gen-a-1 while gen-a-1 has 0 registrations and protects Junior overlap.
+    expect(placedIds.has('gen-a-1')).toBe(true);
+    expect(placedIds.has('sr-1')).toBe(true);
+    expect(placedIds.has('jr-1')).toBe(false);
   });
 });

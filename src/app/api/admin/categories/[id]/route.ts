@@ -8,9 +8,14 @@ import {
 } from '@/lib/supabase/mappers';
 import { AuthService } from '@/services/authService';
 import { handleApiError } from '@/lib/apiErrorHelper';
-import { resolveCategoryEligibilityPolicy, isParticipantEligibleForCategory } from '@/domain/eligibility';
+import {
+  isOpenCategoryPolicy,
+  isParticipantEligibleForCategory,
+  normalizeEligibleCategoryIds,
+  resolveCategoryEligibilityPolicy,
+} from '@/domain/eligibility';
 import { rebalanceCategoriesInSupabase } from '@/lib/categoryChestSync';
-import { Category, Competition, Participant, Registration } from '@/types/fest';
+import { Category, CategoryParticipantEligibility, Competition, Participant, Registration } from '@/types/fest';
 import type { Database } from '@/types/supabase';
 
 class CategoryConflictError extends Error {
@@ -147,11 +152,38 @@ export async function PATCH(
       updatePatch.status = body.status;
     }
 
+    const currentPolicy = resolveCategoryEligibilityPolicy(existingCategory);
+    let nextPolicy: CategoryParticipantEligibility = currentPolicy;
+    if (body.participantEligibility !== undefined) {
+      if (
+        body.participantEligibility !== 'CATEGORY_ONLY' &&
+        body.participantEligibility !== 'OPEN_TO_ALL' &&
+        body.participantEligibility !== 'OPEN_TO_SELECTED'
+      ) {
+        throw new Error(
+          'Validation Error: Participant eligibility must be CATEGORY_ONLY, OPEN_TO_ALL, or OPEN_TO_SELECTED.'
+        );
+      }
+      nextPolicy = body.participantEligibility;
+    }
+
+    const nextIsOpen = isOpenCategoryPolicy(nextPolicy);
+    let allCategoriesCache: Category[] | null = null;
+    const loadAllCategories = async (): Promise<Category[]> => {
+      if (allCategoriesCache) return allCategoriesCache;
+      const { data: allCatRows } = await admin.from('categories').select('*');
+      allCategoriesCache = (allCatRows || []).map((row) => rowToCategoryRecord(row) as unknown as Category);
+      return allCategoriesCache;
+    };
+
     if (body.chestNumberMode === 'AUTO' || body.chestNumberMode === 'MANUAL') {
       updatePatch.chest_number_mode = body.chestNumberMode;
     }
 
-    if (body.chestNumberStart !== undefined && body.participantEligibility !== 'OPEN_TO_ALL') {
+    if (nextIsOpen) {
+      updatePatch.chest_number_mode = 'AUTO';
+      updatePatch.chest_number_start = null;
+    } else if (body.chestNumberStart !== undefined) {
       if (body.chestNumberStart === null || body.chestNumberStart === '') {
         updatePatch.chest_number_mode = 'AUTO';
         updatePatch.chest_number_start = null;
@@ -164,9 +196,9 @@ export async function PATCH(
         }
         const existingStart = Number(existingRow.chest_number_start);
         if (parsedStart !== existingStart || body.chestNumberMode === 'MANUAL') {
-          const { data: allCats } = await admin.from('categories').select('id, name, chest_number_start');
-          const conflict = (allCats || []).find(
-            (c) => c.id !== id && Number(c.chest_number_start) === parsedStart
+          const allCats = await loadAllCategories();
+          const conflict = allCats.find(
+            (c) => c.id !== id && Number(c.chestNumberStart) === parsedStart
           );
           if (conflict) {
             throw new Error(
@@ -181,14 +213,45 @@ export async function PATCH(
       }
     }
 
-    if (body.participantEligibility !== undefined) {
-      if (body.participantEligibility !== 'CATEGORY_ONLY' && body.participantEligibility !== 'OPEN_TO_ALL') {
-        throw new Error('Validation Error: Participant eligibility must be CATEGORY_ONLY or OPEN_TO_ALL.');
-      }
-      const newPolicy = body.participantEligibility as 'CATEGORY_ONLY' | 'OPEN_TO_ALL';
-      const currentPolicy = resolveCategoryEligibilityPolicy(existingCategory);
+    let nextEligibleCategoryIds = normalizeEligibleCategoryIds(existingCategory.eligibleCategoryIds);
+    const eligibilityTouched =
+      body.participantEligibility !== undefined || body.eligibleCategoryIds !== undefined;
 
-      if (currentPolicy === 'OPEN_TO_ALL' && newPolicy === 'CATEGORY_ONLY') {
+    if (eligibilityTouched) {
+      if (nextPolicy === 'OPEN_TO_SELECTED') {
+        nextEligibleCategoryIds =
+          body.eligibleCategoryIds !== undefined
+            ? normalizeEligibleCategoryIds(body.eligibleCategoryIds)
+            : normalizeEligibleCategoryIds(existingCategory.eligibleCategoryIds);
+
+        if (nextEligibleCategoryIds.length === 0) {
+          throw new Error(
+            'Validation Error: Select at least one target category for Open to Selected Categories.'
+          );
+        }
+
+        const allCats = await loadAllCategories();
+        const catById = new Map(allCats.map((c) => [c.id, c]));
+        for (const targetId of nextEligibleCategoryIds) {
+          if (targetId === id) {
+            throw new Error('Validation Error: A category cannot include itself in Open to Selected Categories.');
+          }
+          const target = catById.get(targetId);
+          if (!target) {
+            throw new Error(`Validation Error: Selected category "${targetId}" does not exist.`);
+          }
+          if (isOpenCategoryPolicy(resolveCategoryEligibilityPolicy(target))) {
+            throw new Error(
+              `Validation Error: "${target.name || targetId}" is an open category and cannot be nested inside Open to Selected Categories.`
+            );
+          }
+        }
+      } else {
+        nextEligibleCategoryIds = [];
+      }
+
+      if (nextPolicy !== 'OPEN_TO_ALL') {
+        const allCats = await loadAllCategories();
         const { data: compRows } = await admin.from('competitions').select('*').eq('category_id', id);
         if ((compRows || []).length > 0) {
           const comps = (compRows || []).map((row) => rowToCompetitionRecord(row) as unknown as Competition);
@@ -226,7 +289,8 @@ export async function PATCH(
 
             const simulatedCategory: Category = {
               ...existingCategory,
-              participantEligibility: 'CATEGORY_ONLY',
+              participantEligibility: nextPolicy,
+              eligibleCategoryIds: nextEligibleCategoryIds,
             };
 
             const conflicts: string[] = [];
@@ -248,7 +312,7 @@ export async function PATCH(
               for (const pId of regPartIds) {
                 const part = partMap.get(pId);
                 if (!part) continue;
-                if (!isParticipantEligibleForCategory(part, simulatedCategory)) {
+                if (!isParticipantEligibleForCategory(part, simulatedCategory, allCats)) {
                   conflicts.push(
                     `${comp.code || 'CMP'} (${comp.name}) - ${part.name} [Participant Category: ${part.categoryName || 'Different'}]`
                   );
@@ -257,8 +321,10 @@ export async function PATCH(
             }
 
             if (conflicts.length > 0) {
+              const targetLabel =
+                nextPolicy === 'OPEN_TO_SELECTED' ? 'Open to Selected Categories' : 'Restricted';
               throw new CategoryConflictError(
-                `Validation Error: Cannot change eligibility policy to Restricted. Incompatible active registrations exist in: ${conflicts.join('; ')}. Please resolve conflicting registrations first.`,
+                `Validation Error: Cannot update eligibility policy to ${targetLabel}. Incompatible active registrations exist in: ${conflicts.join('; ')}. Please resolve conflicting registrations first.`,
                 conflicts
               );
             }
@@ -266,7 +332,8 @@ export async function PATCH(
         }
       }
 
-      updatePatch.participant_eligibility = newPolicy;
+      updatePatch.participant_eligibility = nextPolicy;
+      updatePatch.eligible_category_ids = nextEligibleCategoryIds;
     }
 
     const { data: updatedRow, error: updErr } = await admin
@@ -363,6 +430,24 @@ export async function DELETE(
         {
           error: `Cannot delete category: ${partCount} participant(s) are enrolled in this division tier. Please reassign or remove the participants first.`,
           dependentParticipantsCount: partCount,
+        },
+        { status: 400 }
+      );
+    }
+
+    const { data: openSelectedRows } = await admin
+      .from('categories')
+      .select('id, name, participant_eligibility, eligible_category_ids')
+      .eq('participant_eligibility', 'OPEN_TO_SELECTED');
+
+    const referencingCats = (openSelectedRows || []).filter(
+      (c) => c.id !== id && Array.isArray(c.eligible_category_ids) && c.eligible_category_ids.includes(id)
+    );
+    if (referencingCats.length > 0) {
+      const names = referencingCats.map((c) => `"${c.name || c.id}"`).join(', ');
+      return NextResponse.json(
+        {
+          error: `Cannot delete category: It is currently included in Open to Selected Categories (${names}). Remove it from those categories first.`,
         },
         { status: 400 }
       );

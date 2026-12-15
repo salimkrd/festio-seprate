@@ -33,7 +33,8 @@ export interface FirestoreCategory {
   ageRange: string;
   classRange: string;
   status: 'ACTIVE' | 'INACTIVE';
-  participantEligibility?: 'CATEGORY_ONLY' | 'OPEN_TO_ALL';
+  participantEligibility?: 'CATEGORY_ONLY' | 'OPEN_TO_ALL' | 'OPEN_TO_SELECTED';
+  eligibleCategoryIds?: string[];
   chestNumberStart?: number;
   chestNumberMode?: 'AUTO' | 'MANUAL';
   createdAt: string;

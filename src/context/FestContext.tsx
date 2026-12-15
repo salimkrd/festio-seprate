@@ -15,7 +15,12 @@ import {
 import type { PublicFestivalSnapshot } from '@/services/publicSnapshotService';
 import { festivalNameFontFamily, festivalFontStylesheet } from '@/domain/festivalFonts';
 import { createUnloadedFestivalTheme, mergePublishedFestivalTheme } from '@/domain/festivalSettings';
-import { isParticipantEligibleForCategory } from '@/domain/eligibility';
+import {
+  isOpenCategoryPolicy,
+  isParticipantEligibleForCategory,
+  normalizeEligibleCategoryIds,
+  resolveCategoryEligibilityPolicy,
+} from '@/domain/eligibility';
 import {
   computeNextCategoryChestNumber,
   formatChestNumber,
@@ -1639,10 +1644,13 @@ export function FestProvider({
       }
     } else {
       const newId = 'cat-' + Date.now().toString(36) + '-' + Math.random().toString(36).substring(2, 6);
-      const isOpen = catData.participantEligibility === 'OPEN_TO_ALL';
+      const policy = resolveCategoryEligibilityPolicy(catData as Category);
+      const isOpen = isOpenCategoryPolicy(policy);
       newCat = {
         ...catData,
         id: newId,
+        participantEligibility: policy,
+        eligibleCategoryIds: policy === 'OPEN_TO_SELECTED' ? normalizeEligibleCategoryIds(catData.eligibleCategoryIds) : [],
         chestNumberMode: isOpen ? 'AUTO' : (catData.chestNumberMode || 'AUTO'),
         ...(isOpen ? { chestNumberStart: undefined } : { chestNumberStart: catData.chestNumberStart || suggestNextChestNumberStart(categories) }),
         enrolledCount: 0,
@@ -1699,7 +1707,20 @@ export function FestProvider({
     } else {
       const counts = new Map<string, number>();
       participants.forEach(p => { if (p.categoryId) counts.set(p.categoryId, (counts.get(p.categoryId) || 0) + 1); });
-      const merged = categories.map(c => (c.id === id ? { ...c, ...updated } : c));
+      const merged = categories.map(c => {
+        if (c.id !== id) return c;
+        const candidate = { ...c, ...updated };
+        const policy = resolveCategoryEligibilityPolicy(candidate);
+        const isOpen = isOpenCategoryPolicy(policy);
+        return {
+          ...candidate,
+          participantEligibility: policy,
+          eligibleCategoryIds:
+            policy === 'OPEN_TO_SELECTED' ? normalizeEligibleCategoryIds(candidate.eligibleCategoryIds) : [],
+          chestNumberMode: isOpen ? 'AUTO' : candidate.chestNumberMode,
+          ...(isOpen ? { chestNumberStart: undefined } : {}),
+        };
+      });
       const starts = rebalanceAutoCategoryChestStarts(merged, counts);
       rebalancedList = merged.map(c => ({ ...c, chestNumberStart: starts.get(c.id) }));
     }

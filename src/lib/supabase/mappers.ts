@@ -23,6 +23,16 @@ export function rowToTeamRecord(row: Tables['teams']['Row'], lb?: Tables['leader
 }
 
 export function rowToCategoryRecord(row: Tables['categories']['Row']): Record<string, unknown> {
+  const eligibleCategoryIds = Array.isArray(row.eligible_category_ids)
+    ? Array.from(
+        new Set(
+          row.eligible_category_ids
+            .filter((item): item is string => typeof item === 'string')
+            .map((item) => item.trim())
+            .filter(Boolean)
+        )
+      )
+    : [];
   return {
     id: row.id,
     name: row.name,
@@ -32,6 +42,7 @@ export function rowToCategoryRecord(row: Tables['categories']['Row']): Record<st
     classRange: row.class_range,
     status: row.status,
     participantEligibility: row.participant_eligibility,
+    eligibleCategoryIds,
     ...(row.chest_number_start !== null ? { chestNumberStart: row.chest_number_start } : {}),
     ...(row.chest_number_mode ? { chestNumberMode: row.chest_number_mode } : {}),
     createdAt: row.created_at,

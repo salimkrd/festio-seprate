@@ -1,4 +1,5 @@
 import { parseScheduleTimeMinutes } from '@/domain/scheduleStatus';
+import { isOpenCategoryPolicy, resolveCategoryEligibilityPolicy } from '@/domain/eligibility';
 import type {
   Category,
   Competition,
@@ -303,7 +304,8 @@ function checkCandidateConflicts(params: {
   const compParticipants = participantsByComp.get(competition.id);
   const compJudges = avoidJudgeOverlap ? normalizeJudgeSet(competition) : new Set<string>();
   const compCat = categoriesById.get(competition.categoryId);
-  const compIsOpen = compCat?.participantEligibility === 'OPEN_TO_ALL';
+  const compPolicy = resolveCategoryEligibilityPolicy(compCat);
+  const compIsOpen = isOpenCategoryPolicy(compPolicy);
 
   for (const occ of occupied) {
     // 1. Same stage check (with stage gap buffer)
@@ -335,14 +337,26 @@ function checkCandidateConflicts(params: {
       return { ok: false, conflictCategory: 'PARTICIPANT', blockerName: occ.competitionName };
     }
 
-    // 4. Optional guard if an OPEN_TO_ALL/General competition has 0 registrations entered yet
+    // 4. Optional guard if an OPEN_TO_ALL / OPEN_TO_SELECTED competition has 0 registrations entered yet
     if (protectEmptyOpenCategoryOverlap) {
       const occComp = competitionsById.get(occ.competitionId);
       const occCat = occComp ? categoriesById.get(occComp.categoryId) : undefined;
-      const occIsOpen = occCat?.participantEligibility === 'OPEN_TO_ALL';
+      const occPolicy = resolveCategoryEligibilityPolicy(occCat);
+      const occIsOpen = isOpenCategoryPolicy(occPolicy);
       const compHasRegs = (compParticipants?.size || 0) > 0;
       const occHasRegs = (occParticipants?.size || 0) > 0;
-      if ((compIsOpen && !compHasRegs) || (occIsOpen && !occHasRegs)) {
+      const potentialOverlap =
+        compPolicy === 'OPEN_TO_ALL' ||
+        occPolicy === 'OPEN_TO_ALL' ||
+        (compPolicy === 'OPEN_TO_SELECTED' &&
+          occPolicy === 'OPEN_TO_SELECTED' &&
+          (compCat?.eligibleCategoryIds || []).some((id) => (occCat?.eligibleCategoryIds || []).includes(id))) ||
+        (compPolicy === 'OPEN_TO_SELECTED' &&
+          Boolean(occCat?.id && (compCat?.eligibleCategoryIds || []).includes(occCat.id))) ||
+        (occPolicy === 'OPEN_TO_SELECTED' &&
+          Boolean(compCat?.id && (occCat?.eligibleCategoryIds || []).includes(compCat.id)));
+
+      if (((compIsOpen && !compHasRegs) || (occIsOpen && !occHasRegs)) && potentialOverlap) {
         return { ok: false, conflictCategory: 'PARTICIPANT', blockerName: occ.competitionName };
       }
     }

@@ -12,6 +12,11 @@ import { PRIMARY_FESTIVAL_ID } from '@/lib/festival/scope';
 import { getNextCompetitionCode, normalizeCompetitionCode } from '@/domain/competitionCode';
 import type { Database, Json } from '@/types/supabase';
 import {
+  isOpenCategoryPolicy,
+  normalizeEligibleCategoryIds,
+  resolveCategoryEligibilityPolicy,
+} from '@/domain/eligibility';
+import {
   computeNextCategoryChestNumber,
   formatChestNumber,
   getParticipantChestCounterDocId,
@@ -47,6 +52,7 @@ export interface ParsedCategoryRow {
   classRange: string;
   eligibility: string;
   participantEligibility: CategoryParticipantEligibility;
+  eligibleCategoriesRaw?: string;
   chestNumberStart?: number;
   status: 'ACTIVE' | 'INACTIVE';
 }
@@ -337,6 +343,18 @@ export async function parseSetupWorkbookBuffer(buffer: Buffer | ArrayBuffer): Pr
       detectedSheets.push('categories');
       for (const { rowNumber, record } of readSheetRows(sheet)) {
         const rawEligibility = pickField(record, ['participantEligibility', 'eligibilityMode', 'access']).toUpperCase();
+        const participantEligibility: CategoryParticipantEligibility =
+          rawEligibility === 'OPEN_TO_ALL'
+            ? 'OPEN_TO_ALL'
+            : rawEligibility === 'OPEN_TO_SELECTED'
+              ? 'OPEN_TO_SELECTED'
+              : 'CATEGORY_ONLY';
+        const eligibleCategoriesRaw = pickField(record, [
+          'eligibleCategories',
+          'eligibleCategoryCodes',
+          'selectedCategories',
+          'eligibleCategoryIds',
+        ]);
         const rawStatus = pickField(record, ['status']).toUpperCase();
         const rawChestStart = Number(
           pickField(record, ['chestNumberStart', 'chestNoStart', 'chestStart', 'startingChestNo'])
@@ -348,7 +366,8 @@ export async function parseSetupWorkbookBuffer(buffer: Buffer | ArrayBuffer): Pr
           ageRange: pickField(record, ['ageRange', 'age']),
           classRange: pickField(record, ['classRange', 'classes', 'gradeRange']),
           eligibility: pickField(record, ['eligibility', 'description', 'notes']),
-          participantEligibility: rawEligibility === 'OPEN_TO_ALL' ? 'OPEN_TO_ALL' : 'CATEGORY_ONLY',
+          participantEligibility,
+          ...(eligibleCategoriesRaw ? { eligibleCategoriesRaw } : {}),
           ...(Number.isInteger(rawChestStart) && rawChestStart > 0 ? { chestNumberStart: rawChestStart } : {}),
           status: rawStatus === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
         });
@@ -494,6 +513,13 @@ export function planBulkImport(
 
   // 1. Categories
   const categoriesToCreate: PlannedImportData['categoriesToCreate'] = [];
+  const categoryPolicyById = new Map<string, CategoryParticipantEligibility>(
+    existing.categories.map((cat) => [cat.id, resolveCategoryEligibilityPolicy(cat)])
+  );
+  const pendingSelectedResolves: Array<{
+    entry: PlannedImportData['categoriesToCreate'][number];
+    row: ParsedCategoryRow;
+  }> = [];
   let catSkipped = 0;
   let catErrors = 0;
 
@@ -519,7 +545,7 @@ export function planBulkImport(
     }
 
     const id = `cat-${randomUUID().slice(0, 8)}`;
-    const isOpenToAll = row.participantEligibility === 'OPEN_TO_ALL';
+    const isOpen = isOpenCategoryPolicy(row.participantEligibility);
     const entry = {
       id,
       code: row.code,
@@ -528,8 +554,9 @@ export function planBulkImport(
       classRange: row.classRange,
       eligibility: row.eligibility,
       participantEligibility: row.participantEligibility,
-      chestNumberMode: (!isOpenToAll && row.chestNumberStart ? 'MANUAL' : 'AUTO') as 'AUTO' | 'MANUAL',
-      ...(!isOpenToAll && row.chestNumberStart ? { chestNumberStart: row.chestNumberStart } : {}),
+      eligibleCategoryIds: [] as string[],
+      chestNumberMode: (!isOpen && row.chestNumberStart ? 'MANUAL' : 'AUTO') as 'AUTO' | 'MANUAL',
+      ...(!isOpen && row.chestNumberStart ? { chestNumberStart: row.chestNumberStart } : {}),
       status: row.status,
       enrolledCount: 0,
       competitionsCount: 0,
@@ -537,8 +564,55 @@ export function planBulkImport(
       updatedAt: now,
     };
     categoriesToCreate.push(entry);
+    categoryPolicyById.set(id, row.participantEligibility);
     categoryByCode.set(row.code, { id, name: row.name, code: row.code });
     categoryByName.set(normKey(row.name), { id, name: row.name, code: row.code });
+    if (row.participantEligibility === 'OPEN_TO_SELECTED') {
+      pendingSelectedResolves.push({ entry, row });
+    }
+  }
+
+  for (const { entry, row } of pendingSelectedResolves) {
+    const rawTokens = String(row.eligibleCategoriesRaw || '')
+      .split(/[,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    if (rawTokens.length === 0) {
+      catErrors += 1;
+      errors.push({
+        sheet: 'categories',
+        rowNumber: row.rowNumber,
+        message: `Category "${row.name}" is OPEN_TO_SELECTED but has no target categories in "Eligible Categories".`,
+      });
+      continue;
+    }
+
+    const resolvedIds: string[] = [];
+    for (const token of rawTokens) {
+      const target =
+        categoryByCode.get(token.toUpperCase()) || categoryByName.get(normKey(token));
+      if (!target) {
+        catErrors += 1;
+        errors.push({
+          sheet: 'categories',
+          rowNumber: row.rowNumber,
+          message: `Category "${row.name}" references unknown target category "${token}".`,
+        });
+        continue;
+      }
+      if (target.id === entry.id || isOpenCategoryPolicy(categoryPolicyById.get(target.id))) {
+        catErrors += 1;
+        errors.push({
+          sheet: 'categories',
+          rowNumber: row.rowNumber,
+          message: `Category "${row.name}" cannot include open/self category "${token}" inside OPEN_TO_SELECTED.`,
+        });
+        continue;
+      }
+      resolvedIds.push(target.id);
+    }
+    entry.eligibleCategoryIds = normalizeEligibleCategoryIds(resolvedIds);
   }
 
   // Assign category-wise starting chest numbers (1001, 2001, 3001, 4001...) ordered from lowest to highest tier
@@ -1010,8 +1084,8 @@ export class FestivalBulkImportService {
           age_range: cat.ageRange || '',
           class_range: cat.classRange || '',
           status: cat.status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
-          participant_eligibility:
-            cat.participantEligibility === 'OPEN_TO_ALL' ? 'OPEN_TO_ALL' : 'CATEGORY_ONLY',
+          participant_eligibility: resolveCategoryEligibilityPolicy(cat as Category),
+          eligible_category_ids: normalizeEligibleCategoryIds(cat.eligibleCategoryIds),
           chest_number_start:
             typeof cat.chestNumberStart === 'number' ? cat.chestNumberStart : null,
           chest_number_mode: cat.chestNumberMode || 'AUTO',

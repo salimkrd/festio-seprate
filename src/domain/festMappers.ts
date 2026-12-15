@@ -95,6 +95,16 @@ export function mapStoredCategory(id: string, dt: StoredRecord): Category {
     ...(dt.participantEligibility
       ? { participantEligibility: dt.participantEligibility as Category['participantEligibility'] }
       : {}),
+    eligibleCategoryIds: Array.isArray(dt.eligibleCategoryIds)
+      ? Array.from(
+          new Set(
+            dt.eligibleCategoryIds
+              .filter((item): item is string => typeof item === 'string')
+              .map((item) => item.trim())
+              .filter(Boolean)
+          )
+        )
+      : [],
     ...(typeof dt.chestNumberStart === 'number' ? { chestNumberStart: dt.chestNumberStart } : {}),
     ...(dt.chestNumberMode ? { chestNumberMode: dt.chestNumberMode as Category['chestNumberMode'] } : {}),
   };

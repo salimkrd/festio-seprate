@@ -1,6 +1,6 @@
 export type CategoryTier = 'SUB_JUNIOR' | 'JUNIOR' | 'SENIOR' | 'GENERAL';
 
-export type CategoryParticipantEligibility = 'CATEGORY_ONLY' | 'OPEN_TO_ALL';
+export type CategoryParticipantEligibility = 'CATEGORY_ONLY' | 'OPEN_TO_ALL' | 'OPEN_TO_SELECTED';
 
 export interface Category {
   id: string;
@@ -13,6 +13,8 @@ export interface Category {
   competitionsCount: number;
   status: 'ACTIVE' | 'INACTIVE';
   participantEligibility?: CategoryParticipantEligibility;
+  /** Target CATEGORY_ONLY category IDs when participantEligibility is OPEN_TO_SELECTED. */
+  eligibleCategoryIds?: string[];
   /** Starting chest number for participants in this category (e.g. 1001, 2001, 3001). */
   chestNumberStart?: number;
   chestNumberMode?: 'AUTO' | 'MANUAL';

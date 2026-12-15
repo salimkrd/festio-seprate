@@ -60,6 +60,7 @@ export type Database = {
           code: string
           created_at: string
           eligibility: string
+          eligible_category_ids: Json
           id: string
           name: string
           participant_eligibility: string
@@ -75,6 +76,7 @@ export type Database = {
           code: string
           created_at?: string
           eligibility?: string
+          eligible_category_ids?: Json
           id: string
           name: string
           participant_eligibility?: string
@@ -89,6 +91,7 @@ export type Database = {
           code?: string
           created_at?: string
           eligibility?: string
+          eligible_category_ids?: Json
           id?: string
           name?: string
           participant_eligibility?: string

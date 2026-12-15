@@ -197,4 +197,51 @@ describe('Festival Category & Contestant Eligibility Domain Engine', () => {
 
     expect(isParticipantEligibleForCategory(seniorParticipant, legacyGeneralCat, categories)).toBe(true);
   });
+
+  it('12. OPEN_TO_SELECTED allows only participants from selected target categories (e.g., General A = Sub Junior + Junior, General B = Senior)', () => {
+    const generalA: Category = {
+      id: 'cat-gen-a',
+      name: 'General Category A',
+      code: 'GEN-A',
+      eligibility: 'Sub Junior & Junior',
+      ageRange: '10 - 15 Years',
+      classRange: 'Std 5 - 10',
+      enrolledCount: 0,
+      competitionsCount: 0,
+      status: 'ACTIVE',
+      participantEligibility: 'OPEN_TO_SELECTED',
+      eligibleCategoryIds: ['cat-sj', 'cat-jr']
+    };
+    const generalB: Category = {
+      id: 'cat-gen-b',
+      name: 'General Category B',
+      code: 'GEN-B',
+      eligibility: 'Senior Only',
+      ageRange: '16 - 18 Years',
+      classRange: 'Std 11 - 12',
+      enrolledCount: 0,
+      competitionsCount: 0,
+      status: 'ACTIVE',
+      participantEligibility: 'OPEN_TO_SELECTED',
+      eligibleCategoryIds: ['cat-sr']
+    };
+    const subJuniorParticipant: Participant = {
+      ...juniorParticipant,
+      id: 'part-sj',
+      categoryId: 'cat-sj',
+      categoryName: 'Sub Junior'
+    };
+    const allCats = [...categories, generalA, generalB];
+
+    expect(isParticipantEligibleForCategory(subJuniorParticipant, generalA, allCats)).toBe(true);
+    expect(isParticipantEligibleForCategory(juniorParticipant, generalA, allCats)).toBe(true);
+    expect(isParticipantEligibleForCategory(seniorParticipant, generalA, allCats)).toBe(false);
+
+    expect(isParticipantEligibleForCategory(seniorParticipant, generalB, allCats)).toBe(true);
+    expect(isParticipantEligibleForCategory(juniorParticipant, generalB, allCats)).toBe(false);
+
+    // Empty selection rejects everyone safely
+    const emptySelected: Category = { ...generalA, id: 'cat-empty', eligibleCategoryIds: [] };
+    expect(isParticipantEligibleForCategory(juniorParticipant, emptySelected, allCats)).toBe(false);
+  });
 });

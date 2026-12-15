@@ -4,7 +4,11 @@ import React, { useMemo, useState } from 'react';
 import { AdminLayout } from '@/components/layout/AdminLayout';
 import { useFest } from '@/context/FestContext';
 import { Category, CategoryParticipantEligibility } from '@/types/fest';
-import { resolveCategoryEligibilityPolicy } from '@/domain/eligibility';
+import {
+  isOpenCategoryPolicy,
+  normalizeEligibleCategoryIds,
+  resolveCategoryEligibilityPolicy,
+} from '@/domain/eligibility';
 import { buildCategoryUsageCounts } from '@/domain/categoryUsageCounts';
 import { resolveCategoryChestStarts, suggestNextChestNumberStart } from '@/domain/chestNumbering';
 import { Button } from '@/components/ui/Button';
@@ -53,7 +57,29 @@ export default function CategoriesPage() {
   const [chestNumberMode, setChestNumberMode] = useState<'AUTO' | 'MANUAL'>('AUTO');
   const [status, setStatus] = useState<'ACTIVE' | 'INACTIVE'>('ACTIVE');
   const [participantEligibility, setParticipantEligibility] = useState<CategoryParticipantEligibility>('CATEGORY_ONLY');
+  const [eligibleCategoryIds, setEligibleCategoryIds] = useState<string[]>([]);
   const [error, setError] = useState('');
+
+  const categoriesById = useMemo(
+    () => new Map(categories.map(c => [c.id, c])),
+    [categories]
+  );
+
+  const selectableTargetCategories = useMemo(
+    () =>
+      categories.filter(
+        c =>
+          c.id !== editingCategory?.id &&
+          !isOpenCategoryPolicy(resolveCategoryEligibilityPolicy(c))
+      ),
+    [categories, editingCategory]
+  );
+
+  const toggleEligibleCategory = (targetId: string) => {
+    setEligibleCategoryIds(prev =>
+      prev.includes(targetId) ? prev.filter(id => id !== targetId) : [...prev, targetId]
+    );
+  };
 
   const filteredCategories = categories.filter(c =>
     c.name.toLowerCase().includes(search.toLowerCase()) ||
@@ -71,6 +97,7 @@ export default function CategoriesPage() {
     setChestNumberMode('AUTO');
     setStatus('ACTIVE');
     setParticipantEligibility('CATEGORY_ONLY');
+    setEligibleCategoryIds([]);
     setError('');
     setModalOpen(true);
   };
@@ -83,12 +110,16 @@ export default function CategoriesPage() {
     setClassRange(cat.classRange);
     setEligibility(cat.eligibility);
     const policy = cat.participantEligibility || resolveCategoryEligibilityPolicy(cat);
+    const isOpen = isOpenCategoryPolicy(policy);
     setChestNumberStart(
-      policy === 'OPEN_TO_ALL' ? '' : String(cat.chestNumberStart || categoryChestStarts.get(cat.id) || '')
+      isOpen ? '' : String(cat.chestNumberStart || categoryChestStarts.get(cat.id) || '')
     );
     setChestNumberMode(cat.chestNumberMode === 'MANUAL' ? 'MANUAL' : 'AUTO');
     setStatus(cat.status);
     setParticipantEligibility(policy);
+    setEligibleCategoryIds(
+      policy === 'OPEN_TO_SELECTED' ? normalizeEligibleCategoryIds(cat.eligibleCategoryIds) : []
+    );
     setError('');
     setModalOpen(true);
   };
@@ -104,8 +135,17 @@ export default function CategoriesPage() {
       return;
     }
 
-    const isOpenToAll = participantEligibility === 'OPEN_TO_ALL';
-    const parsedChestStart = !isOpenToAll && chestNumberStart.trim() ? Number(chestNumberStart.trim()) : undefined;
+    const isOpen = isOpenCategoryPolicy(participantEligibility);
+    const normalizedSelectedIds =
+      participantEligibility === 'OPEN_TO_SELECTED'
+        ? normalizeEligibleCategoryIds(eligibleCategoryIds)
+        : [];
+    if (participantEligibility === 'OPEN_TO_SELECTED' && normalizedSelectedIds.length === 0) {
+      setError('Please select at least one target category for Open to Selected Categories.');
+      return;
+    }
+
+    const parsedChestStart = !isOpen && chestNumberStart.trim() ? Number(chestNumberStart.trim()) : undefined;
     if (parsedChestStart !== undefined && (!Number.isInteger(parsedChestStart) || parsedChestStart < 1)) {
       setError('Chest number start must be a positive whole number (e.g. 1001, 2001).');
       return;
@@ -113,34 +153,24 @@ export default function CategoriesPage() {
 
     setSaving(true);
     try {
+      const payload = {
+        name,
+        code: code.toUpperCase(),
+        ageRange,
+        classRange,
+        eligibility,
+        chestNumberMode: isOpen ? ('AUTO' as const) : chestNumberMode,
+        ...(!isOpen && chestNumberMode === 'MANUAL' && parsedChestStart !== undefined
+          ? { chestNumberStart: parsedChestStart }
+          : {}),
+        status,
+        participantEligibility,
+        eligibleCategoryIds: normalizedSelectedIds,
+      };
       if (editingCategory) {
-        await updateCategory(editingCategory.id, {
-          name,
-          code: code.toUpperCase(),
-          ageRange,
-          classRange,
-          eligibility,
-          chestNumberMode: isOpenToAll ? 'AUTO' : chestNumberMode,
-          ...(chestNumberMode === 'MANUAL' && parsedChestStart !== undefined
-            ? { chestNumberStart: parsedChestStart }
-            : {}),
-          status,
-          participantEligibility
-        });
+        await updateCategory(editingCategory.id, payload);
       } else {
-        await addCategory({
-          name,
-          code: code.toUpperCase(),
-          ageRange,
-          classRange,
-          eligibility,
-          chestNumberMode: isOpenToAll ? 'AUTO' : chestNumberMode,
-          ...(chestNumberMode === 'MANUAL' && parsedChestStart !== undefined
-            ? { chestNumberStart: parsedChestStart }
-            : {}),
-          status,
-          participantEligibility
-        });
+        await addCategory(payload);
       }
       setModalOpen(false);
     } catch (err: unknown) {
@@ -274,10 +304,12 @@ export default function CategoriesPage() {
                         <span className="mt-1 block text-xs text-slate-500">{cat.ageRange || 'Age range not set'}</span>
                       </td>
                       <td className="px-5 py-5 text-center">
-                        {resolveCategoryEligibilityPolicy(cat) === 'OPEN_TO_ALL' ? (
+                        {isOpenCategoryPolicy(resolveCategoryEligibilityPolicy(cat)) ? (
                           <div>
                             <span className="text-xs font-semibold text-slate-400">—</span>
-                            <span className="block text-[10px] text-slate-400">Open tier</span>
+                            <span className="block text-[10px] text-slate-400">
+                              {resolveCategoryEligibilityPolicy(cat) === 'OPEN_TO_SELECTED' ? 'Selected tiers' : 'Open tier'}
+                            </span>
                           </div>
                         ) : (
                           <div>
@@ -291,16 +323,45 @@ export default function CategoriesPage() {
                         )}
                       </td>
                       <td className="px-5 py-5 text-center">
-                        <span className={`text-[10px] font-bold px-2.5 py-1 rounded-full border ${
-                          resolveCategoryEligibilityPolicy(cat) === 'OPEN_TO_ALL'
-                            ? 'bg-purple-50 text-purple-700 border-purple-200'
-                            : 'bg-blue-50 text-blue-700 border-blue-200'
-                        }`}>
-                          {resolveCategoryEligibilityPolicy(cat) === 'OPEN_TO_ALL' ? 'Open to All' : 'Restricted'}
-                        </span>
-                        <span className="text-[10px] text-slate-500 block mt-0.5">
-                          {resolveCategoryEligibilityPolicy(cat) === 'OPEN_TO_ALL' ? 'All tiers allowed' : 'Match tier only'}
-                        </span>
+                        {(() => {
+                          const policy = resolveCategoryEligibilityPolicy(cat);
+                          if (policy === 'OPEN_TO_ALL') {
+                            return (
+                              <>
+                                <span className="text-[10px] font-bold px-2.5 py-1 rounded-full border bg-purple-50 text-purple-700 border-purple-200">
+                                  Open to All
+                                </span>
+                                <span className="text-[10px] text-slate-500 block mt-0.5">
+                                  All tiers allowed
+                                </span>
+                              </>
+                            );
+                          }
+                          if (policy === 'OPEN_TO_SELECTED') {
+                            const selectedLabels = normalizeEligibleCategoryIds(cat.eligibleCategoryIds)
+                              .map(targetId => categoriesById.get(targetId)?.name || categoriesById.get(targetId)?.code || targetId);
+                            return (
+                              <>
+                                <span className="text-[10px] font-bold px-2.5 py-1 rounded-full border bg-amber-50 text-amber-800 border-amber-200">
+                                  Open to Selected
+                                </span>
+                                <span className="text-[10px] text-slate-500 block mt-0.5 max-w-[180px] mx-auto truncate" title={selectedLabels.join(', ')}>
+                                  {selectedLabels.length > 0 ? selectedLabels.join(', ') : 'No categories selected'}
+                                </span>
+                              </>
+                            );
+                          }
+                          return (
+                            <>
+                              <span className="text-[10px] font-bold px-2.5 py-1 rounded-full border bg-blue-50 text-blue-700 border-blue-200">
+                                Restricted
+                              </span>
+                              <span className="text-[10px] text-slate-500 block mt-0.5">
+                                Match tier only
+                              </span>
+                            </>
+                          );
+                        })()}
                       </td>
                       <td className="px-5 py-5 text-center">
                         <span className="font-semibold tabular-nums text-slate-900">
@@ -510,6 +571,70 @@ export default function CategoriesPage() {
                     </span>
                   </div>
                 </label>
+                <div className="rounded-lg border border-[#E1E7EF] hover:bg-[#F8FAFC] transition-colors">
+                  <label className="flex items-start gap-2.5 p-2.5 cursor-pointer">
+                    <input
+                      type="radio"
+                      name="participantEligibility"
+                      value="OPEN_TO_SELECTED"
+                      checked={participantEligibility === 'OPEN_TO_SELECTED'}
+                      onChange={() => setParticipantEligibility('OPEN_TO_SELECTED')}
+                      className="mt-0.5 text-[#2563EB] focus:ring-[#2563EB]"
+                    />
+                    <div>
+                      <span className="text-xs font-bold text-[#111111] block">
+                        Open to Selected Categories
+                      </span>
+                      <span className="text-[11px] text-[#526070] block">
+                        Combine specific categories into one group (e.g. General Category A = Sub Junior + Junior; General Category B = Senior + Super Senior).
+                      </span>
+                    </div>
+                  </label>
+                  {participantEligibility === 'OPEN_TO_SELECTED' && (
+                    <div className="border-t border-[#E1E7EF] bg-slate-50/70 px-3 py-2.5 rounded-b-lg">
+                      <div className="flex items-center justify-between mb-2">
+                        <span className="text-[11px] font-bold text-slate-700">
+                          Select Eligible Categories *
+                        </span>
+                        <span className="text-[11px] font-semibold text-indigo-600">
+                          {eligibleCategoryIds.length} selected
+                        </span>
+                      </div>
+                      {selectableTargetCategories.length === 0 ? (
+                        <p className="text-[11px] text-amber-700">
+                          Create at least one standard (Restricted) category first (e.g. Sub Junior, Junior, Senior).
+                        </p>
+                      ) : (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                          {selectableTargetCategories.map(target => {
+                            const checked = eligibleCategoryIds.includes(target.id);
+                            return (
+                              <label
+                                key={target.id}
+                                className={`flex items-center gap-2 px-2.5 py-2 rounded-md border text-xs cursor-pointer transition-colors ${
+                                  checked
+                                    ? 'bg-indigo-50 border-indigo-300 text-indigo-900 font-semibold'
+                                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                                }`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => toggleEligibleCategory(target.id)}
+                                  className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                                />
+                                <span className="truncate">{target.name}</span>
+                                <span className="ml-auto text-[10px] font-mono text-slate-400">
+                                  {target.code}
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
 

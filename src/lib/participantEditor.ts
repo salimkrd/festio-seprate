@@ -1,3 +1,4 @@
+import { isOpenCategoryPolicy, resolveCategoryEligibilityPolicy } from '@/domain/eligibility';
 import type { Category, Participant, Team } from '@/types/fest';
 
 export interface ParticipantEditorFields {
@@ -20,13 +21,15 @@ export function initialParticipantFields(
   categories: Category[],
   lockedTeam?: Team | null
 ): ParticipantEditorFields {
+  const defaultCategory =
+    categories.find(c => !isOpenCategoryPolicy(resolveCategoryEligibilityPolicy(c))) || categories[0];
   return {
     name: participant?.name || '',
     place: participant?.place || '',
     email: participant?.email || '',
     phone: participant?.phone || '',
     teamId: lockedTeam?.id || participant?.teamId || teams[0]?.id || '',
-    categoryId: participant?.categoryId || categories[0]?.id || '',
+    categoryId: participant?.categoryId || defaultCategory?.id || '',
     classGrade: participant?.classGrade || '',
     division: participant?.division || '',
     dob: participant?.dob || '',

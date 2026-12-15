@@ -4,7 +4,13 @@ import { rowToCategoryRecord } from '@/lib/supabase/mappers';
 import { AuthService } from '@/services/authService';
 import { handleApiError } from '@/lib/apiErrorHelper';
 import { type CategoryChestConfigLike } from '@/domain/chestNumbering';
+import {
+  isOpenCategoryPolicy,
+  normalizeEligibleCategoryIds,
+  resolveCategoryEligibilityPolicy,
+} from '@/domain/eligibility';
 import { rebalanceCategoriesInSupabase } from '@/lib/categoryChestSync';
+import type { Category, CategoryParticipantEligibility } from '@/types/fest';
 
 function extractToken(req: NextRequest, body?: unknown): string {
   const authorization = req.headers.get('authorization') || '';
@@ -100,13 +106,55 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const participantEligibility = body.participantEligibility === 'OPEN_TO_ALL' ? 'OPEN_TO_ALL' : 'CATEGORY_ONLY';
+    const rawEligibility = body.participantEligibility;
+    let participantEligibility: CategoryParticipantEligibility = 'CATEGORY_ONLY';
+    if (rawEligibility !== undefined) {
+      if (
+        rawEligibility !== 'CATEGORY_ONLY' &&
+        rawEligibility !== 'OPEN_TO_ALL' &&
+        rawEligibility !== 'OPEN_TO_SELECTED'
+      ) {
+        return NextResponse.json(
+          { error: 'Validation Error: Participant eligibility must be CATEGORY_ONLY, OPEN_TO_ALL, or OPEN_TO_SELECTED.' },
+          { status: 400 }
+        );
+      }
+      participantEligibility = rawEligibility;
+    }
+
+    let eligibleCategoryIds: string[] = [];
+    if (participantEligibility === 'OPEN_TO_SELECTED') {
+      eligibleCategoryIds = normalizeEligibleCategoryIds(body.eligibleCategoryIds);
+      if (eligibleCategoryIds.length === 0) {
+        return NextResponse.json(
+          { error: 'Validation Error: Select at least one target category for Open to Selected Categories.' },
+          { status: 400 }
+        );
+      }
+      const existingById = new Map(existingCats.map((c) => [c.id, c]));
+      for (const targetId of eligibleCategoryIds) {
+        const target = existingById.get(targetId);
+        if (!target) {
+          return NextResponse.json(
+            { error: `Validation Error: Selected category "${targetId}" does not exist.` },
+            { status: 400 }
+          );
+        }
+        if (isOpenCategoryPolicy(resolveCategoryEligibilityPolicy(target as unknown as Category))) {
+          return NextResponse.json(
+            { error: `Validation Error: "${(target as { name?: string }).name || targetId}" is an open category and cannot be nested inside Open to Selected Categories.` },
+            { status: 400 }
+          );
+        }
+      }
+    }
+
     const requestedMode = body.chestNumberMode === 'MANUAL' ? 'MANUAL' : 'AUTO';
 
     let chestNumberStart: number | undefined;
     let chestNumberMode: 'AUTO' | 'MANUAL' = requestedMode;
 
-    if (participantEligibility === 'OPEN_TO_ALL') {
+    if (isOpenCategoryPolicy(participantEligibility)) {
       chestNumberStart = undefined;
       chestNumberMode = 'AUTO';
     } else if (
@@ -146,6 +194,7 @@ export async function POST(req: NextRequest) {
       eligibility: typeof body.eligibility === 'string' ? body.eligibility.trim() : '',
       status: body.status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
       participant_eligibility: participantEligibility,
+      eligible_category_ids: eligibleCategoryIds,
       chest_number_mode: chestNumberMode,
       chest_number_start: chestNumberStart ?? null,
       created_at: now,
@@ -163,6 +212,7 @@ export async function POST(req: NextRequest) {
       eligibility: typeof body.eligibility === 'string' ? body.eligibility.trim() : '',
       status: body.status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
       participantEligibility,
+      eligibleCategoryIds,
       chestNumberMode,
       ...(chestNumberStart !== undefined ? { chestNumberStart } : {}),
       createdAt: now,

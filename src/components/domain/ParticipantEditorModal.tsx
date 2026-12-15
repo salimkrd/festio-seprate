@@ -7,6 +7,7 @@ import { Input } from '@/components/ui/Input';
 import { Select } from '@/components/ui/Select';
 import { Modal } from '@/components/ui/Modal';
 import { ParticipantPhoto } from '@/components/domain/ParticipantPhoto';
+import { isOpenCategoryPolicy, resolveCategoryEligibilityPolicy } from '@/domain/eligibility';
 import {
   initialParticipantFields,
   prepareParticipantPayload,
@@ -33,8 +34,12 @@ export function ParticipantEditorModal({
 }: ParticipantEditorModalProps) {
   const formId = useId();
   const isTeamManager = lockedTeam !== undefined;
+  const selectableCategories = categories.filter(
+    c => !isOpenCategoryPolicy(resolveCategoryEligibilityPolicy(c)) || c.id === participant?.categoryId
+  );
+  const categoryOptions = selectableCategories.length > 0 ? selectableCategories : categories;
   const [fields, setFields] = useState<ParticipantEditorFields>(() =>
-    initialParticipantFields(participant, teams, categories, lockedTeam)
+    initialParticipantFields(participant, teams, categoryOptions, lockedTeam)
   );
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
@@ -56,7 +61,7 @@ export function ParticipantEditorModal({
     teamId: isTeamManager ? lockedTeam?.id || '' : fields.teamId || (!participant ? teams[0]?.id || '' : '')
   };
   const selectedTeam = teams.find(t => t.id === effectiveFields.teamId);
-  const effectiveCategoryId = fields.categoryId || (!participant ? categories[0]?.id || '' : '');
+  const effectiveCategoryId = fields.categoryId || (!participant ? categoryOptions[0]?.id || '' : '');
 
   const close = () => {
     if (!saving) onClose();
@@ -163,7 +168,7 @@ export function ParticipantEditorModal({
             value={effectiveCategoryId}
             onChange={e => update('categoryId', e.target.value)}
             required
-            options={categories.map(c => ({ value: c.id, label: c.name, disabled: c.status === 'INACTIVE' }))}
+            options={categoryOptions.map(c => ({ value: c.id, label: c.name, disabled: c.status === 'INACTIVE' }))}
           />
         </div>
 
