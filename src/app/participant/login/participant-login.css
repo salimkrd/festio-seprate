@@ -413,10 +413,20 @@
   color: var(--participant-primary);
 }
 
+.participant-login[data-standalone="true"] {
+  min-height: 100svh;
+  padding-top: clamp(32px, 6vw, 64px);
+}
+
 @media (max-width: 720px) {
   .participant-login {
     min-height: calc(100svh - 9rem);
     padding: 92px 16px calc(32px + env(safe-area-inset-bottom));
+  }
+
+  .participant-login[data-standalone="true"] {
+    min-height: 100svh;
+    padding-top: 32px;
   }
 
   .participant-login__body {

@@ -1,12 +1,19 @@
 import { describe, expect, it, vi } from 'vitest';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import manifest from '@/app/manifest';
+import { GET as getStaffManifest } from '@/app/manifest.webmanifest/route';
+import { GET as getParticipantManifest } from '@/app/participant/manifest.webmanifest/route';
 import { FESTIO_BRAND } from '@/lib/brand';
 import { ThemeService } from '@/services/themeService';
 import {
+  buildParticipantManifest,
+  buildStaffManifest,
+} from '@/lib/pwaManifest';
+import {
+  getPwaDismissStorageKey,
   isIosSafariBrowser,
   isStandaloneDisplayMode,
+  resolvePwaAppTarget,
   shouldRegisterServiceWorker,
   shouldShowInstallPromptForPath,
 } from '@/lib/pwa';
@@ -30,20 +37,22 @@ function readPngDimensions(relativePath: string): { width: number; height: numbe
   };
 }
 
-describe('FESTIO PWA v1 Configuration & Safety', () => {
-  it('generates a complete Web App Manifest with fallback FESTIO identity and festival overrides', async () => {
+describe('Dual PWA Configuration (Admin/Team Portal App & Participant App)', () => {
+  it('generates separate Web App Manifests for Staff Portal and Participant App with festival theme overrides', async () => {
     vi.mocked(ThemeService.getPublishedTheme).mockResolvedValueOnce(null);
-    const result = await manifest();
+    const staffRes = await getStaffManifest();
+    const staff = await staffRes.json();
 
-    expect(result.name).toBe('FESTIO — Festival Management Suite');
-    expect(result.short_name).toBe('FESTIO');
-    expect(result.display).toBe('standalone');
-    expect(result.start_url).toBe('/');
-    expect(result.scope).toBe('/');
-    expect(result.background_color).toBe(FESTIO_BRAND.colors.surface);
-    expect(result.theme_color).toBe(FESTIO_BRAND.colors.primaryBlue);
+    expect(staff.id).toBe('/login');
+    expect(staff.name).toBe('FESTIO — Admin & Team Portal');
+    expect(staff.short_name).toBe('FESTIO Portal');
+    expect(staff.display).toBe('standalone');
+    expect(staff.start_url).toBe('/login');
+    expect(staff.scope).toBe('/');
+    expect(staff.background_color).toBe(FESTIO_BRAND.colors.surface);
+    expect(staff.theme_color).toBe(FESTIO_BRAND.colors.primaryBlue);
 
-    expect(result.icons).toEqual(
+    expect(staff.icons).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           src: '/icons/icon-192x192.png',
@@ -69,17 +78,30 @@ describe('FESTIO PWA v1 Configuration & Safety', () => {
     vi.mocked(ThemeService.getPublishedTheme).mockResolvedValueOnce({
       festivalName: 'Kalotsavam 26',
       institutionName: 'Markaz Campus',
-      siteTitle: 'Kalotsavam 26 — Official Fest Portal',
-      siteDescription: 'Live results and team standings.',
       primaryColor: '#0F766E',
       surfaceColor: '#F0FDFA',
     } as never);
-    const festivalManifest = await manifest();
-    expect(festivalManifest.name).toBe('Kalotsavam 26 — Official Fest Portal');
-    expect(festivalManifest.short_name).toBe('Kalotsavam 26');
-    expect(festivalManifest.description).toBe('Live results and team standings.');
-    expect(festivalManifest.theme_color).toBe('#0F766E');
-    expect(festivalManifest.background_color).toBe('#F0FDFA');
+    const partRes = await getParticipantManifest();
+    const participantManifest = await partRes.json();
+
+    expect(participantManifest.id).toBe('/participant');
+    expect(participantManifest.start_url).toBe('/participant');
+    expect(participantManifest.scope).toBe('/participant');
+    expect(participantManifest.name).toBe('Kalotsavam 26 — Participant App');
+    expect(participantManifest.short_name).toBe('Kalotsavam 26');
+    expect(participantManifest.theme_color).toBe('#0F766E');
+    expect(participantManifest.background_color).toBe('#F0FDFA');
+
+    const staffCustom = buildStaffManifest({
+      festivalName: 'Kalotsavam 26',
+      primaryColor: '#0F766E',
+    });
+    expect(staffCustom.name).toBe('Kalotsavam 26 — Admin & Team Portal');
+    expect(staffCustom.theme_color).toBe('#0F766E');
+
+    const participantDefault = buildParticipantManifest(null);
+    expect(participantDefault.id).toBe('/participant');
+    expect(participantDefault.start_url).toBe('/participant');
   });
 
   it('provides valid 192x192 and 512x512 PNG icons plus preserved fallback favicon and dynamic Apple Touch Icon', () => {
@@ -109,6 +131,8 @@ describe('FESTIO PWA v1 Configuration & Safety', () => {
     expect(sw).toContain('url.origin !== self.location.origin');
     expect(sw).toContain("url.pathname.startsWith('/api/')");
     expect(sw).toContain("url.pathname.startsWith('/_next/image')");
+    expect(sw).toContain("url.pathname === '/manifest.webmanifest'");
+    expect(sw).toContain("url.pathname === '/participant/manifest.webmanifest'");
     expect(sw).toContain("url.searchParams.has('_rsc')");
     expect(sw).toContain("pathname.startsWith('/_next/static/')");
     expect(sw).toContain("event.data.type === 'SKIP_WAITING'");
@@ -140,19 +164,38 @@ describe('FESTIO PWA v1 Configuration & Safety', () => {
     expect(isIosSafariBrowser(desktopChrome, 0, 'Win32')).toBe(false);
   });
 
-  it('restricts install prompt visibility away from private operational portals and standalone launches', () => {
-    expect(shouldShowInstallPromptForPath('/')).toBe(true);
-    expect(shouldShowInstallPromptForPath('/login')).toBe(true);
-    expect(shouldShowInstallPromptForPath('/kalotsav')).toBe(true);
-    expect(shouldShowInstallPromptForPath('/kalotsav/login')).toBe(true);
+  it('excludes public website from PWA install prompts while routing Staff and Participant portals cleanly', () => {
+    // Public website stays a normal website (no app install prompt)
+    expect(resolvePwaAppTarget('/')).toBeNull();
+    expect(resolvePwaAppTarget('/public/schedule')).toBeNull();
+    expect(resolvePwaAppTarget('/gallery')).toBeNull();
+    expect(resolvePwaAppTarget('/judge/marking')).toBeNull();
+    expect(resolvePwaAppTarget('/super-admin')).toBeNull();
+    expect(resolvePwaAppTarget('/offline')).toBeNull();
 
-    expect(shouldShowInstallPromptForPath('/admin')).toBe(false);
-    expect(shouldShowInstallPromptForPath('/kalotsav/admin/mark-entry')).toBe(false);
-    expect(shouldShowInstallPromptForPath('/kalotsav/team/participants')).toBe(false);
-    expect(shouldShowInstallPromptForPath('/kalotsav/judge/marking')).toBe(false);
-    expect(shouldShowInstallPromptForPath('/kalotsav/participant')).toBe(false);
-    expect(shouldShowInstallPromptForPath('/super-admin')).toBe(false);
+    expect(shouldShowInstallPromptForPath('/')).toBe(false);
+    expect(shouldShowInstallPromptForPath('/public/directory')).toBe(false);
     expect(shouldShowInstallPromptForPath('/offline')).toBe(false);
+
+    // App 1: Admin & Team Manager Portal App
+    expect(resolvePwaAppTarget('/login')).toBe('STAFF');
+    expect(resolvePwaAppTarget('/admin')).toBe('STAFF');
+    expect(resolvePwaAppTarget('/team/participants')).toBe('STAFF');
+    expect(resolvePwaAppTarget('/kalotsav/login')).toBe('STAFF');
+    expect(shouldShowInstallPromptForPath('/login')).toBe(true);
+    expect(shouldShowInstallPromptForPath('/admin')).toBe(true);
+    expect(shouldShowInstallPromptForPath('/team')).toBe(true);
+
+    // App 2: Participant Portal App
+    expect(resolvePwaAppTarget('/participant')).toBe('PARTICIPANT');
+    expect(resolvePwaAppTarget('/participant/login')).toBe('PARTICIPANT');
+    expect(resolvePwaAppTarget('/kalotsav/participant')).toBe('PARTICIPANT');
+    expect(shouldShowInstallPromptForPath('/participant')).toBe(true);
+    expect(shouldShowInstallPromptForPath('/participant/login')).toBe(true);
+
+    expect(getPwaDismissStorageKey('STAFF')).not.toBe(
+      getPwaDismissStorageKey('PARTICIPANT')
+    );
 
     expect(
       isStandaloneDisplayMode({

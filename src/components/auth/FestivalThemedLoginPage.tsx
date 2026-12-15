@@ -2,7 +2,7 @@
 
 import '@/app/public/public.css';
 import '@/app/participant/login/participant-login.css';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { ArrowLeft, Eye, EyeOff, LogIn } from 'lucide-react';
@@ -10,7 +10,13 @@ import { useFest } from '@/context/FestContext';
 import { PublicLayout } from '@/components/layout/PublicLayout';
 import { FestivalLogo, FestivalStatusBadge } from '@/components/domain/FestivalBrand';
 import { FestioPlatformBadge } from '@/components/brand/FestioLogo';
-import { isLightSurfaceTheme } from '@/domain/publicI18n';
+import { useStandaloneApp } from '@/components/pwa/useStandaloneApp';
+import { collectThemeFontNames, syncFestivalFontLinks } from '@/domain/festivalFonts';
+import {
+  buildThemeCssVariables,
+  isLightSurfaceTheme,
+  resolveEffectiveEnabledLocales,
+} from '@/domain/publicI18n';
 import { getSupabaseBrowserClient } from '@/lib/supabase/client';
 import { getSupabaseAccessToken, signOutSupabase } from '@/lib/supabase/clientAuth';
 import { resolveActiveStaffDestination } from '@/lib/activeSessionRedirect';
@@ -22,9 +28,21 @@ export function FestivalThemedLoginPage() {
     theme,
     localizedTheme,
     themeSyncState,
+    activeLocale,
+    isRtl,
     portalUrls,
     setCurrentTeamUser,
   } = useFest();
+  const isStandalone = useStandaloneApp();
+  const standaloneVars = useMemo(() => buildThemeCssVariables(theme), [theme]);
+  const enabledLocales = useMemo(() => resolveEffectiveEnabledLocales(theme), [theme]);
+  const themeFontsKey = useMemo(() => collectThemeFontNames(theme).join('|'), [theme]);
+
+  useEffect(() => {
+    if (isStandalone) {
+      syncFestivalFontLinks(enabledLocales, themeFontsKey);
+    }
+  }, [isStandalone, enabledLocales, themeFontsKey]);
 
   const [email, setEmail] = useState(() => searchParams.get('email') || '');
   const [password, setPassword] = useState('');
@@ -159,10 +177,10 @@ export function FestivalThemedLoginPage() {
 
   const isLightSurface = isLightSurfaceTheme(theme);
 
-  return (
-    <PublicLayout fullBleed allowDraftAccess>
+  const loginSection = (
       <section
         className="participant-login"
+        data-standalone={isStandalone ? 'true' : undefined}
         data-surface-mode={isLightSurface ? 'light' : 'dark'}
         aria-labelledby="staff-login-title"
       >
@@ -268,15 +286,34 @@ export function FestivalThemedLoginPage() {
           </div>
         </div>
 
-        <Link href={portalUrls.publicHome} className="participant-login__back-link">
-          <ArrowLeft aria-hidden="true" size={14} />
-          <span>Back to the festival</span>
-        </Link>
+        {!isStandalone && (
+          <Link href={portalUrls.publicHome} className="participant-login__back-link">
+            <ArrowLeft aria-hidden="true" size={14} />
+            <span>Back to the festival</span>
+          </Link>
+        )}
 
         <div className="relative z-10 mt-5 flex justify-center">
           <FestioPlatformBadge tone={isLightSurface ? 'light' : 'dark'} compact />
         </div>
       </section>
+  );
+
+  if (isStandalone) {
+    return (
+      <main
+        dir={isRtl ? 'rtl' : 'ltr'}
+        lang={activeLocale}
+        style={standaloneVars as React.CSSProperties}
+      >
+        {loginSection}
+      </main>
+    );
+  }
+
+  return (
+    <PublicLayout fullBleed allowDraftAccess>
+      {loginSection}
     </PublicLayout>
   );
 }

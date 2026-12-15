@@ -90,4 +90,18 @@ describe('Participant login Editorial 2026 & PublicLayout integration', () => {
     expect(staffFestLoginPage).toContain('className="participant-login__card"');
     expect(staffFestLoginPage).toContain('className="participant-login__submit"');
   });
+
+  it('omits public header, footer, and public website links in standalone installed app mode', () => {
+    expect(page).toContain('useStandaloneApp');
+    expect(page).toContain('{!isStandalone && (');
+    expect(page).toContain('if (isStandalone) {');
+
+    const platformLogin = readProjectFile('src/components/auth/PlatformLoginForm.tsx');
+    expect(platformLogin).toContain('useStandaloneApp');
+    expect(platformLogin).toContain('{!isStandalone && (');
+
+    const staffFestLoginPage = readProjectFile('src/components/auth/FestivalThemedLoginPage.tsx');
+    expect(staffFestLoginPage).toContain('useStandaloneApp');
+    expect(staffFestLoginPage).toContain('{!isStandalone && (');
+  });
 });

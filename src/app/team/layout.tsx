@@ -9,6 +9,8 @@ export async function generateMetadata(): Promise<Metadata> {
     theme,
     pageLabel: 'Team Portal',
     robots: NOINDEX_ROBOTS,
+    manifest: '/manifest.webmanifest',
+    appleWebAppTitle: 'Admin & Team Portal',
   });
 }
 

@@ -6,12 +6,13 @@ import { Download, PlusSquare, RefreshCw, Share, X } from 'lucide-react';
 import { FestioLogo } from '@/components/brand/FestioLogo';
 import {
   PWA_DISMISS_COOLDOWN_MS,
-  PWA_DISMISS_STORAGE_KEY,
   SW_UPDATE_CHECK_INTERVAL_MS,
+  getPwaDismissStorageKey,
   isIosSafariBrowser,
   isStandaloneDisplayMode,
+  resolvePwaAppTarget,
   shouldRegisterServiceWorker,
-  shouldShowInstallPromptForPath,
+  type PwaAppTarget,
 } from '@/lib/pwa';
 
 interface BeforeInstallPromptEvent extends Event {
@@ -20,9 +21,10 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
 }
 
-function wasRecentlyDismissed(): boolean {
+function wasRecentlyDismissed(target: PwaAppTarget | null): boolean {
+  if (!target) return false;
   try {
-    const raw = window.localStorage.getItem(PWA_DISMISS_STORAGE_KEY);
+    const raw = window.localStorage.getItem(getPwaDismissStorageKey(target));
     if (!raw) return false;
     const timestamp = Number(raw);
     if (!Number.isFinite(timestamp)) return false;
@@ -32,9 +34,10 @@ function wasRecentlyDismissed(): boolean {
   }
 }
 
-function recordDismissal(): void {
+function recordDismissal(target: PwaAppTarget | null): void {
+  if (!target) return;
   try {
-    window.localStorage.setItem(PWA_DISMISS_STORAGE_KEY, String(Date.now()));
+    window.localStorage.setItem(getPwaDismissStorageKey(target), String(Date.now()));
   } catch {
     // Ignore storage failures in restricted/private browsing modes.
   }
@@ -44,10 +47,11 @@ const subscribeEmpty = () => () => {};
 
 export function FestioPwaManager() {
   const pathname = usePathname() || '';
+  const pwaTarget = resolvePwaAppTarget(pathname);
   const isClient = useSyncExternalStore(subscribeEmpty, () => true, () => false);
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [installedInSession, setInstalledInSession] = useState(false);
-  const [installDismissedInSession, setInstallDismissedInSession] = useState(false);
+  const [dismissedTargetInSession, setDismissedTargetInSession] = useState<PwaAppTarget | null>(null);
   const [showIosGuide, setShowIosGuide] = useState(false);
   const [installing, setInstalling] = useState(false);
 
@@ -66,7 +70,8 @@ export function FestioPwaManager() {
       navigator.platform || ''
     );
   const installDismissed =
-    installDismissedInSession || (isClient && wasRecentlyDismissed());
+    (pwaTarget !== null && dismissedTargetInSession === pwaTarget) ||
+    (isClient && wasRecentlyDismissed(pwaTarget));
 
   // 1. Register service worker safely and monitor deployments for updates.
   useEffect(() => {
@@ -203,8 +208,8 @@ export function FestioPwaManager() {
   };
 
   const handleDismissInstall = () => {
-    recordDismissal();
-    setInstallDismissedInSession(true);
+    recordDismissal(pwaTarget);
+    setDismissedTargetInSession(pwaTarget);
     setShowIosGuide(false);
   };
 
@@ -221,8 +226,14 @@ export function FestioPwaManager() {
     !showUpdateToast &&
     !isStandalone &&
     !installDismissed &&
-    shouldShowInstallPromptForPath(pathname) &&
+    pwaTarget !== null &&
     (canPromptNative || canPromptIos);
+  const installLabel =
+    pwaTarget === 'PARTICIPANT' ? 'Install Participant App' : 'Install Portal App';
+  const iosGuideTitle =
+    pwaTarget === 'PARTICIPANT'
+      ? 'Install Participant App on iPhone & iPad'
+      : 'Install Portal App on iPhone & iPad';
 
   return (
     <>
@@ -263,7 +274,7 @@ export function FestioPwaManager() {
 
       {showInstallPill ? (
         <aside
-          aria-label="Install FESTIO app"
+          aria-label={installLabel}
           className="fixed bottom-5 left-5 z-40 max-w-[calc(100vw-10rem)] sm:max-w-xs rounded-2xl border border-[#C7D2FE] bg-[#F8FAFF]/95 backdrop-blur-md px-3 py-2 shadow-[0_18px_40px_-14px_rgba(79,70,229,0.28)] flex items-center gap-2.5"
         >
           <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#EEF2FF] border border-[#DCE4F7]">
@@ -276,7 +287,7 @@ export function FestioPwaManager() {
             className="inline-flex items-center gap-1.5 text-left text-xs font-semibold text-[#1E1B4B] hover:text-[#4F46E5] transition-colors cursor-pointer whitespace-nowrap disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F46E5] rounded-md px-0.5 py-1"
           >
             <Download className="h-3.5 w-3.5 text-[#4F46E5] shrink-0" aria-hidden="true" />
-            <span>Install FESTIO</span>
+            <span>{installLabel}</span>
           </button>
           <button
             type="button"
@@ -311,7 +322,7 @@ export function FestioPwaManager() {
                     id="festio-ios-install-title"
                     className="text-base font-bold text-[#0F172A]"
                   >
-                    Install FESTIO on iPhone &amp; iPad
+                    {iosGuideTitle}
                   </h2>
                   <p className="text-xs text-[#475569]">
                     Add to your Home Screen via Safari

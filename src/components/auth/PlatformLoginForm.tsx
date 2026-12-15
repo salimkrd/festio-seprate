@@ -18,6 +18,7 @@ import {
 import { useFest } from '@/context/FestContext';
 import { FestioLogo } from '@/components/brand/FestioLogo';
 import { WhatsAppEnquiryButton } from '@/components/brand/WhatsAppEnquiryButton';
+import { useStandaloneApp } from '@/components/pwa/useStandaloneApp';
 import { getSupabaseBrowserClient } from '@/lib/supabase/client';
 import { getSupabaseAccessToken, signOutSupabase } from '@/lib/supabase/clientAuth';
 import { resolveActiveStaffDestination } from '@/lib/activeSessionRedirect';
@@ -27,6 +28,7 @@ export function PlatformLoginForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const { setCurrentTeamUser, theme, localizedTheme } = useFest();
+  const isStandalone = useStandaloneApp();
 
   const [email, setEmail] = useState(() => searchParams.get('email') || '');
   const [password, setPassword] = useState('');
@@ -206,25 +208,27 @@ export function PlatformLoginForm() {
         aria-hidden="true"
       />
 
-      {/* Minimal top header */}
-      <header className="relative z-10 w-full border-b border-[#DCE4F7]/80 bg-[#F8FAFF]/75 backdrop-blur-md">
-        <div className="mx-auto max-w-6xl px-3.5 sm:px-8 h-[68px] flex items-center justify-between gap-2 sm:gap-4">
-          <Link
-            href="/"
-            className="inline-flex items-center min-w-0 overflow-hidden rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F46E5]"
-            aria-label="FESTIO Home"
-          >
-            <FestioLogo variant="horizontal" size="md" showProductName />
-          </Link>
-          <Link
-            href="/"
-            className="inline-flex items-center gap-1.5 h-9 px-3 sm:px-3.5 rounded-xl border border-[#C7D2FE] bg-white/90 text-xs font-semibold text-[#1E1B4B] hover:bg-[#E0E7FF] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F46E5]"
-          >
-            <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Back</span>
-          </Link>
-        </div>
-      </header>
+      {/* Minimal top header (browser website only; omitted in installed standalone app) */}
+      {!isStandalone && (
+        <header className="relative z-10 w-full border-b border-[#DCE4F7]/80 bg-[#F8FAFF]/75 backdrop-blur-md">
+          <div className="mx-auto max-w-6xl px-3.5 sm:px-8 h-[68px] flex items-center justify-between gap-2 sm:gap-4">
+            <Link
+              href="/"
+              className="inline-flex items-center min-w-0 overflow-hidden rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F46E5]"
+              aria-label="FESTIO Home"
+            >
+              <FestioLogo variant="horizontal" size="md" showProductName />
+            </Link>
+            <Link
+              href="/"
+              className="inline-flex items-center gap-1.5 h-9 px-3 sm:px-3.5 rounded-xl border border-[#C7D2FE] bg-white/90 text-xs font-semibold text-[#1E1B4B] hover:bg-[#E0E7FF] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F46E5]"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Back</span>
+            </Link>
+          </div>
+        </header>
+      )}
 
       {/* Focused Login Card */}
       <main className="relative z-10 flex-1 flex items-center justify-center p-4 sm:p-6">
@@ -233,6 +237,12 @@ export function PlatformLoginForm() {
             className="absolute inset-x-0 top-0 h-1.5 bg-gradient-to-r from-[#4F46E5] via-[#14B8A6] to-[#F59E0B]"
             aria-hidden="true"
           />
+
+          {isStandalone && (
+            <div className="mb-4 pt-1 flex items-center justify-between gap-3">
+              <FestioLogo variant="horizontal" size="sm" showProductName />
+            </div>
+          )}
 
           <div className="flex items-center justify-between gap-3 mb-5 pt-1">
             <span className="inline-flex items-center gap-1.5 rounded-full bg-[#E0E7FF] border border-[#C7D2FE] px-3 py-1 text-[11px] font-semibold text-[#3730A3]">

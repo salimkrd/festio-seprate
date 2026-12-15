@@ -14,6 +14,8 @@ export async function generateMetadata(): Promise<Metadata> {
     theme,
     pageLabel: 'Sign In',
     robots: NOINDEX_ROBOTS,
+    manifest: '/manifest.webmanifest',
+    appleWebAppTitle: 'Admin & Team Portal',
   });
 }
 

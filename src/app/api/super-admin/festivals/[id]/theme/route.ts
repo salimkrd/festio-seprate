@@ -101,6 +101,7 @@ export async function POST(
       revalidatePath('/twitter-image');
       revalidatePath('/apple-icon');
       revalidatePath('/manifest.webmanifest');
+      revalidatePath('/participant/manifest.webmanifest');
       revalidatePath('/public');
       revalidatePath('/public', 'layout');
       revalidatePath('/gallery', 'layout');

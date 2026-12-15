@@ -12,6 +12,8 @@ export async function generateMetadata(): Promise<Metadata> {
     theme,
     pageLabel: 'Participant Portal',
     robots: NOINDEX_ROBOTS,
+    manifest: '/participant/manifest.webmanifest',
+    appleWebAppTitle: 'Participant App',
   });
 }
 

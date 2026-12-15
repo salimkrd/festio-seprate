@@ -143,6 +143,8 @@ export function buildFestivalMetadata(options: {
   canonicalPath?: string;
   origin?: string;
   includeVerification?: boolean;
+  manifest?: string;
+  appleWebAppTitle?: string;
 }): Metadata {
   const branding = resolveFestivalSiteBranding(options.theme, options.origin);
   const title = options.pageLabel ? `${options.pageLabel} | ${branding.siteName}` : branding.siteTitle;
@@ -161,11 +163,16 @@ export function buildFestivalMetadata(options: {
     title,
     description,
     applicationName: branding.siteName,
-    appleWebApp: {
-      capable: true,
-      statusBarStyle: 'default',
-      title: branding.siteName,
-    },
+    ...(options.manifest
+      ? {
+          manifest: options.manifest,
+          appleWebApp: {
+            capable: true,
+            statusBarStyle: 'default' as const,
+            title: options.appleWebAppTitle || branding.siteName,
+          },
+        }
+      : {}),
     authors: [{ name: branding.siteName, url: branding.origin }],
     creator: branding.siteName,
     publisher: branding.siteName,

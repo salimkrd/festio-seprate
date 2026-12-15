@@ -1,14 +1,29 @@
 import { FESTIO_BRAND } from '@/lib/brand';
 
+export type PwaAppTarget = 'STAFF' | 'PARTICIPANT';
+
 export const FESTIO_PWA_MANIFEST_CONFIG = {
-  name: `${FESTIO_BRAND.name} — ${FESTIO_BRAND.productName}`,
-  shortName: FESTIO_BRAND.name,
-  description: FESTIO_BRAND.metaDescription,
-  startUrl: '/',
-  scope: '/',
+  staff: {
+    id: '/login',
+    startUrl: '/login',
+    scope: '/',
+    name: `${FESTIO_BRAND.name} — Admin & Team Portal`,
+    shortName: `${FESTIO_BRAND.name} Portal`,
+    description: 'Festival management portal for Fest Administrators and Team Managers.',
+    backgroundColor: FESTIO_BRAND.colors.surface,
+    themeColor: FESTIO_BRAND.colors.primaryBlue,
+  },
+  participant: {
+    id: '/participant',
+    startUrl: '/participant',
+    scope: '/participant',
+    name: `${FESTIO_BRAND.name} — Participant App`,
+    shortName: 'Participant',
+    description: 'Participant app for chest numbers, competition schedules, digital ID cards, and results.',
+    backgroundColor: '#1E1B19',
+    themeColor: '#B93829',
+  },
   display: 'standalone' as const,
-  backgroundColor: FESTIO_BRAND.colors.surface,
-  themeColor: FESTIO_BRAND.colors.primaryBlue,
   icons: {
     icon192: '/icons/icon-192x192.png',
     icon512: '/icons/icon-512x512.png',
@@ -19,6 +34,12 @@ export const FESTIO_PWA_MANIFEST_CONFIG = {
 export const PWA_DISMISS_STORAGE_KEY = 'festio_pwa_install_dismissed_at';
 export const PWA_DISMISS_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
 export const SW_UPDATE_CHECK_INTERVAL_MS = 10 * 60 * 1000;
+
+export function getPwaDismissStorageKey(target: PwaAppTarget): string {
+  return target === 'PARTICIPANT'
+    ? 'festio_pwa_install_dismissed_participant'
+    : 'festio_pwa_install_dismissed_staff';
+}
 
 export function isStandaloneDisplayMode(win?: Window | null): boolean {
   if (!win) return false;
@@ -55,39 +76,57 @@ export function isIosSafariBrowser(
   return isSafariEngine && !isThirdPartyIosBrowser;
 }
 
-const EXCLUDED_INSTALL_SEGMENTS = [
-  '/admin',
-  '/team',
-  '/judge/marking',
-  '/judge/confirmation',
-  '/participant',
+const PUBLIC_OR_EXCLUDED_SEGMENTS = [
+  '/public',
+  '/gallery',
+  '/judge',
   '/super-admin',
   '/management',
   '/x',
   '/offline',
 ] as const;
 
-/**
- * Keeps the non-intrusive install pill restricted to landing, login, and public
- * festival entry pages so live admin, team, judge, and participant workspaces stay uncluttered.
- */
-export function shouldShowInstallPromptForPath(pathname: string): boolean {
-  if (!pathname) return false;
-  if (pathname === '/' || pathname === '/login') return true;
-  if (pathname === '/offline') return false;
+function matchesSegment(normalizedPath: string, segment: string): boolean {
+  return (
+    normalizedPath === segment ||
+    normalizedPath.startsWith(`${segment}/`) ||
+    normalizedPath.includes(`${segment}/`) ||
+    normalizedPath.endsWith(segment)
+  );
+}
 
-  const normalized = pathname.toLowerCase();
-  for (const segment of EXCLUDED_INSTALL_SEGMENTS) {
-    if (
-      normalized === segment ||
-      normalized.startsWith(`${segment}/`) ||
-      normalized.includes(segment)
-    ) {
-      return false;
+/**
+ * Resolves which dedicated PWA an authenticated/login route belongs to.
+ * Returns null on public festival pages so the public website stays a normal website.
+ */
+export function resolvePwaAppTarget(pathname: string): PwaAppTarget | null {
+  if (!pathname) return null;
+  const normalized = pathname.trim().toLowerCase();
+  if (!normalized || normalized === '/') return null;
+
+  for (const segment of PUBLIC_OR_EXCLUDED_SEGMENTS) {
+    if (matchesSegment(normalized, segment)) {
+      return null;
     }
   }
 
-  return true;
+  if (matchesSegment(normalized, '/participant')) {
+    return 'PARTICIPANT';
+  }
+
+  if (
+    matchesSegment(normalized, '/login') ||
+    matchesSegment(normalized, '/admin') ||
+    matchesSegment(normalized, '/team')
+  ) {
+    return 'STAFF';
+  }
+
+  return null;
+}
+
+export function shouldShowInstallPromptForPath(pathname: string): boolean {
+  return resolvePwaAppTarget(pathname) !== null;
 }
 
 export function shouldRegisterServiceWorker(
