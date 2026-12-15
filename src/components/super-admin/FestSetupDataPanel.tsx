@@ -186,24 +186,43 @@ export function FestSetupDataPanel({
     }
   };
 
+  const submitWorkbookRequest = async (mode: 'preview' | 'commit') => {
+    if (!selectedFile) throw new Error('Select an .xlsx file first.');
+    const token = await getSupabaseAccessToken();
+    if (!token) throw new Error('Authentication required.');
+    const formData = new FormData();
+    formData.append('file', selectedFile);
+    formData.append('mode', mode);
+
+    let res: Response;
+    try {
+      res = await fetch(`/api/super-admin/festivals/${encodeURIComponent(festival.id)}/import`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body: formData,
+        cache: 'no-store',
+      });
+    } catch (networkErr) {
+      const msg = networkErr instanceof Error ? networkErr.message : '';
+      if (/failed to fetch|networkerror|load failed/i.test(msg)) {
+        throw new Error(
+          'Could not connect to the server while uploading the Excel file. Check that the server is running and try again.'
+        );
+      }
+      throw networkErr;
+    }
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `${mode === 'commit' ? 'Import' : 'Preview'} failed.`);
+    return data;
+  };
+
   const handlePreviewExcel = async () => {
     if (!currentUser || !selectedFile || previewingImport) return;
     onFeedback(null);
     setPreviewingImport(true);
     try {
-      const token = await getSupabaseAccessToken();
-      if (!token) throw new Error('Authentication required.');
-      const formData = new FormData();
-      formData.append('file', selectedFile);
-      formData.append('mode', 'preview');
-
-      const res = await fetch(`/api/super-admin/festivals/${encodeURIComponent(festival.id)}/import`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-        body: formData,
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || 'Preview failed.');
+      const data = await submitWorkbookRequest('preview');
       setImportPreview(data as BulkImportPreviewResult);
     } catch (err) {
       onFeedback({
@@ -220,20 +239,7 @@ export function FestSetupDataPanel({
     onFeedback(null);
     setCommittingImport(true);
     try {
-      const token = await getSupabaseAccessToken();
-      if (!token) throw new Error('Authentication required.');
-      const formData = new FormData();
-      formData.append('file', selectedFile);
-      formData.append('mode', 'commit');
-
-      const res = await fetch(`/api/super-admin/festivals/${encodeURIComponent(festival.id)}/import`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-        body: formData,
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || 'Import failed.');
-
+      const data = await submitWorkbookRequest('commit');
       const c = data.createdCounts || {};
       const ranges = Array.isArray(data.assignedChestRanges) ? data.assignedChestRanges : [];
       const chestInfo = ranges.length > 0
@@ -322,9 +328,26 @@ export function FestSetupDataPanel({
           <input
             type="file"
             accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-            onChange={(e) => {
-              setSelectedFile(e.target.files?.[0] || null);
+            onChange={async (e) => {
+              const raw = e.target.files?.[0] || null;
               setImportPreview(null);
+              onFeedback(null);
+              if (!raw) {
+                setSelectedFile(null);
+                return;
+              }
+              try {
+                // Buffer the file bytes in memory so cloud-sync tools (e.g. OneDrive) changing
+                // file timestamps between Preview and Confirm & Import never trigger ERR_UPLOAD_FILE_CHANGED.
+                const bytes = await raw.arrayBuffer();
+                setSelectedFile(
+                  new File([bytes], raw.name, {
+                    type: raw.type || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                  })
+                );
+              } catch {
+                setSelectedFile(raw);
+              }
             }}
             className="block w-full sm:w-auto flex-1 text-xs text-[#475569] file:mr-3 file:rounded-xl file:border file:border-[#C7D2FE] file:bg-[#EEF2FF] file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-[#4338CA]"
           />
