@@ -57,21 +57,36 @@ describe('Participant login Editorial 2026 & PublicLayout integration', () => {
     expect(page).toContain('aria-labelledby="participant-login-title"');
   });
 
-  it('applies Theme Builder CSS variables dynamically on Participant Login while Participant Portal uses FESTIO workspace branding', () => {
+  it('applies Theme Builder CSS variables dynamically on both Participant Login and Participant Portal with SSR hydration', () => {
+    expect(page).toContain('data-surface-mode={isLightSurface');
     expect(styles).toContain('var(--fest-surface');
     expect(styles).toContain('var(--fest-card');
     expect(styles).toContain('var(--fest-primary');
     expect(styles).toContain('var(--fest-secondary-rgb');
     expect(styles).toContain('var(--fest-accent-rgb');
+    expect(styles).toContain('var(--fest-text-muted');
+    expect(styles).toContain('[data-surface-mode="light"]');
+
+    const portalLayout = readProjectFile('src/app/participant/layout.tsx');
+    expect(portalLayout).toContain('ThemeService.getPublishedTheme');
+    expect(portalLayout).toContain('<FestProvider initialTheme={initialTheme}>');
 
     const portalPage = readProjectFile('src/app/participant/page.tsx');
-    expect(portalPage).toContain('festio-workspace-canvas');
+    const portalStyles = readProjectFile('src/app/participant/participant-portal.css');
+    expect(portalPage).toContain('buildThemeCssVariables(theme)');
+    expect(portalPage).toContain('className="participant-portal');
+    expect(portalPage).toContain('data-surface-mode={surfaceMode}');
     expect(portalPage).toContain('FestioPlatformBadge');
-    expect(portalPage).not.toContain('min-h-screen bg-[#F5F7FC]');
+    expect(portalPage).not.toContain('festio-workspace-canvas');
+    expect(portalStyles).toContain('var(--fest-surface');
+    expect(portalStyles).toContain('var(--fest-card');
+    expect(portalStyles).toContain('var(--fest-primary');
+    expect(portalStyles).toContain('var(--fest-accent');
 
     const staffFestLoginPage = readProjectFile('src/components/auth/FestivalThemedLoginPage.tsx');
     expect(staffFestLoginPage).toContain("import '@/app/participant/login/participant-login.css'");
     expect(staffFestLoginPage).toContain('className="participant-login"');
+    expect(staffFestLoginPage).toContain('data-surface-mode={isLightSurface');
     expect(staffFestLoginPage).toContain('className="participant-login__card"');
     expect(staffFestLoginPage).toContain('className="participant-login__submit"');
   });

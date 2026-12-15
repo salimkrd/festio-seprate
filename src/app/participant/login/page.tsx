@@ -9,7 +9,7 @@ import { PublicLayout } from '@/components/layout/PublicLayout';
 import { PublicPageDisabledState } from '@/components/layout/PublicPageDisabledState';
 import { FestivalLogo, FestivalStatusBadge } from '@/components/domain/FestivalBrand';
 import { FestioPlatformBadge } from '@/components/brand/FestioLogo';
-import { isPublicPageVisible } from '@/domain/publicI18n';
+import { isLightSurfaceTheme, isPublicPageVisible } from '@/domain/publicI18n';
 import { resolveActiveParticipantDestination } from '@/lib/activeSessionRedirect';
 import '@/app/public/public.css';
 import './participant-login.css';
@@ -78,9 +78,15 @@ export default function ParticipantLoginPage() {
     );
   }
 
+  const isLightSurface = isLightSurfaceTheme(theme);
+
   return (
     <PublicLayout fullBleed>
-      <section className="participant-login" aria-labelledby="participant-login-title">
+      <section
+        className="participant-login"
+        data-surface-mode={isLightSurface ? 'light' : 'dark'}
+        aria-labelledby="participant-login-title"
+      >
         <div className="participant-login__card">
           <div className="participant-login__card-top">
             <div className="participant-login__brand-group">
@@ -175,7 +181,7 @@ export default function ParticipantLoginPage() {
         </Link>
 
         <div className="relative z-10 mt-5 flex justify-center">
-          <FestioPlatformBadge tone="dark" compact />
+          <FestioPlatformBadge tone={isLightSurface ? 'light' : 'dark'} compact />
         </div>
       </section>
     </PublicLayout>

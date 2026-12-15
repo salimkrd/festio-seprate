@@ -21,7 +21,9 @@ export function RootFestShell({ children }: { children: React.ReactNode }) {
     pathname === '/public' ||
     pathname.startsWith('/public/') ||
     pathname === '/gallery' ||
-    pathname.startsWith('/gallery/');
+    pathname.startsWith('/gallery/') ||
+    pathname === '/participant' ||
+    pathname.startsWith('/participant/');
 
   if (hasDedicatedPublicProvider) {
     return <>{children}</>;

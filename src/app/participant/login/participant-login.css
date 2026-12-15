@@ -7,9 +7,11 @@
   --participant-secondary: var(--fest-secondary, #C63D2F);
   --participant-gold: var(--fest-accent, #E6B450);
   --participant-ivory: var(--fest-text, #F4EFE6);
-  --participant-muted: var(--fest-muted, #BDB4A6);
+  --participant-muted: var(--fest-text-muted, #BDB4A6);
   --participant-surface: var(--fest-surface, #1E1B19);
   --participant-card: var(--fest-card, #272320);
+  --participant-card-text: var(--fest-card-text, var(--participant-ivory));
+  --participant-border: var(--fest-container-border, rgba(255, 255, 255, 0.12));
 
   position: relative;
   isolation: isolate;
@@ -25,7 +27,8 @@
   background:
     radial-gradient(ellipse 70% 55% at 85% 0%, rgba(var(--fest-secondary-rgb, 198, 61, 47), 0.18), transparent 60%),
     radial-gradient(ellipse 55% 45% at 8% 18%, rgba(var(--fest-accent-rgb, 230, 180, 80), 0.12), transparent 60%),
-    linear-gradient(180deg, var(--participant-surface) 0%, #171513 100%);
+    linear-gradient(180deg, rgba(var(--fest-primary-rgb, 185, 56, 41), 0.08) 0%, transparent 100%),
+    var(--participant-surface);
   font-family: var(--fest-body-font, 'Sora', sans-serif);
   -webkit-font-smoothing: antialiased;
 }
@@ -38,6 +41,10 @@
   pointer-events: none;
   background-image: radial-gradient(rgba(255, 255, 255, 0.04) 1px, transparent 0);
   background-size: 4px 4px;
+}
+
+.participant-login[data-surface-mode="light"]::before {
+  background-image: radial-gradient(rgba(15, 23, 42, 0.035) 1px, transparent 0);
 }
 
 .participant-login *,
@@ -55,11 +62,16 @@
   z-index: 1;
   width: min(100%, 448px);
   min-width: 0;
-  border: 1px solid var(--fest-card-border, rgba(255, 255, 255, 0.12));
-  border-radius: 2px;
+  border: 1px solid var(--participant-border);
+  border-radius: var(--fest-radius, 2px);
   background-color: var(--participant-card);
-  color: var(--fest-card-text, var(--participant-ivory));
+  color: var(--participant-card-text);
+  overflow: hidden;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28), 0 18px 44px rgba(0, 0, 0, 0.42);
+}
+
+.participant-login[data-surface-mode="light"] .participant-login__card {
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.08), 0 18px 44px rgba(15, 23, 42, 0.1);
 }
 
 .participant-login__card-top {
@@ -69,8 +81,12 @@
   justify-content: space-between;
   gap: 10px 12px;
   padding: 18px 20px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(0, 0, 0, 0.18);
+  border-bottom: 1px solid var(--participant-border);
+  background: rgba(var(--fest-primary-rgb, 0, 0, 0), 0.16);
+}
+
+.participant-login[data-surface-mode="light"] .participant-login__card-top {
+  background: rgba(var(--fest-primary-rgb, 29, 78, 216), 0.06);
 }
 
 .participant-login__brand-group {
@@ -100,7 +116,7 @@
 
 .participant-login__brand-title {
   margin: 0;
-  color: var(--participant-ivory);
+  color: var(--participant-card-text);
   font-size: 14px;
   font-weight: 700;
   letter-spacing: 0.14em;
@@ -133,8 +149,18 @@
   text-align: center;
 }
 
+.participant-login[data-surface-mode="light"] .participant-login__status {
+  border-color: rgba(var(--fest-primary-rgb, 29, 78, 216), 0.28) !important;
+  background: rgba(var(--fest-primary-rgb, 29, 78, 216), 0.08) !important;
+  color: var(--participant-primary) !important;
+}
+
 .participant-login .participant-login__status span {
   background-color: var(--participant-gold) !important;
+}
+
+.participant-login[data-surface-mode="light"] .participant-login__status span {
+  background-color: var(--participant-primary) !important;
 }
 
 .participant-login__body {
@@ -151,9 +177,13 @@
   text-transform: uppercase;
 }
 
+.participant-login[data-surface-mode="light"] .participant-login__kicker {
+  color: var(--participant-primary);
+}
+
 .participant-login__title {
   margin: 8px 0 0;
-  color: var(--participant-ivory);
+  color: var(--participant-card-text);
   font-family: var(--fest-heading-font, var(--fest-body-font, 'Sora', sans-serif));
   font-size: clamp(24px, 3.2vw, 30px);
   font-weight: 800;
@@ -182,7 +212,7 @@
 .participant-login__label {
   display: block;
   margin-bottom: 8px;
-  color: rgba(244, 239, 230, 0.72);
+  color: var(--participant-muted);
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.18em;
@@ -195,17 +225,25 @@
   min-width: 0;
   min-height: 44px;
   padding: 10px 12px;
-  border: 1px solid rgba(255, 255, 255, 0.15);
-  border-radius: 2px;
-  background-color: rgba(20, 18, 16, 0.65);
-  color: var(--participant-ivory);
+  border: 1px solid var(--participant-border);
+  border-radius: min(var(--fest-radius, 2px), 10px);
+  background-color: rgba(20, 18, 16, 0.45);
+  color: var(--participant-card-text);
   font-size: 14px;
   color-scheme: dark;
   transition: border-color 150ms ease, box-shadow 150ms ease;
 }
 
+.participant-login[data-surface-mode="light"] .participant-login__input {
+  background-color: #FFFFFF;
+  border-color: rgba(15, 23, 42, 0.18);
+  color: #0F172A;
+  color-scheme: light;
+}
+
 .participant-login__input::placeholder {
-  color: rgba(189, 180, 166, 0.55);
+  color: var(--participant-muted);
+  opacity: 0.72;
 }
 
 .participant-login__input:focus {
@@ -214,9 +252,14 @@
   box-shadow: 0 0 0 1px var(--participant-gold);
 }
 
+.participant-login[data-surface-mode="light"] .participant-login__input:focus {
+  border-color: var(--participant-primary);
+  box-shadow: 0 0 0 1px var(--participant-primary);
+}
+
 .participant-login__field-help {
   margin: 6px 0 0;
-  color: rgba(189, 180, 166, 0.75);
+  color: var(--participant-muted);
   font-size: 11px;
   line-height: 1.5;
 }
@@ -225,20 +268,26 @@
   margin: 0;
   padding: 10px 12px;
   border: 1px solid rgba(239, 68, 68, 0.45);
-  border-radius: 2px;
+  border-radius: min(var(--fest-radius, 2px), 10px);
   background: rgba(127, 29, 29, 0.35);
   color: #fecaca;
   font-size: 12px;
   line-height: 1.5;
 }
 
+.participant-login[data-surface-mode="light"] .participant-login__error {
+  background: #FEF2F2;
+  border-color: #FECACA;
+  color: #B91C1C;
+}
+
 .participant-login__notice {
   margin: 16px 0 0;
   padding: 10px 12px;
   border: 1px solid rgba(var(--fest-accent-rgb, 230, 180, 80), 0.45);
-  border-radius: 2px;
+  border-radius: min(var(--fest-radius, 2px), 10px);
   background: rgba(var(--fest-accent-rgb, 230, 180, 80), 0.14);
-  color: var(--participant-ivory);
+  color: var(--participant-card-text);
   font-size: 12px;
   line-height: 1.5;
 }
@@ -287,9 +336,9 @@
   gap: 8px;
   padding: 14px 28px;
   border: 0;
-  border-radius: 2px;
+  border-radius: min(var(--fest-radius, 2px), 10px);
   background-color: var(--participant-secondary);
-  color: #FFFDF8;
+  color: var(--fest-on-secondary, #FFFDF8);
   font-size: 11px;
   font-weight: 800;
   letter-spacing: 0.16em;
@@ -347,7 +396,7 @@
   align-items: center;
   gap: 8px;
   margin-top: 24px;
-  color: rgba(244, 239, 230, 0.65);
+  color: var(--participant-muted);
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.18em;
@@ -358,6 +407,10 @@
 
 .participant-login__back-link:hover {
   color: var(--participant-gold);
+}
+
+.participant-login[data-surface-mode="light"] .participant-login__back-link:hover {
+  color: var(--participant-primary);
 }
 
 @media (max-width: 720px) {

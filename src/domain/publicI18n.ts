@@ -849,13 +849,22 @@ export const CANVA_THEME_TEMPLATES: readonly CanvaThemeTemplate[] = [
   },
 ];
 
+export function resolveThemeSurfaceColor(theme: Partial<PublicThemeSettings>): string {
+  const primary = isValidHexColor(theme.primaryColor) ? theme.primaryColor.trim() : '#86152C';
+  return isValidHexColor(theme.surfaceColor)
+    ? theme.surfaceColor.trim()
+    : deriveSurfaceFromPrimary(primary);
+}
+
+export function isLightSurfaceTheme(theme: Partial<PublicThemeSettings>): boolean {
+  return contrastTextColor(resolveThemeSurfaceColor(theme)) === '#1A080B';
+}
+
 export function buildThemeCssVariables(theme: Partial<PublicThemeSettings>): Record<string, string> {
   const primary = isValidHexColor(theme.primaryColor) ? theme.primaryColor.trim() : '#86152C';
   const secondary = isValidHexColor(theme.secondaryColor) ? theme.secondaryColor.trim() : '#BA1912';
   const accent = isValidHexColor(theme.accentColor) ? theme.accentColor.trim() : '#FDBF0F';
-  const surface = isValidHexColor(theme.surfaceColor)
-    ? theme.surfaceColor.trim()
-    : deriveSurfaceFromPrimary(primary);
+  const surface = resolveThemeSurfaceColor(theme);
   const primaryRgb = hexToRgbChannels(primary, '134, 21, 44');
   const secondaryRgb = hexToRgbChannels(secondary, '186, 25, 18');
   const accentRgb = hexToRgbChannels(accent, '253, 191, 15');
@@ -864,6 +873,7 @@ export function buildThemeCssVariables(theme: Partial<PublicThemeSettings>): Rec
   const isLightSurface = contrastTextColor(surface) === '#1A080B';
   const defaultCardBg = isLightSurface ? mixHexColors(surface, '#FFFFFF', 0.8) : mixHexColors(surface, primary, 0.22);
   const cardBg = isValidHexColor(theme.cardBgColor) ? theme.cardBgColor.trim() : defaultCardBg;
+  const cardRgb = hexToRgbChannels(cardBg, surfaceRgb);
   const cardHoverBg = isLightSurface
     ? mixHexColors(cardBg, primary, 0.08)
     : mixHexColors(surface, primary, 0.34);
@@ -1014,6 +1024,7 @@ export function buildThemeCssVariables(theme: Partial<PublicThemeSettings>): Rec
     '--fest-secondary-rgb': secondaryRgb,
     '--fest-accent-rgb': accentRgb,
     '--fest-surface-rgb': surfaceRgb,
+    '--fest-card-rgb': cardRgb,
     '--fest-radius': radius,
     '--fest-container-border': borderColor,
     '--festival-name-font': nameFontCss,

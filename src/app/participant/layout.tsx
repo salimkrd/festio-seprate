@@ -1,7 +1,10 @@
 import type { Metadata } from 'next';
+import { FestProvider } from '@/context/FestContext';
 import { buildFestivalMetadata } from '@/lib/festBranding';
 import { NOINDEX_ROBOTS } from '@/lib/seo';
 import { ThemeService } from '@/services/themeService';
+
+export const dynamic = 'force-dynamic';
 
 export async function generateMetadata(): Promise<Metadata> {
   const theme = await ThemeService.getPublishedTheme().catch(() => null);
@@ -12,6 +15,11 @@ export async function generateMetadata(): Promise<Metadata> {
   });
 }
 
-export default function ParticipantRouteLayout({ children }: { children: React.ReactNode }) {
-  return children;
+export default async function ParticipantRouteLayout({
+  children,
+}: {
+  children: React.ReactNode;
+}) {
+  const initialTheme = await ThemeService.getPublishedTheme().catch(() => null);
+  return <FestProvider initialTheme={initialTheme}>{children}</FestProvider>;
 }

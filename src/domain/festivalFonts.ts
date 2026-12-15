@@ -123,3 +123,34 @@ export function collectThemeFontNames(theme: {
   }
   return Array.from(new Set(names.map(n => (n || '').trim()).filter(Boolean)));
 }
+
+/** Ensures selected Google Fonts and multilingual Noto Sans links are loaded in the browser document. */
+export function syncFestivalFontLinks(
+  enabledLocales: readonly string[],
+  themeFontsKey: string
+): void {
+  if (typeof document === 'undefined') return;
+  if (enabledLocales.includes('ml') || enabledLocales.includes('ar')) {
+    const id = 'fest-multilingual-fonts';
+    if (!document.getElementById(id)) {
+      const link = document.createElement('link');
+      link.id = id;
+      link.rel = 'stylesheet';
+      link.href = 'https://fonts.googleapis.com/css2?family=Noto+Sans+Arabic:wght@400;600;700&family=Noto+Sans+Malayalam:wght@400;600;700&display=swap';
+      document.head.appendChild(link);
+    }
+  }
+  const fontHref = festivalFontStylesheet(themeFontsKey ? themeFontsKey.split('|') : []);
+  if (fontHref) {
+    let themeLink = document.getElementById('fest-theme-fonts') as HTMLLinkElement | null;
+    if (!themeLink) {
+      themeLink = document.createElement('link');
+      themeLink.id = 'fest-theme-fonts';
+      themeLink.rel = 'stylesheet';
+      document.head.appendChild(themeLink);
+    }
+    if (themeLink.href !== fontHref) {
+      themeLink.href = fontHref;
+    }
+  }
+}

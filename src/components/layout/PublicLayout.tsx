@@ -14,7 +14,7 @@ import {
   resolveEffectiveEnabledLocales,
   resolveParticipantCtaAppearance,
 } from '@/domain/publicI18n';
-import { collectThemeFontNames, festivalFontStylesheet } from '@/domain/festivalFonts';
+import { collectThemeFontNames, syncFestivalFontLinks } from '@/domain/festivalFonts';
 import {
   Trophy,
   Sparkles,
@@ -334,30 +334,7 @@ export const PublicLayout: React.FC<PublicLayoutProps> = ({
   const themeFontsKey = useMemo(() => collectThemeFontNames(theme).join('|'), [theme]);
 
   useEffect(() => {
-    if (typeof document === 'undefined') return;
-    if (enabledLocales.includes('ml') || enabledLocales.includes('ar')) {
-      const id = 'fest-multilingual-fonts';
-      if (!document.getElementById(id)) {
-        const link = document.createElement('link');
-        link.id = id;
-        link.rel = 'stylesheet';
-        link.href = 'https://fonts.googleapis.com/css2?family=Noto+Sans+Arabic:wght@400;600;700&family=Noto+Sans+Malayalam:wght@400;600;700&display=swap';
-        document.head.appendChild(link);
-      }
-    }
-    const fontHref = festivalFontStylesheet(themeFontsKey ? themeFontsKey.split('|') : []);
-    if (fontHref) {
-      let themeLink = document.getElementById('fest-theme-fonts') as HTMLLinkElement | null;
-      if (!themeLink) {
-        themeLink = document.createElement('link');
-        themeLink.id = 'fest-theme-fonts';
-        themeLink.rel = 'stylesheet';
-        document.head.appendChild(themeLink);
-      }
-      if (themeLink.href !== fontHref) {
-        themeLink.href = fontHref;
-      }
-    }
+    syncFestivalFontLinks(enabledLocales, themeFontsKey);
   }, [enabledLocales, themeFontsKey]);
 
   const formattedDates = useMemo(
