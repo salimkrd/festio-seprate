@@ -57,6 +57,7 @@ ui-debug.log*
 /backups/
 backups/
 *.bak
+/.local-storage/
 
 # IDE & local workspace tools
 .vscode/

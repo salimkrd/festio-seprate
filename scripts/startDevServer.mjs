@@ -68,11 +68,9 @@ const childEnv = {
   PORT: port,
 };
 
-if (childEnv.NEXT_PUBLIC_USE_FIREBASE_EMULATOR === 'false') {
-  delete childEnv.FIRESTORE_EMULATOR_HOST;
-  delete childEnv.FIREBASE_AUTH_EMULATOR_HOST;
-  delete childEnv.FIREBASE_STORAGE_EMULATOR_HOST;
-}
+delete childEnv.FIRESTORE_EMULATOR_HOST;
+delete childEnv.FIREBASE_AUTH_EMULATOR_HOST;
+delete childEnv.FIREBASE_STORAGE_EMULATOR_HOST;
 
 const child = spawn(process.execPath, nextArgs, {
   stdio: 'inherit',

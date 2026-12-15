@@ -30,23 +30,6 @@ function getStorageAdminApp(): App | null {
     process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID ||
     ''
   ).trim();
-  const isProduction = process.env.NODE_ENV === 'production' || process.env.VERCEL === '1';
-
-  if (!isProduction && process.env.FIREBASE_STORAGE_EMULATOR_HOST) {
-    try {
-      const emulatorProjectId = projectId || 'demo-festio-storage';
-      storageApp = initializeApp(
-        {
-          projectId: emulatorProjectId,
-          storageBucket: resolveStorageBucketName(emulatorProjectId),
-        },
-        '[STORAGE_FALLBACK]'
-      );
-      return storageApp;
-    } catch {
-      return null;
-    }
-  }
 
   if (process.env.FIREBASE_ADMIN_SERVICE_ACCOUNT_JSON) {
     try {

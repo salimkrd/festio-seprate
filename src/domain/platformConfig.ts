@@ -931,7 +931,9 @@ export function validatePublicThemePatch(patch: Partial<PublicThemeSettings>): P
       } catch {
         throw new Error('Logo URL must be a valid HTTPS image URL.');
       }
-      if (url.protocol !== 'https:' || url.username || url.password || urlStr.length > 2048) {
+      const isLocalDevHttp =
+        url.protocol === 'http:' && (url.hostname === 'localhost' || url.hostname === '127.0.0.1');
+      if ((url.protocol !== 'https:' && !isLocalDevHttp) || url.username || url.password || urlStr.length > 2048) {
         throw new Error('Logo URL must be a valid public HTTPS image URL.');
       }
     }
@@ -946,7 +948,9 @@ export function validatePublicThemePatch(patch: Partial<PublicThemeSettings>): P
       } catch {
         throw new Error('Website icon (Favicon) URL must be a valid HTTPS image URL.');
       }
-      if (url.protocol !== 'https:' || url.username || url.password || urlStr.length > 2048) {
+      const isLocalDevHttp =
+        url.protocol === 'http:' && (url.hostname === 'localhost' || url.hostname === '127.0.0.1');
+      if ((url.protocol !== 'https:' && !isLocalDevHttp) || url.username || url.password || urlStr.length > 2048) {
         throw new Error('Website icon (Favicon) URL must be a valid public HTTPS image URL.');
       }
     }

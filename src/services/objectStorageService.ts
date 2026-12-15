@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
 import type { Storage } from 'firebase-admin/storage';
 import { getAdminStorage, resolveStorageBucketName } from '@/lib/firebase/storageFallback';
 import {
@@ -13,7 +15,25 @@ import {
 export interface UploadedObjectResult {
   url: string;
   storagePath: string;
-  provider: 'r2' | 'firebase';
+  provider: 'r2' | 'firebase' | 'local';
+}
+
+const LOCAL_DEV_STORAGE_DIR = path.resolve(process.cwd(), '.local-storage');
+
+function isLocalDevStorageFallbackEnabled(): boolean {
+  return process.env.NODE_ENV === 'development' && process.env.VERCEL !== '1';
+}
+
+function resolveLocalDevObjectPaths(cleanPath: string): { filePath: string; metaPath: string } {
+  const filePath = path.resolve(LOCAL_DEV_STORAGE_DIR, cleanPath);
+  const relative = path.relative(LOCAL_DEV_STORAGE_DIR, filePath);
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+    throw new Error(`Invalid local storage path "${cleanPath}".`);
+  }
+  return {
+    filePath,
+    metaPath: `${filePath}.meta.json`,
+  };
 }
 
 export function isValidStorageObjectPath(pathValue: string): boolean {
@@ -34,12 +54,14 @@ export class ObjectStorageService {
   static isAvailable(): boolean {
     if (isR2Configured()) return true;
     const storage = getAdminStorage();
-    if (!storage) return false;
-    try {
-      return Boolean(this.resolveBucket(storage).name);
-    } catch {
-      return false;
+    if (storage) {
+      try {
+        if (this.resolveBucket(storage).name) return true;
+      } catch {
+        // fall through to local dev check
+      }
     }
+    return isLocalDevStorageFallbackEnabled();
   }
 
   static async uploadObject(params: {
@@ -81,6 +103,25 @@ export class ObjectStorageService {
 
     const storage = getAdminStorage();
     if (!storage) {
+      if (isLocalDevStorageFallbackEnabled()) {
+        const { filePath, metaPath } = resolveLocalDevObjectPaths(cleanPath);
+        await fs.mkdir(path.dirname(filePath), { recursive: true });
+        await fs.writeFile(filePath, params.bytes);
+        await fs.writeFile(
+          metaPath,
+          JSON.stringify({ contentType: params.contentType }),
+          'utf8'
+        );
+        const encodedKey = encodeURIComponent(cleanPath);
+        const url = params.requestOrigin
+          ? `${params.requestOrigin.replace(/\/+$/, '')}/api/storage/object?key=${encodedKey}`
+          : `/api/storage/object?key=${encodedKey}`;
+        return {
+          url,
+          storagePath: cleanPath,
+          provider: 'local',
+        };
+      }
       throw new Error('Object storage is currently unavailable.');
     }
     const bucket = this.resolveBucket(storage);
@@ -123,7 +164,26 @@ export class ObjectStorageService {
     }
 
     const storage = getAdminStorage();
-    if (!storage) return null;
+    if (!storage) {
+      if (isLocalDevStorageFallbackEnabled()) {
+        try {
+          const { filePath, metaPath } = resolveLocalDevObjectPaths(cleanPath);
+          const bytes = await fs.readFile(filePath);
+          let contentType = 'application/octet-stream';
+          try {
+            const rawMeta = await fs.readFile(metaPath, 'utf8');
+            const parsed = JSON.parse(rawMeta) as { contentType?: string };
+            if (parsed.contentType) contentType = String(parsed.contentType);
+          } catch {
+            // fallback content-type
+          }
+          return { bytes, contentType };
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    }
     let bucket;
     try {
       bucket = this.resolveBucket(storage);
@@ -152,7 +212,18 @@ export class ObjectStorageService {
     }
 
     const storage = getAdminStorage();
-    if (!storage) return;
+    if (!storage) {
+      if (isLocalDevStorageFallbackEnabled()) {
+        try {
+          const { filePath, metaPath } = resolveLocalDevObjectPaths(cleanPath);
+          await fs.rm(filePath, { force: true });
+          await fs.rm(metaPath, { force: true });
+        } catch {
+          // ignore local cleanup failures
+        }
+      }
+      return;
+    }
     try {
       await this.resolveBucket(storage).file(cleanPath).delete({ ignoreNotFound: true });
     } catch {

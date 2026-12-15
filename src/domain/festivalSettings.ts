@@ -105,8 +105,10 @@ function normalizeOptionalBrandImageUrl(raw: string, label: string): string {
   } catch {
     throw new Error(`Enter a valid direct image URL for the ${label}.`);
   }
+  const isLocalDevHttp =
+    url.protocol === 'http:' && (url.hostname === 'localhost' || url.hostname === '127.0.0.1');
   if (
-    url.protocol !== 'https:' ||
+    (url.protocol !== 'https:' && !isLocalDevHttp) ||
     url.username ||
     url.password ||
     clean.length > 2048 ||

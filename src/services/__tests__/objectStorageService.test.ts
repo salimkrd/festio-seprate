@@ -87,4 +87,42 @@ describe('ObjectStorageService & Firebase Admin Storage fallback', () => {
     await ObjectStorageService.deleteObject(storagePath);
     expect(deleteMock).toHaveBeenCalled();
   });
+
+  it('uses local dev disk fallback in development when neither R2 nor Firebase is configured, and disables it in production', async () => {
+    vi.mocked(getAdminStorage).mockReturnValue(null);
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevVercel = process.env.VERCEL;
+
+    try {
+      (process.env as Record<string, string | undefined>).NODE_ENV = 'production';
+      expect(ObjectStorageService.isAvailable()).toBe(false);
+
+      (process.env as Record<string, string | undefined>).NODE_ENV = 'development';
+      delete process.env.VERCEL;
+      expect(ObjectStorageService.isAvailable()).toBe(true);
+
+      const storagePath = `branding/local-dev-test-${Date.now()}.png`;
+      const uploaded = await ObjectStorageService.uploadObject({
+        storagePath,
+        bytes: TINY_PNG,
+        contentType: 'image/png',
+        requestOrigin: 'http://localhost:3000',
+      });
+      expect(uploaded.provider).toBe('local');
+      expect(uploaded.url).toBe(`http://localhost:3000/api/storage/object?key=${encodeURIComponent(storagePath)}`);
+
+      const loaded = await ObjectStorageService.readObject(storagePath);
+      expect(loaded).not.toBeNull();
+      expect(loaded?.contentType).toBe('image/png');
+      expect(loaded?.bytes.equals(TINY_PNG)).toBe(true);
+
+      await ObjectStorageService.deleteObject(storagePath);
+      const afterDelete = await ObjectStorageService.readObject(storagePath);
+      expect(afterDelete).toBeNull();
+    } finally {
+      (process.env as Record<string, string | undefined>).NODE_ENV = prevNodeEnv;
+      if (prevVercel !== undefined) process.env.VERCEL = prevVercel;
+      else delete process.env.VERCEL;
+    }
+  });
 });
