@@ -1,19 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { GreenRoomService } from '@/services/greenRoomService';
 import { AuthService } from '@/services/authService';
-import { handleApiError } from '@/lib/apiErrorHelper';
-
-function extractToken(req: NextRequest): string {
-  const authorization = req.headers.get('authorization') || '';
-  if (authorization.startsWith('Bearer ')) {
-    return authorization.slice(7).trim();
-  }
-  return '';
-}
+import { extractGreenRoomToken, handleGreenRoomApiError } from '@/lib/greenRoomApiHelpers';
 
 export async function GET(req: NextRequest) {
   try {
-    const idToken = extractToken(req);
+    const idToken = extractGreenRoomToken(req);
     if (!idToken) {
       return NextResponse.json(
         { error: 'Unauthorized: Missing authentication token.' },
@@ -33,9 +25,17 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const roster = await GreenRoomService.getCompetitionRoster(competitionId, idToken);
-    return NextResponse.json({ success: true, roster }, { status: 200 });
+    const state = await GreenRoomService.getCompetitionGreenRoomState(competitionId, idToken);
+    return NextResponse.json(
+      {
+        success: true,
+        roster: state.roster,
+        reports: state.reports,
+        phase: state.phase,
+      },
+      { status: 200 }
+    );
   } catch (error: unknown) {
-    return handleApiError(error);
+    return handleGreenRoomApiError(error);
   }
 }

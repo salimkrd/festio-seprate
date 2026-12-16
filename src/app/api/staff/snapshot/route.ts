@@ -122,11 +122,12 @@ export async function GET(req: NextRequest) {
     };
 
     if (isAdmin) {
-      const [partRes, regRes, assignRes, grRes] = await Promise.all([
+      const [partRes, regRes, assignRes, grRes, grRepRes] = await Promise.all([
         admin.from('participants').select('*'),
         admin.from('registrations').select('*'),
         admin.from('judge_assignments').select('*'),
         admin.from('green_room_assignments').select('registration_id'),
+        admin.from('green_room_reports').select('registration_id').eq('report_status', 'REPORTED'),
       ]);
       participants = (partRes.data || []).map(rowToParticipantRecord);
       registrations = (regRes.data || []).map(rowToRegistrationRecord);
@@ -136,7 +137,10 @@ export async function GET(req: NextRequest) {
         status: row.status === 'ACTIVE' ? 'NOT_STARTED' : row.status,
       }));
       lockedRegistrationIds = Array.from(
-        new Set((grRes.data || []).map((r) => r.registration_id).filter(Boolean))
+        new Set([
+          ...(grRes.data || []).map((r) => r.registration_id),
+          ...(grRepRes.data || []).map((r) => r.registration_id),
+        ].filter(Boolean))
       );
     } else if (user.role === 'GREEN_ROOM_STAFF') {
       const [approvedRes, allCountsRes] = await Promise.all([
@@ -146,17 +150,25 @@ export async function GET(req: NextRequest) {
       registrations = (approvedRes.data || []).map(rowToRegistrationRecord);
       tallyCompetitionEntries(allCountsRes.data || []);
     } else if (user.role === 'TEAM_MANAGER' && user.teamId) {
-      const [partRes, regRes, grRes, allCountsRes] = await Promise.all([
+      const [partRes, regRes, grRes, grRepRes, allCountsRes] = await Promise.all([
         admin.from('participants').select('*').eq('team_id', user.teamId),
         admin.from('registrations').select('*').eq('team_id', user.teamId),
         admin.from('green_room_assignments').select('registration_id').eq('team_id', user.teamId),
+        admin
+          .from('green_room_reports')
+          .select('registration_id')
+          .eq('team_id', user.teamId)
+          .eq('report_status', 'REPORTED'),
         admin.from('registrations').select('competition_id, status'),
       ]);
       participants = (partRes.data || []).map(rowToParticipantRecord);
       registrations = (regRes.data || []).map(rowToRegistrationRecord);
       tallyCompetitionEntries(allCountsRes.data || []);
       lockedRegistrationIds = Array.from(
-        new Set((grRes.data || []).map((r) => r.registration_id).filter(Boolean))
+        new Set([
+          ...(grRes.data || []).map((r) => r.registration_id),
+          ...(grRepRes.data || []).map((r) => r.registration_id),
+        ].filter(Boolean))
       );
     }
 

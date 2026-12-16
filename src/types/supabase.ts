@@ -478,19 +478,34 @@ export type Database = {
       }
       green_room_counters: {
         Row: {
+          codes_allocated_at: string | null
           competition_id: string
           next_index: number
+          reported_count: number
+          reporting_closed_at: string | null
+          reporting_closed_by: string | null
+          reporting_status: string
           updated_at: string
         }
         ComputedFields: never
         Insert: {
+          codes_allocated_at?: string | null
           competition_id: string
           next_index?: number
+          reported_count?: number
+          reporting_closed_at?: string | null
+          reporting_closed_by?: string | null
+          reporting_status?: string
           updated_at?: string
         }
         Update: {
+          codes_allocated_at?: string | null
           competition_id?: string
           next_index?: number
+          reported_count?: number
+          reporting_closed_at?: string | null
+          reporting_closed_by?: string | null
+          reporting_status?: string
           updated_at?: string
         }
         Relationships: [
@@ -499,6 +514,127 @@ export type Database = {
             columns: ["competition_id"]
             isOneToOne: true
             referencedRelation: "competitions"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      green_room_reports: {
+        Row: {
+          category_id: string
+          category_name: string
+          check_in_method: string | null
+          chest_number: string
+          competition_code: string
+          competition_id: string
+          competition_name: string
+          created_at: string
+          group_leader_id: string | null
+          group_member_ids: NonNullable<Json>
+          group_member_snapshots: NonNullable<Json>
+          group_members: NonNullable<Json>
+          group_size: number | null
+          id: string
+          notes: string | null
+          participant_id: string | null
+          participant_name: string
+          participant_name_snapshot: string | null
+          qr_verified: boolean
+          registration_code: string
+          registration_id: string
+          report_status: string
+          reported_at: string
+          reported_by: string
+          reported_by_role: string
+          stage_id: string
+          stage_name: string
+          team_code: string
+          team_id: string
+          team_name: string
+          type: string
+          updated_at: string
+        }
+        ComputedFields: never
+        Insert: {
+          category_id?: string
+          category_name?: string
+          check_in_method?: string | null
+          chest_number?: string
+          competition_code?: string
+          competition_id: string
+          competition_name?: string
+          created_at?: string
+          group_leader_id?: string | null
+          group_member_ids?: NonNullable<Json>
+          group_member_snapshots?: NonNullable<Json>
+          group_members?: NonNullable<Json>
+          group_size?: number | null
+          id: string
+          notes?: string | null
+          participant_id?: string | null
+          participant_name?: string
+          participant_name_snapshot?: string | null
+          qr_verified?: boolean
+          registration_code?: string
+          registration_id: string
+          report_status?: string
+          reported_at?: string
+          reported_by?: string
+          reported_by_role?: string
+          stage_id?: string
+          stage_name?: string
+          team_code?: string
+          team_id: string
+          team_name?: string
+          type?: string
+          updated_at?: string
+        }
+        Update: {
+          category_id?: string
+          category_name?: string
+          check_in_method?: string | null
+          chest_number?: string
+          competition_code?: string
+          competition_id?: string
+          competition_name?: string
+          created_at?: string
+          group_leader_id?: string | null
+          group_member_ids?: NonNullable<Json>
+          group_member_snapshots?: NonNullable<Json>
+          group_members?: NonNullable<Json>
+          group_size?: number | null
+          id?: string
+          notes?: string | null
+          participant_id?: string | null
+          participant_name?: string
+          participant_name_snapshot?: string | null
+          qr_verified?: boolean
+          registration_code?: string
+          registration_id?: string
+          report_status?: string
+          reported_at?: string
+          reported_by?: string
+          reported_by_role?: string
+          stage_id?: string
+          stage_name?: string
+          team_code?: string
+          team_id?: string
+          team_name?: string
+          type?: string
+          updated_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "green_room_reports_competition_id_fkey"
+            columns: ["competition_id"]
+            isOneToOne: false
+            referencedRelation: "competitions"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "green_room_reports_registration_id_fkey"
+            columns: ["registration_id"]
+            isOneToOne: false
+            referencedRelation: "registrations"
             referencedColumns: ["id"]
           },
         ]

@@ -911,6 +911,8 @@ export interface PublicThemeSettings {
 }
 
 export type GreenRoomContestantStatus = 'CHECKED_IN' | 'ON_STAGE' | 'COMPLETED' | 'ABSENT';
+export type GreenRoomReportingStatus = 'OPEN' | 'REPORTING_CLOSED' | 'CODES_ALLOCATED';
+export type GreenRoomReportStatus = 'REPORTED' | 'ABSENT';
 
 export interface GreenRoomAssignment {
   id: string; // `${competitionId}_${registrationId}`

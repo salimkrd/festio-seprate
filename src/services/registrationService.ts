@@ -378,14 +378,19 @@ export class RegistrationService {
     if (!admin) return [];
 
     let query = admin.from('green_room_assignments').select('registration_id');
+    let reportQuery = admin.from('green_room_reports').select('registration_id').eq('report_status', 'REPORTED');
     if (caller.role === 'TEAM_MANAGER') {
       if (!caller.teamId) return [];
       query = query.eq('team_id', caller.teamId);
+      reportQuery = reportQuery.eq('team_id', caller.teamId);
     }
 
-    const { data } = await query;
+    const [{ data }, { data: reportData }] = await Promise.all([query, reportQuery]);
     const ids = new Set<string>();
     (data || []).forEach((row) => {
+      if (row.registration_id) ids.add(row.registration_id);
+    });
+    (reportData || []).forEach((row) => {
       if (row.registration_id) ids.add(row.registration_id);
     });
     return Array.from(ids);
@@ -447,11 +452,17 @@ export class RegistrationService {
       groupMemberIds: regRow.group_member_ids,
     });
 
-    const [{ data: grRows }, { data: resultRows }, { data: compRegRows }] = await Promise.all([
+    const [{ data: grRows }, { data: reportRows }, { data: resultRows }, { data: compRegRows }] = await Promise.all([
       admin
         .from('green_room_assignments')
         .select('code_letter')
         .eq('registration_id', registrationId)
+        .limit(1),
+      admin
+        .from('green_room_reports')
+        .select('report_status')
+        .eq('registration_id', registrationId)
+        .eq('report_status', 'REPORTED')
         .limit(1),
       targetCompId
         ? admin.from('results').select('ranks').eq('competition_id', targetCompId)
@@ -465,6 +476,11 @@ export class RegistrationService {
       const codeLetter = String(grRows[0].code_letter || '').trim();
       throw new Error(
         `Validation Error: Cannot delete registration "${regRow.code || registrationId}" because it is already assigned in the Green Room${codeLetter ? ` (Code Letter ${codeLetter})` : ''}.`
+      );
+    }
+    if (reportRows && reportRows.length > 0) {
+      throw new Error(
+        `Validation Error: Cannot delete registration "${regRow.code || registrationId}" because it is already marked Reported in the Green Room.`
       );
     }
 

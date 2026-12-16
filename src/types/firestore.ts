@@ -382,6 +382,53 @@ export interface FirestoreAuditLog {
 }
 
 export type GreenRoomContestantStatus = 'CHECKED_IN' | 'ON_STAGE' | 'COMPLETED' | 'ABSENT';
+export type GreenRoomReportingStatus = 'OPEN' | 'REPORTING_CLOSED' | 'CODES_ALLOCATED';
+export type GreenRoomReportStatus = 'REPORTED' | 'ABSENT';
+
+export interface FirestoreGreenRoomReport {
+  id: string; // `${competitionId}_${registrationId}`
+  competitionId: string;
+  competitionCode: string;
+  competitionName: string;
+  categoryId: string;
+  categoryName: string;
+  stageId: string;
+  stageName: string;
+  registrationId: string;
+  registrationCode: string;
+  participantId?: string;
+  participantName: string;
+  participantNameSnapshot?: string;
+  teamId: string;
+  teamCode: string;
+  teamName: string;
+  chestNumber: string;
+  type: CompetitionType;
+  groupMembers?: string[];
+  groupMemberIds?: string[];
+  groupMemberSnapshots?: Array<{ id: string; name: string; bib: string }>;
+  groupLeaderId?: string;
+  groupSize?: number;
+  reportStatus: GreenRoomReportStatus;
+  reportedAt: string;
+  reportedBy: string;
+  reportedByRole: 'ADMIN' | 'GREEN_ROOM_STAFF';
+  notes?: string;
+  checkInMethod?: 'QR_SCAN' | 'MANUAL_LOOKUP';
+  qrVerified?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GreenRoomPhaseState {
+  competitionId: string;
+  reportingStatus: GreenRoomReportingStatus;
+  reportedCount: number;
+  reportingClosedAt?: string;
+  reportingClosedBy?: string;
+  codesAllocatedAt?: string;
+  markingLocked: boolean;
+}
 
 export interface FirestoreGreenRoomAssignment {
   id: string; // `${competitionId}_${registrationId}`
